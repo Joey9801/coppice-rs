@@ -30,7 +30,9 @@ everywhere a path is.
 A **soft quota** is replicated as a stock in µCU: the decayed-usage level
 that counts as "at quota". Humans configure a rate ("100 core-hours per
 day"); tooling converts it via `quota_stock = rate × half_life / ln 2`, the
-level that charging at that rate forever converges to.
+level that charging at that rate forever converges to. A quota must be at
+least 1 µCU: a zero quota would make any usage infinitely over quota, so
+apply refuses it ([ADR 0047](../decisions/0047-per-class-age-weights-and-penalised-age.md)).
 
 ## Cost units
 
@@ -171,11 +173,25 @@ blocks work; it lowers the effective priority of the owner's queued jobs, so
 a quiet cluster is always fully usable. Queued jobs are ordered by:
 
 ```
-effective_score = base(job) / Π over ancestors a of penalty(usage_a / quota_a)
+effective_score = (m + w(class) · age / H) / P
 
-penalty(x) = 1    for x ≤ 1
-           = x^p  for x > 1        (p = penalty_exponent_milli / 1000, default 2)
+P          = min(10⁶, Π over ancestors a of penalty(usage_a / quota_a))
+penalty(x) = 1               for x ≤ 1
+           = min(10⁶, x^p)   for x > 1   (p = penalty_exponent_milli / 1000, default 2)
 ```
+
+`m` is the job's priority multiplier, `age` is time since submission, `H`
+is the decay half-life, and `w(class)` is a scheduler-side age weight per
+priority class ([ADR 0021](../decisions/0021-effective-score-ranking.md),
+[ADR 0047](../decisions/0047-per-class-age-weights-and-penalised-age.md)).
+The 10⁶ ceiling is far above any penalty that changes a real decision (the
+default exponent reaches it at 1000× over quota); it keeps `P` finite, so
+aging keeps every entity moving toward service. A class
+whose weight is zero never ages and so stays behind every aging class until
+that class's work is over quota by more than the class ratio. Because the
+penalty divides the age credit too, it scales how long an over-quota entity
+waits, not just where it ranks: the exponent is a wait knob as well as a
+rank knob.
 
 The quadratic default is superlinear — sustained overuse cannot be linearly
 bought back with priority multipliers — while staying human-checkable: an
