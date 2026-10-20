@@ -1,5 +1,14 @@
 # 21. Effective-score ranking
 
+> **Amended by [ADR 0047](0047-per-class-age-weights-and-penalised-age.md).**
+> The age weight is now per class, `w(class)`, with `w_age` as the default
+> for classes without an entry, and the penalty divides the whole numerator:
+> `effective_score = (m + w(class) · age / H) / P`. Consequence 2's "the age
+> term is untouched by `P`" no longer holds. Consequence 3 holds for a new
+> reason: an infinite penalty is no longer reachable, because a quota must
+> be at least 1 µCU and `P` is capped at 10⁶. See ADR 0047 for both. The
+> text below is as accepted.
+
 - **Status:** Accepted
 - **Date:** 2026-07-08
 - **Resolves:** [OD-13](../roadmap/open-decisions.md#od-13-base-score-and-the-exact-job-costing-formula)
