@@ -205,7 +205,7 @@ async fn start_inner(inner: &Inner, spec: &StartSpec) -> Result<(), StartError> 
         .await
     {
         Ok(_) => {}
-        Err(err) if api::status_code(&err) == Some(409) => {
+        Err(err) if api::is_name_conflict(&err) => {
             match adopt(inner, &name, spec).await {
                 Ok(AdoptOutcome::StartExisting) => {
                     // The survivor was created by the previous agent process

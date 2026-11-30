@@ -288,7 +288,8 @@ Containers carry the reconciliation contract as labels and a deterministic
 name:
 
 - Name: `coppice-<allocation-id>` — the Docker-level idempotency backstop.
-  A create hitting a name conflict inspects the survivor: same allocation
+  A create hitting a name conflict (Docker: 409; Podman's compatible API:
+  500 with "is already in use") inspects the survivor: same allocation
   label → adopt (start already happened); anything else → platform
   `StartError`.
 - Labels: `coppice.allocation`, `coppice.attempt`, `coppice.job`
