@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use bollard::container::StopContainerResult;
 use bollard::models::{ContainerCreateBody, ContainerStateStatusEnum, ContainerUpdateBody};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, KillContainerOptionsBuilder, ListContainersOptionsBuilder,
@@ -29,8 +30,8 @@ use super::{
     LABEL_IMAGE_BYTES, LABEL_IMAGE_DIGEST, LABEL_JOB, LABEL_NODE,
 };
 use crate::executor::{
-    ContainerState, ExecutorError, ObservedContainer, SignalOutcome, StartError, StartSpec,
-    StopOutcome,
+    ContainerState, ExecutorError, ExitInfo, ObservedContainer, SignalOutcome, StartError,
+    StartSpec, StopOutcome,
 };
 use crate::pressure::DiskPressure;
 use crate::telemetry::FilesystemSink;
@@ -268,8 +269,8 @@ async fn start_inner(inner: &Inner, spec: &StartSpec) -> Result<(), StartError> 
         return Err(StartError::LaunchBoundPassed { latest_start });
     }
 
-    // 7. Start. 304 (already started) is `Ok` — bollard maps NOT_MODIFIED to
-    //    success. On failure, best-effort remove the created container (observe
+    // 7. Start. 204 and 304 (already started) are both success: either way
+    //    the container is running, which is all step 8 needs. On failure, best-effort remove the created container (observe
     //    would eventually clear it as debris anyway), then classify.
     if let Err(err) = inner.docker.start_container(&name, START_OPTS).await {
         remove_best_effort(inner, &name, false).await;
@@ -520,16 +521,12 @@ async fn adopt(inner: &Inner, name: &str, spec: &StartSpec) -> Result<AdoptOutco
 /// of truth for the stop-vs-natural-exit race — never inferred from timestamps
 /// or ordering (docker-executor.md §4).
 ///
-/// Note on the 304/204 distinction: Docker returns 304 (already exited) vs 204
-/// (our stop terminated it), but bollard maps *both* to `Ok(())` — 304 is
-/// treated as success, so `stop_container`'s return cannot tell them apart. The
-/// pre-inspect (step 1) already yields `AlreadyExited` for a container that had
-/// exited before we act; the residual race — a natural exit landing in the
-/// window between pre-inspect and the stop taking effect — is therefore reported
-/// as `Stopped` (with the OOM carve-out preserved via the post-inspect
-/// evidence). This upholds §4's guard: a natural-exit verdict requires the
-/// daemon's own already-exited answer, and absent that signal we attribute to
-/// our stop rather than guess "natural".
+/// The daemon answers the race in `POST /containers/{id}/stop`'s status:
+/// 304 Not Modified iff the container had already exited when the stop took
+/// effect (`AlreadyExited`), 204 iff our stop terminated it (`Stopped`).
+/// bollard surfaces that as [`StopContainerResult`]. The pre-inspect (step 1)
+/// short-circuits a container that had exited before we act; the 304 arm
+/// covers a natural exit landing between that inspect and the stop.
 pub(crate) async fn stop(
     inner: &Inner,
     allocation: AllocationId,
@@ -542,23 +539,7 @@ pub(crate) async fn stop(
     match inspect_container(inner, &name).await? {
         None => return Ok(StopOutcome::Unknown),
         Some(inspect) => {
-            // A natural-exit verdict, so settle a lagging OOMKilled commit
-            // first (issue #34); a running container has no exit code and
-            // passes through untouched.
-            let (inspect, verdict) = super::settle_oom_flag(
-                &inner.docker,
-                &inner.oom_witness,
-                allocation,
-                &name,
-                inspect,
-            )
-            .await;
-            if let Some(info) = inspect
-                .state
-                .as_ref()
-                .and_then(classify::exit_info)
-                .map(|info| classify::apply_oom_verdict(info, verdict))
-            {
+            if let Some(info) = natural_exit_info(inner, allocation, &name, inspect).await {
                 claim_exit(inner, allocation).await;
                 return Ok(StopOutcome::AlreadyExited(info));
             }
@@ -574,15 +555,16 @@ pub(crate) async fn stop(
     //    that failed killed nothing, so leaving it set would make some later,
     //    unrelated exit for this allocation skip its OOM settle — reinstating
     //    the very Natural(137) misclassification this path exists to prevent.
-    //    Only a successful stop keeps it, deliberately: its own die event may
-    //    still be in flight, and `reap` clears it (§5).
+    //    Only a stop that took effect (204) keeps it, deliberately: its own die
+    //    event may still be in flight, and `reap` clears it (§5). A 304 killed
+    //    nothing either, so it clears too.
     let mut kill_marker = KillMarker::arm(inner, allocation);
     let options = StopContainerOptionsBuilder::new()
         .t(grace_to_secs_ceil(grace))
         .build();
     let stopped = inner.docker.stop_container(&name, Some(options)).await;
     match stopped {
-        Ok(_) => {
+        Ok(StopContainerResult::Stopped) => {
             kill_marker.keep();
             // Post-inspect for the terminal evidence. Deliberately *not*
             // settled via settle_oom_flag: a 137 here is expected from our own
@@ -611,6 +593,25 @@ pub(crate) async fn stop(
                 ))),
             }
         }
+        Ok(StopContainerResult::AlreadyStopped) => {
+            // 304: the daemon says the container had already exited when our
+            // stop took effect — the natural outcome wins (§4 step 2). This is
+            // a natural-exit verdict, so it gets the full OOM settle.
+            drop(kill_marker);
+            let inspect = match inspect_container(inner, &name).await? {
+                Some(inspect) => inspect,
+                None => return Ok(StopOutcome::Unknown),
+            };
+            match natural_exit_info(inner, allocation, &name, inspect).await {
+                Some(info) => {
+                    claim_exit(inner, allocation).await;
+                    Ok(StopOutcome::AlreadyExited(info))
+                }
+                None => Err(ExecutorError::Other(format!(
+                    "{name} had already stopped but left no usable exit evidence"
+                ))),
+            }
+        }
         Err(err) if api::status_code(&err) == Some(404) => Ok(StopOutcome::Unknown),
         Err(err) => Err(ExecutorError::Other(format!(
             "stopping container {name}: {err}"
@@ -618,6 +619,24 @@ pub(crate) async fn stop(
     }
     // Never remove here: an exited container is evidence until the session
     // journals its exit and calls reap (§5).
+}
+
+/// The exit evidence in `inspect`, settled for a natural-exit verdict: a
+/// lagging `OOMKilled` commit is waited out first (issue #34). `None` for a
+/// container still running, or exited without usable evidence.
+async fn natural_exit_info(
+    inner: &Inner,
+    allocation: AllocationId,
+    name: &str,
+    inspect: bollard::models::ContainerInspectResponse,
+) -> Option<ExitInfo> {
+    let (inspect, verdict) =
+        super::settle_oom_flag(&inner.docker, &inner.oom_witness, allocation, name, inspect).await;
+    inspect
+        .state
+        .as_ref()
+        .and_then(classify::exit_info)
+        .map(|info| classify::apply_oom_verdict(info, verdict))
 }
 
 // ---- signal (ADR 0044 §3: the notice signal) ----------------------------
