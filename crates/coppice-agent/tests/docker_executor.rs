@@ -240,7 +240,14 @@ mod harness {
     /// enforced writable budget (`disk − image_size`) lands in a known,
     /// small window (§6.2).
     pub async fn image_size(docker: &Docker, image: &str) -> anyhow::Result<ByteSize> {
-        if docker.inspect_image(image).await.is_err() {
+        if docker
+            .inspect_image(
+                image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .is_err()
+        {
             let options = bollard::query_parameters::CreateImageOptionsBuilder::new()
                 .from_image(image)
                 .build();
@@ -251,7 +258,10 @@ mod harness {
             }
         }
         let inspect = docker
-            .inspect_image(image)
+            .inspect_image(
+                image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
             .await
             .map_err(|e| anyhow!("inspecting {image}: {e}"))?;
         // Docker reports the size as a signed integer; this is the crossing
@@ -2152,7 +2162,13 @@ async fn evict_hint_respects_pins() {
     let r: anyhow::Result<()> = async {
         exec.start(sp).await?;
         if let Err(err) = harness::wait_observed_running(&exec, alloc, 30).await {
-            let present = docker.inspect_image(IMAGE).await.is_ok();
+            let present = docker
+                .inspect_image(
+                    IMAGE,
+                    None::<bollard::query_parameters::InspectImageOptions>,
+                )
+                .await
+                .is_ok();
             let containers = harness::count_containers_by_alloc(&docker, alloc)
                 .await
                 .map_or_else(|err| format!("<{err}>"), |n| n.to_string());
@@ -2166,7 +2182,13 @@ async fn evict_hint_respects_pins() {
             exec.evict_image(digest.clone());
             tokio::time::sleep(StdDuration::from_millis(200)).await;
             ensure!(
-                docker.inspect_image(IMAGE).await.is_ok(),
+                docker
+                    .inspect_image(
+                        IMAGE,
+                        None::<bollard::query_parameters::InspectImageOptions>
+                    )
+                    .await
+                    .is_ok(),
                 "a pinned image must not be evicted by a hint"
             );
         }
@@ -2190,7 +2212,13 @@ async fn evict_hint_respects_pins() {
         // of the pinned assertion: not "no hint has evicted it *yet*" but "no
         // hint fired while pinned ever will".
         ensure!(
-            docker.inspect_image(IMAGE).await.is_ok(),
+            docker
+                .inspect_image(
+                    IMAGE,
+                    None::<bollard::query_parameters::InspectImageOptions>
+                )
+                .await
+                .is_ok(),
             "a pinned image must survive every hint fired while it was pinned"
         );
 
@@ -2205,7 +2233,14 @@ async fn evict_hint_respects_pins() {
         let deadline = tokio::time::Instant::now() + StdDuration::from_secs(15);
         loop {
             exec.evict_image(digest.clone());
-            if docker.inspect_image(IMAGE).await.is_err() {
+            if docker
+                .inspect_image(
+                    IMAGE,
+                    None::<bollard::query_parameters::InspectImageOptions>,
+                )
+                .await
+                .is_err()
+            {
                 break; // gone — the unpinned hint was honored
             }
             if tokio::time::Instant::now() >= deadline {
@@ -2270,7 +2305,13 @@ async fn ttl_eviction_removes_image() {
             .await;
         ensure!(evicted >= 1, "the sweep evicted nothing");
         ensure!(
-            docker.inspect_image(IMAGE).await.is_err(),
+            docker
+                .inspect_image(
+                    IMAGE,
+                    None::<bollard::query_parameters::InspectImageOptions>
+                )
+                .await
+                .is_err(),
             "the idle image must be gone after a past-TTL sweep"
         );
         let inventory = exec.cache_inventory();

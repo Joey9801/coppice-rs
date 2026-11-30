@@ -582,7 +582,7 @@ pub(crate) async fn stop(
         .build();
     let stopped = inner.docker.stop_container(&name, Some(options)).await;
     match stopped {
-        Ok(()) => {
+        Ok(_) => {
             kill_marker.keep();
             // Post-inspect for the terminal evidence. Deliberately *not*
             // settled via settle_oom_flag: a 137 here is expected from our own

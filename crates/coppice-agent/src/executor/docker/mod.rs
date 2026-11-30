@@ -1438,7 +1438,14 @@ mod tests {
     #[test]
     fn exited_or_vanished_containers_are_inactive() {
         use ContainerStateStatusEnum as S;
-        for status in [S::EXITED, S::DEAD, S::CREATED, S::REMOVING, S::EMPTY] {
+        for status in [
+            S::EXITED,
+            S::STOPPED,
+            S::DEAD,
+            S::CREATED,
+            S::REMOVING,
+            S::EMPTY,
+        ] {
             assert!(
                 inactive_verdict(Ok(inspect_with_status(status))),
                 "{status}"
