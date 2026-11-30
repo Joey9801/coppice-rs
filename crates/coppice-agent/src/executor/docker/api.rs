@@ -274,6 +274,25 @@ pub(crate) fn status_code(err: &bollard::errors::Error) -> Option<u16> {
     }
 }
 
+/// Whether a create failed because a container with that name already exists —
+/// the §5 adopt-on-name-conflict trigger.
+///
+/// Docker answers 409. Podman's Docker-compatible API answers 500 with
+/// `the container name "…" is already in use by <id>` (Podman 5.7), so a 500
+/// carrying that phrase counts too. Any other 500 stays a platform error.
+pub(crate) fn is_name_conflict(err: &bollard::errors::Error) -> bool {
+    match err {
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 409, ..
+        } => true,
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 500,
+            message,
+        } => message.contains("is already in use"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixListener;
@@ -363,5 +382,33 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains(&a.display().to_string()), "message: {msg}");
         assert!(msg.contains(&b.display().to_string()), "message: {msg}");
+    }
+
+    fn server_err(status_code: u16, message: &str) -> bollard::errors::Error {
+        bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn name_conflict_is_docker_409_or_podman_in_use_500() {
+        assert!(is_name_conflict(&server_err(
+            409,
+            "Conflict. The container name is already in use"
+        )));
+        // Podman 5.7's compat create answer for a taken name.
+        assert!(is_name_conflict(&server_err(
+            500,
+            "container create: creating container storage: the container name \"coppice-alloc-x\" \
+             is already in use by edab0872aa7e. You have to remove (or rename) that container \
+             to be able to reuse that name: that name is already in use",
+        )));
+        // Any other 500 is a platform failure, never an adoption trigger.
+        assert!(!is_name_conflict(&server_err(
+            500,
+            "cgroup: something the daemon botched"
+        )));
+        assert!(!is_name_conflict(&server_err(404, "is already in use")));
     }
 }
