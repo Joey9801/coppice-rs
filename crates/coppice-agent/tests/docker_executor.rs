@@ -2844,8 +2844,12 @@ async fn daemon_log_rotation_bounds_catchup() {
         //    retention oracle below blamed the executor. Adopting only once the
         //    files are final means the follower's tail read is the whole
         //    retained window and no rotation can race it. At ~1.1 KiB per json
-        //    line, 32k holds ~29 lines, so 90 lines rotate three times and
-        //    leave 30–58 retained — comfortably past the 20 chunks awaited.
+        //    line, 32k holds ~29 lines, so on Docker 90 lines rotate three times
+        //    and leave 30–58 retained. Podman's compatible API takes the same
+        //    options but ignores `max-file` and empties its single `k8s-file`
+        //    log whenever it reaches `max-size`, leaving only the lines since
+        //    the last truncation (Podman 5.7: 3). Step 3 therefore awaits what
+        //    the daemon actually retains, not a fixed count.
         let mut labels = HashMap::new();
         labels.insert("coppice.allocation".to_string(), alloc.to_string());
         labels.insert("coppice.attempt".to_string(), attempt.to_string());
@@ -2918,11 +2922,14 @@ async fn daemon_log_rotation_bounds_catchup() {
 
         // 3. Adopt with a telemetry executor over an EMPTY root: catch-up/follow
         //    from container start, capturing only what the daemon still retains
-        //    (the container is still running, parked on its final line).
+        //    (the container is still running, parked on its final line). The
+        //    files are final, so the retained count is fixed from here on.
+        let retained = harness::daemon_log_lines(&docker, &name).await?.len();
+        ensure!(retained > 0, "the daemon retained no lines to catch up");
         let (exec, _tx, _hub, sink) =
             harness::executor_with_telemetry(docker.clone(), root.path()).await;
         exec.observe().await?;
-        harness::wait_for_chunks(&sink, job, attempt, 20, 60).await?;
+        harness::wait_for_chunks(&sink, job, attempt, retained, 60).await?;
 
         // 4. Stop out-of-band, let the executor see the exit, reap.
         docker
