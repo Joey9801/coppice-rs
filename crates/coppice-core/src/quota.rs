@@ -527,13 +527,29 @@ pub fn true_up(
 /// Default penalty exponent: 2000 milli = quadratic (ADR 0019).
 pub const DEFAULT_PENALTY_EXPONENT_MILLI: u32 = 2000;
 
+/// The smallest quota an entity may be configured with: one µCU. A zero
+/// quota would make any usage an infinite ratio, and so an infinite penalty
+/// for the entity and every descendant (ADR 0047). Apply refuses anything
+/// lower.
+pub const MIN_QUOTA: CostUnits = CostUnits(1);
+
+/// The ceiling on a penalty factor, and on a path's penalty product
+/// (ADR 0047). Far above any penalty that changes a real scheduling decision
+/// (the default quadratic exponent reaches it only at 1000× over quota), it
+/// exists so the penalty, and the score it divides, is always finite: no
+/// configuration or usage can make an entity's work score exactly zero, and
+/// aging survives every penalty.
+pub const MAX_PENALTY: f64 = 1e6;
+
 /// How far over its soft quota an entity is, as a ratio (derived state — the
 /// one place floats are allowed; never serialize the result).
 ///
 /// The quota is a *stock* in µCU (the decayed-usage level that counts as "at
 /// quota"; config tooling converts human rates via `rate × half_life / ln 2`).
-/// A zero quota with nonzero usage is infinitely over; zero over zero is not
-/// over at all.
+/// Apply refuses a zero quota ([`MIN_QUOTA`]), so replicated state never
+/// reaches the zero branch; it stays total for a hand-built entity, where a
+/// zero quota with nonzero usage is infinitely over and zero over zero is not
+/// over at all. [`penalty`] caps either at [`MAX_PENALTY`].
 pub fn over_quota_ratio(usage: CostUnits, quota: CostUnits) -> f64 {
     if quota.is_zero() {
         if usage.is_zero() {
@@ -551,12 +567,15 @@ pub fn over_quota_ratio(usage: CostUnits, quota: CostUnits) -> f64 {
 /// Returns 1 within quota, or `x^p` above it (with `p = exponent_milli / 1000`).
 /// Default quadratic (2000 milli): superlinear so sustained overuse can't be
 /// linearly bought with priority multipliers; polynomial so "at 3× quota ⇒ 9×
-/// deprioritized" stays human-checkable. Continuous and monotone at x = 1.
+/// deprioritized" stays human-checkable. Continuous and monotone at x = 1,
+/// and capped at [`MAX_PENALTY`], so it is always finite.
 pub fn penalty(over_quota_ratio: f64, exponent_milli: u32) -> f64 {
     if over_quota_ratio <= 1.0 {
         1.0
     } else {
-        over_quota_ratio.powf(exponent_milli as f64 / 1000.0)
+        over_quota_ratio
+            .powf(exponent_milli as f64 / 1000.0)
+            .min(MAX_PENALTY)
     }
 }
 
@@ -764,10 +783,14 @@ mod tests {
         assert_eq!(penalty(0.0, DEFAULT_PENALTY_EXPONENT_MILLI), 1.0);
         assert_eq!(penalty(1.0, DEFAULT_PENALTY_EXPONENT_MILLI), 1.0);
         assert_eq!(penalty(3.0, DEFAULT_PENALTY_EXPONENT_MILLI), 9.0);
+        // Capped: 1000× over is exactly the ceiling, and nothing exceeds it.
+        assert_eq!(penalty(1000.0, DEFAULT_PENALTY_EXPONENT_MILLI), MAX_PENALTY);
+        assert_eq!(penalty(1e9, DEFAULT_PENALTY_EXPONENT_MILLI), MAX_PENALTY);
         assert_eq!(
             penalty(f64::INFINITY, DEFAULT_PENALTY_EXPONENT_MILLI),
-            f64::INFINITY
+            MAX_PENALTY
         );
+        assert_eq!(penalty(1e9, u32::MAX), MAX_PENALTY);
         // Zero quota: infinitely over unless also unused.
         assert_eq!(over_quota_ratio(CostUnits::ZERO, CostUnits::ZERO), 0.0);
         assert_eq!(
