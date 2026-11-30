@@ -47,6 +47,10 @@ use crate::config::ImageCacheConfig;
 use crate::executor::StartError;
 use crate::pressure::DiskPressure;
 
+/// No inspect options: the default (host-platform) view is what the cache
+/// sizes and pins. A const so `None` carries its type.
+const INSPECT_IMAGE_OPTS: Option<bollard::query_parameters::InspectImageOptions> = None;
+
 // ---- metrics (docker-executor.md §8.1) ----------------------------------
 
 /// Distinct images the cache currently tracks. A gauge, *pushed* at every
@@ -524,7 +528,12 @@ impl ImageCache {
                 // resolved inspect is stale and the pull must rerun. Inspect by
                 // the image id — that is what eviction removes.
                 let target = fetched.inspect.id.as_deref().unwrap_or(reference);
-                match self.inner.docker.inspect_image(target).await {
+                match self
+                    .inner
+                    .docker
+                    .inspect_image(target, INSPECT_IMAGE_OPTS)
+                    .await
+                {
                     Ok(_) => {
                         self.record(&fetched);
                         if let Some(allocation) = pin_for {
@@ -654,7 +663,12 @@ impl ImageCache {
     /// peer-aware fetcher can slot in later (§7 planned upgrade 3): inspect
     /// first (present → done, no pull), else pull under a permit and re-inspect.
     async fn pull_and_inspect(&self, reference: &str) -> Result<FetchedImage, StartError> {
-        match self.inner.docker.inspect_image(reference).await {
+        match self
+            .inner
+            .docker
+            .inspect_image(reference, INSPECT_IMAGE_OPTS)
+            .await
+        {
             Ok(inspect) => {
                 return Ok(FetchedImage {
                     digest: digest_of(&inspect),
@@ -690,7 +704,7 @@ impl ImageCache {
         let inspect = self
             .inner
             .docker
-            .inspect_image(reference)
+            .inspect_image(reference, INSPECT_IMAGE_OPTS)
             .await
             .map_err(|err| classify::classify_pull_error(&err, reference))?;
         Ok(FetchedImage {

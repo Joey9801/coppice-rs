@@ -45,8 +45,8 @@ pub(crate) enum Mapped {
 /// Map one container's `inspect` state onto its disposition (docker-executor.md
 /// §3). `now` stamps the running-container runtime (`now − StartedAt`).
 ///
-/// Total over Docker's eight documented states and defensive over bollard's
-/// `EMPTY`/`None`.
+/// Total over Docker's seven documented states, Podman's `stopping` and
+/// `stopped`, and defensive over bollard's `EMPTY`/`None`.
 pub(crate) fn map_container(state: &bollard::models::ContainerState, now: Timestamp) -> Mapped {
     use bollard::models::ContainerStateStatusEnum as S;
     match state.status {
@@ -71,8 +71,9 @@ pub(crate) fn map_container(state: &bollard::models::ContainerState, now: Timest
 
         // Exited: evidence from inspect. exit_info returning None shouldn't
         // happen for a genuinely exited container, so treat it defensively as
-        // unusable (same AgentError channel).
-        Some(S::EXITED) => match classify::exit_info(state) {
+        // unusable (same AgentError channel). Podman v5 and below report
+        // `stopped` for this same state (containers/podman#25591).
+        Some(S::EXITED) | Some(S::STOPPED) => match classify::exit_info(state) {
             Some(info) => Mapped::Report(ContainerState::Exited(info)),
             None => Mapped::DeadUnusable,
         },
@@ -240,6 +241,16 @@ mod tests {
         assert_eq!(info.code, 0);
         assert_eq!(info.cause, ExitCause::Natural);
         assert_eq!(info.runtime, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn podman_stopped_maps_like_exited() {
+        let s = with_status(exited_state(3), S::STOPPED);
+        let Mapped::Report(ContainerState::Exited(info)) = map_container(&s, now()) else {
+            panic!("expected Exited");
+        };
+        assert_eq!(info.code, 3);
+        assert_eq!(info.cause, ExitCause::Natural);
     }
 
     #[test]
