@@ -9,13 +9,17 @@
 //! aligning, or deduplicating a returned chunk. Amplification of the boundary
 //! second is metered by [`AGENT_LOG_RESUME_REPLAYED_CHUNKS_TOTAL`].
 //!
-//! After an exit the drain completes one of two ways (§8.2): the
-//! confirmed-dead signal (`died`, fired by `note_container_dead` — never by a
-//! mere claim, which can precede a limit kill) wins the race against the
-//! stream — the follower drops the follow stream and runs one `follow=false`
-//! [`catch_up`] fetch from the last forwarded second (some daemons hold a dead
-//! container's follow stream open for 1–2 s past the `die` event, and waiting
-//! that out delays reap) — or the stream EOFs on its own. Either way the
+//! After an exit the drain completes one of two ways (§8.2): the stream EOFs on
+//! its own — immediately, or within [`DIED_EOF_GRACE`] of the confirmed-dead
+//! signal (`died`, fired by `note_container_dead` — never by a mere claim, which
+//! can precede a limit kill) — or the grace runs out first, and the follower
+//! drops the follow stream and runs one `follow=false` [`catch_up`] fetch from
+//! the last forwarded second (some daemons hold a dead container's follow
+//! stream open for 1–2 s past the `die` event, and waiting that out delays
+//! reap). The grace exists because `died` routinely lands a few milliseconds
+//! *before* a prompt daemon's EOF (Podman: 6–12 ms), and the catch-up replays
+//! its boundary second: without it, an uninterrupted collection would store
+//! that second twice on every exit. Either way the
 //! follower makes its final flush and signals `drained`, which the session's
 //! `reap` awaits before removing the container. [`catch_up`] is the same
 //! at-least-once drain applied *once* to an already-dead container that reap
@@ -49,6 +53,13 @@ const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500
 /// reconnecting (docker-executor.md §8.2/§11) — avoids a hot loop against a
 /// flapping daemon; the resync boundary is the real safety net.
 const RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long the follower keeps reading the follow stream after `died` fires,
+/// waiting for the daemon's own EOF, before falling back to the [`catch_up`]
+/// fetch (docker-executor.md §8.2). An EOF inside the window completes the
+/// drain exactly once; the fallback replays the boundary second. Sized well
+/// above a prompt daemon's EOF lag (Podman 5.7: 6–12 ms) and well below the
+/// slow close the fast drain exists to skip (Colima: 1–2 s).
+const DIED_EOF_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Floor a µs [`Timestamp`] to the whole second below it (docker-executor.md
 /// §8.2): the logs API's `since` filter only accepts whole seconds, so the
@@ -176,7 +187,8 @@ pub(crate) fn spawn_follower(
             Eof,
             /// A stream error: reconnect after re-deriving the boundary.
             Reconnect,
-            /// The confirmed-dead signal fired: switch to the catch-up drain.
+            /// The confirmed-dead signal fired and the stream did not EOF within
+            /// [`DIED_EOF_GRACE`]: switch to the catch-up drain.
             Died,
         }
         loop {
@@ -226,6 +238,11 @@ pub(crate) fn spawn_follower(
             let flush = tokio::time::sleep(FLUSH_INTERVAL);
             tokio::pin!(flush);
             let mut flush_armed = false;
+            // Armed once `died` fires: the window the daemon's EOF has to land
+            // in before the catch-up fallback ([`DIED_EOF_GRACE`]).
+            let grace = tokio::time::sleep(DIED_EOF_GRACE);
+            tokio::pin!(grace);
+            let mut grace_armed = false;
 
             let end = loop {
                 tokio::select! {
@@ -282,15 +299,13 @@ pub(crate) fn spawn_follower(
                             break ConnEnd::Eof;
                         }
                     },
-                    result = died.wait_for(|dead| *dead), if !died_gone => match result {
-                        // Death was confirmed: flush and switch to the fast
-                        // catch-up drain instead of waiting out the daemon's
-                        // slow close of the dead follow stream.
+                    result = died.wait_for(|dead| *dead), if !died_gone && !grace_armed => match result {
+                        // Death was confirmed: give the daemon's own EOF a short
+                        // grace before switching to the catch-up drain, which
+                        // would replay the boundary second (§8.2).
                         Ok(_) => {
-                            if !buffer.is_empty() {
-                                hub.append_logs(std::mem::take(&mut buffer));
-                            }
-                            break ConnEnd::Died;
+                            grace.as_mut().reset(tokio::time::Instant::now() + DIED_EOF_GRACE);
+                            grace_armed = true;
                         }
                         // Sender gone without firing: reap or shutdown dropped
                         // the collector entry. Keep draining to EOF.
@@ -301,6 +316,15 @@ pub(crate) fn spawn_follower(
                             hub.append_logs(std::mem::take(&mut buffer));
                         }
                         flush_armed = false;
+                    }
+                    // The grace ran out with the dead container's stream still
+                    // open: flush and switch to the fast catch-up drain instead
+                    // of waiting out the daemon's slow close.
+                    _ = grace.as_mut(), if grace_armed => {
+                        if !buffer.is_empty() {
+                            hub.append_logs(std::mem::take(&mut buffer));
+                        }
+                        break ConnEnd::Died;
                     }
                 }
             };
@@ -1038,6 +1062,129 @@ mod tests {
                 .await
                 .is_err(),
             "exactly two connections; the drain ends at the catch-up"
+        );
+
+        stub.abort();
+        follower.abort();
+    }
+
+    /// §8.2 died-path grace: `died` fires a few milliseconds *before* the
+    /// daemon's own EOF (what Podman 5.7 does on every exit: 6–12 ms). Inside
+    /// [`DIED_EOF_GRACE`] the follower keeps reading, takes the EOF, and ends
+    /// the drain there — every line stored exactly once, no catch-up fetch, so
+    /// no boundary-second replay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eof_inside_the_died_grace_completes_the_drain_without_a_catch_up() {
+        let base = 1_600_000_000i64;
+        let (t1, t2, t3) = (base + 1, base + 2, base + 3);
+
+        let root = tempfile::TempDir::new().unwrap();
+        let sink = temp_sink(root.path().join("tel")).await;
+        let hub = TelemetryHub::new(
+            vec![HubSink {
+                sink: SinkInstance::Filesystem(sink.clone()),
+                kinds: vec![SinkKind::Logs],
+            }],
+            64,
+        );
+        let ids = ids();
+        let name = "cont-grace".to_string();
+
+        // One follow connection: two lines, then held until `release` fires,
+        // then one last line and a clean EOF 10 ms later — the daemon's close
+        // landing just after the agent has confirmed death.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (conn_tx, mut conn_rx) = mpsc::unbounded_channel::<String>();
+        let stub = tokio::spawn(async move {
+            let mut release_rx = Some(release_rx);
+            let mut held = Vec::new();
+            loop {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let head = read_head(&mut sock).await;
+                let _ = conn_tx.send(head.lines().next().unwrap_or("").to_string());
+                sock.write_all(RESP_HEAD).await.expect("write head");
+                let Some(release_rx) = release_rx.take() else {
+                    // Any further connection would be a catch-up: answer empty.
+                    sock.write_all(b"0\r\n\r\n").await.expect("terminator");
+                    continue;
+                };
+                for chunk in [
+                    frame_chunk(t1, STDOUT, "line-1"),
+                    frame_chunk(t2, STDOUT, "line-2"),
+                ] {
+                    sock.write_all(&chunk).await.expect("write frame");
+                }
+                sock.flush().await.expect("flush");
+                let _ = release_rx.await;
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+                sock.write_all(&frame_chunk(t3, STDOUT, "line-3"))
+                    .await
+                    .expect("write tail");
+                sock.write_all(b"0\r\n\r\n").await.expect("terminator");
+                sock.flush().await.expect("flush");
+                held.push(sock);
+            }
+        });
+
+        let docker = api::connect(&format!("tcp://127.0.0.1:{port}")).expect("connect");
+        let (drained_tx, mut drained_rx) = watch::channel(false);
+        let (died_tx, died_rx) = watch::channel(false);
+        let follower = spawn_follower(
+            docker,
+            hub.clone(),
+            Some(sink.clone()),
+            ids,
+            name,
+            None,
+            None,
+            died_rx,
+            drained_tx,
+        );
+
+        let first = tokio::time::timeout(StdDuration::from_secs(10), conn_rx.recv())
+            .await
+            .expect("the follow connection arrives")
+            .expect("request line");
+        assert_eq!(parse_follow(&first), Some(true));
+        wait_for_stored(&sink, ids, 2).await;
+
+        // Death is confirmed first; the daemon's EOF follows 10 ms later.
+        died_tx.send(true).expect("follower listens");
+        release_tx.send(()).expect("stub waits");
+
+        tokio::time::timeout(StdDuration::from_secs(10), async {
+            while !*drained_rx.borrow_and_update() {
+                drained_rx.changed().await.expect("drained sender lives");
+            }
+        })
+        .await
+        .expect("the follower signals drained on the in-grace EOF");
+        tokio::time::timeout(StdDuration::from_secs(10), hub.flush())
+            .await
+            .expect("hub drains");
+
+        let stored = sink
+            .log_chunks(&ids.job, &ids.attempt, None, LogQuery::Tail { n: 64 })
+            .await
+            .expect("read stored chunks");
+        let got: Vec<(i64, Vec<u8>)> = stored
+            .iter()
+            .map(|chunk| (chunk.at.as_micros() / 1_000_000, chunk.bytes.to_vec()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (t1, b"line-1\n".to_vec()),
+                (t2, b"line-2\n".to_vec()),
+                (t3, b"line-3\n".to_vec()),
+            ],
+            "an EOF inside the grace stores every line exactly once"
+        );
+        assert!(
+            conn_rx.try_recv().is_err(),
+            "no catch-up connection: the in-grace EOF ended the drain"
         );
 
         stub.abort();

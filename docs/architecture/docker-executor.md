@@ -734,11 +734,14 @@ by that much on every exit. Instead, **confirmation of death** — a `die`
 event, a resync listing filtered on exited/dead status, or terminal exit
 evidence from an inspect (a stop's evidence paths, a limit kill's
 post-kill evidence) — fires a per-container signal that the follower
-races against the stream: on the signal it drops the follow stream and
-runs one `follow=false` catch-up fetch from the last forwarded chunk's
-second — the same at-least-once boundary rule as recovery, so nothing
-already forwarded is dropped and at most the boundary second replays —
-then signals drained. A mere exit *claim* never fires it: the disk
+races against the stream. The signal opens a short grace (250 ms): a
+prompt daemon's EOF usually lands just *after* death is confirmed
+(Podman 5.7: 6–12 ms), and taking it ends the drain with every line
+stored exactly once. Only if the grace runs out does the follower drop
+the follow stream and run one `follow=false` catch-up fetch from the
+last forwarded chunk's second — the same at-least-once boundary rule as
+recovery, so nothing already forwarded is dropped and at most the
+boundary second replays — then signal drained. A mere exit *claim* never fires it: the disk
 enforcer claims before its SIGKILL is attempted, and draining then would
 end a still-running container's log collection early (and could not be
 undone if the kill failed). The signal channel is created with the
