@@ -7,7 +7,7 @@
 //! shared penalty), and bit-determinism (ADR 0019).
 
 use coppice_core::id::QuotaEntityId;
-use coppice_core::quota::{CostUnits, DecayPolicy, PriorityMultiplier, UsageState};
+use coppice_core::quota::{CostUnits, DecayPolicy, PriorityMultiplier, UsageState, MAX_PENALTY};
 use coppice_core::time::{Duration, Timestamp};
 use coppice_scheduler::score::{age_horizon, effective_score, penalty_product};
 use coppice_state::{PolicyConfig, QuotaEntity, QUOTA_TREE_DEPTH_CAP};
@@ -203,6 +203,7 @@ proptest! {
         entities.insert(leaf, entity(usage_lo.saturating_add(extra)));
         let hi = penalty_product(&entities, leaf, &policy, ts(0));
         prop_assert!(hi >= lo, "penalty must not fall as usage rises: {hi} < {lo}");
+        prop_assert!(hi <= MAX_PENALTY);
     }
 }
 
@@ -234,15 +235,17 @@ fn penalty_product_is_depth_capped() {
         } else {
             Some(QuotaEntityId(uuid::Uuid::from_u128(i)))
         };
-        // Every level is 2× over quota (penalty 4 at the default exponent).
+        // Every level is 9/8 over quota (penalty 81/64 at the default
+        // exponent): small enough that 32 levels stay under the penalty
+        // cap, large enough that the full chain would hit it.
         entities.insert(
             id,
             QuotaEntity {
                 parent,
                 name: String::new(),
-                quota: CostUnits(1_000_000),
+                quota: CostUnits(8_000_000),
                 usage: UsageState {
-                    usage: CostUnits(2_000_000),
+                    usage: CostUnits(9_000_000),
                     last_update: ts(0),
                 },
                 created_at: ts(0),
@@ -253,6 +256,12 @@ fn penalty_product_is_depth_capped() {
     }
     let leaf = QuotaEntityId(uuid::Uuid::from_u128(depth));
     let product = penalty_product(&entities, leaf, &policy, ts(0));
-    // Capped at 32 hops of 4× ⇒ exactly 4^32, not the full chain.
-    assert_eq!(product, 4.0_f64.powi(QUOTA_TREE_DEPTH_CAP as i32));
+    // Depth-capped at 32 hops ⇒ (81/64)^32 ≈ 1.9e3, well under the penalty
+    // cap the full chain would have reached.
+    let expected = (81.0_f64 / 64.0).powi(QUOTA_TREE_DEPTH_CAP as i32);
+    assert!(expected < MAX_PENALTY);
+    assert!(
+        ((product - expected) / expected).abs() < 1e-12,
+        "expected {expected}, got {product}"
+    );
 }

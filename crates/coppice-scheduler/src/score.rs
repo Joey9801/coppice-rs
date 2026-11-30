@@ -21,10 +21,9 @@
 //!   from replicated policy, so within one entity "priority buys a bounded
 //!   head-start measured in half-lives".
 //! - the penalty divides the whole numerator (ADR 0047): an entity at penalty
-//!   `P` ages at `w / P` points per horizon. Aging survives any finite
-//!   penalty; an infinite penalty (zero quota, nonzero usage) scores zero,
-//!   which ranks last under contention but is not an admission rule: the
-//!   pass still seats a zero-scoring candidate that fits.
+//!   `P` ages at `w / P` points per horizon. `P` is capped at
+//!   [`quota::MAX_PENALTY`], so it is always finite and aging survives every
+//!   penalty.
 //!
 //! Everything here is `f64` on ADR 0019's derived side of the line: scores
 //! order a proposal and are discarded; only the resulting placement decisions
@@ -60,8 +59,8 @@ pub const DEFAULT_AGE_WEIGHT: f64 = 1.0;
 ///
 /// Guaranteed NaN-free: the numerator is finite and `>= 0` (a finite
 /// multiplier plus a finite, non-negative age credit — age is clamped at zero
-/// and the horizon at one microsecond), the penalty product lies in
-/// `[1, +∞]`, and `finite / +∞ == 0`.
+/// and the horizon at one microsecond) and the penalty product lies in
+/// `[1, MAX_PENALTY]`.
 pub fn effective_score(
     multiplier: PriorityMultiplier,
     penalty_product: f64,
@@ -85,6 +84,10 @@ pub fn effective_score(
 /// brought forward to `now` with the replicated integer decay
 /// ([`DecayPolicy::decay_between`]) before the float ratio is taken, so the
 /// only floats are the derived ratio and penalty (ADR 0019).
+///
+/// The product is capped at [`quota::MAX_PENALTY`], like each factor, so a
+/// deep path of heavily over-quota ancestors cannot multiply past the ceiling
+/// either (ADR 0047).
 pub fn penalty_product(
     entities: &BTreeMap<QuotaEntityId, QuotaEntity>,
     leaf: QuotaEntityId,
@@ -105,7 +108,7 @@ pub fn penalty_product(
         );
         cur = e.parent;
     }
-    product
+    product.min(quota::MAX_PENALTY)
 }
 
 /// The age horizon `H`: the decay half-life implied by the replicated decay
@@ -236,16 +239,14 @@ mod tests {
     }
 
     #[test]
-    fn infinite_penalty_scores_zero_whatever_the_age() {
+    fn the_capped_penalty_still_ages() {
         let h = age_horizon(&DecayPolicy::DEFAULT);
-        for (m, age) in [
-            (PriorityMultiplier::from_integer(10), half(h)),
-            (PriorityMultiplier::ONE, h.saturating_mul(1_000)),
-            (PriorityMultiplier::ONE, Duration::ZERO),
-        ] {
-            let s = effective_score(m, f64::INFINITY, ts(), ts() + age, h, 1.0);
-            assert_eq!(s, 0.0, "an infinite penalty ranks last, not NaN");
-        }
+        let m = PriorityMultiplier::ONE;
+        let p = quota::MAX_PENALTY;
+        let fresh = effective_score(m, p, ts(), ts(), h, 1.0);
+        let aged = effective_score(m, p, ts(), ts() + h.saturating_mul(1_000), h, 1.0);
+        assert!(fresh > 0.0, "the capped penalty never scores zero");
+        assert!(aged > fresh, "aging survives the capped penalty");
     }
 
     #[test]
@@ -281,6 +282,29 @@ mod tests {
         entities.insert(leaf, entity(Some(root), 1_000_000, 3_000_000));
         let p = penalty_product(&entities, leaf, &policy, ts());
         assert!((p - 36.0).abs() < 1e-9, "expected 9 * 4, got {p}");
+    }
+
+    #[test]
+    fn penalty_product_is_capped_even_over_a_zero_quota_ancestor() {
+        // The review case: a team's quota lowered to zero while it still
+        // holds usage. Apply now refuses that, but the walk must stay finite
+        // for any entity map, and the cap holds for the whole product, not
+        // just each factor.
+        let policy = PolicyConfig::default();
+        let team = QuotaEntityId::new();
+        let user = QuotaEntityId::new();
+        let mut entities = BTreeMap::new();
+        entities.insert(team, entity(None, 0, 100));
+        entities.insert(user, entity(Some(team), 1_000_000, 3_000_000));
+        let p = penalty_product(&entities, user, &policy, ts());
+        assert_eq!(p, quota::MAX_PENALTY);
+        // Two ancestors each at the factor cap still multiply to the cap.
+        entities.insert(team, entity(None, 1, 1_000_000_000));
+        entities.insert(user, entity(Some(team), 1, 1_000_000_000));
+        assert_eq!(
+            penalty_product(&entities, user, &policy, ts()),
+            quota::MAX_PENALTY
+        );
     }
 
     #[test]
