@@ -74,6 +74,16 @@ describe('EntityForm (segment names, ADR 0045)', () => {
     expect(submit()).toBeDisabled()
   })
 
+  it('blocks a quota that rounds to zero µCU (ADR 0047)', () => {
+    render(<EntityForm mode="edit" entity={EVALS} allEntities={ALL} onDone={() => {}} />)
+    for (const value of ['0', '0.0000001']) {
+      fireEvent.change(screen.getByLabelText(/quota/i), { target: { value } })
+      expect(submit()).toBeDisabled()
+    }
+    fireEvent.change(screen.getByLabelText(/quota/i), { target: { value: '0.000001' } })
+    expect(submit()).toBeEnabled()
+  })
+
   it('flags a sibling clash before round-tripping', () => {
     render(<EntityForm mode="create" parent={RESEARCH} allEntities={ALL} onDone={() => {}} />)
     fireEvent.change(nameInput(), { target: { value: 'evals' } })

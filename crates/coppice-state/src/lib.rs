@@ -1065,6 +1065,11 @@ pub enum RejectionReason {
     /// and the rule.
     #[error("{0}")]
     InvalidQuotaEntityName(String),
+    /// The quota was zero. A quota must be at least
+    /// [`coppice_core::quota::MIN_QUOTA`]: a zero quota makes any usage an
+    /// infinite over-quota ratio (ADR 0047).
+    #[error("quota entity {0} must have a quota of at least 1 µCU")]
+    ZeroQuota(QuotaEntityId),
     /// Another entity under the same parent (or another root) already holds
     /// the name (ADR 0045).
     #[error("quota entity name {name:?} is already taken under the same parent by {holder}")]

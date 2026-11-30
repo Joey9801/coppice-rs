@@ -108,9 +108,9 @@ pub enum QuotaCommand {
         /// entities cannot be renamed or moved onto a path another holds.
         #[arg(long, conflicts_with = "file")]
         entity: Option<QuotaEntityId>,
-        /// Soft quota, as a stock in µCU (ADR 0019). Required unless
-        /// `--file` is given.
-        #[arg(long, conflicts_with = "file")]
+        /// Soft quota, as a stock in µCU (ADR 0019); at least 1 (ADR 0047).
+        /// Required unless `--file` is given.
+        #[arg(long, conflicts_with = "file", value_parser = clap::value_parser!(u64).range(1..))]
         quota_ucu: Option<u64>,
         /// The entity's preemption switch (ADR 0044 §1): `false` switches
         /// preemption off for the entity's whole subtree. Omit to leave an
@@ -440,6 +440,12 @@ async fn configure(
     let (path, entity, quota_ucu, preemptible) = match file {
         Some(file) => {
             let spec = QuotaEntityFile::load(file)?;
+            // The flag's own range check, for the file form (ADR 0047).
+            anyhow::ensure!(
+                spec.quota >= 1,
+                "{}: quota must be at least 1 µCU",
+                file.display()
+            );
             (spec.path, spec.id, spec.quota, spec.preemptible)
         }
         None => {

@@ -1529,6 +1529,12 @@ impl StateMachine {
     // ---- Admin / policy ----
 
     fn configure_quota_entity(&mut self, c: &ConfigureQuotaEntity) -> ApplyResult {
+        // A property of the command alone, on create and update alike: an
+        // update to zero is exactly how a team with usage would reach an
+        // infinite penalty (ADR 0047).
+        if c.quota < quota::MIN_QUOTA {
+            return Err(RejectionReason::ZeroQuota(c.entity));
+        }
         let verb = Verb::ConfigureQuotaEntity {
             entity: &c.entity,
             parent: c.parent.as_ref(),

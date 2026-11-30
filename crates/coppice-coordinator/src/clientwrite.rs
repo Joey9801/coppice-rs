@@ -396,6 +396,7 @@ pub(crate) fn rejection_kind_from_pb(raw: i32) -> RejectionKind {
         Ok(Pb::AuthorizationLockout) => RejectionKind::AuthorizationLockout,
         Ok(Pb::UnknownNode) => RejectionKind::UnknownNode,
         Ok(Pb::InvalidQuotaEntityName) => RejectionKind::InvalidQuotaEntityName,
+        Ok(Pb::ZeroQuota) => RejectionKind::ZeroQuota,
         Ok(Pb::Unspecified) | Err(_) => RejectionKind::Other,
     }
 }
@@ -414,6 +415,7 @@ pub(crate) fn rejection_kind_to_pb(
         RejectionKind::AuthorizationLockout => Pb::AuthorizationLockout,
         RejectionKind::UnknownNode => Pb::UnknownNode,
         RejectionKind::InvalidQuotaEntityName => Pb::InvalidQuotaEntityName,
+        RejectionKind::ZeroQuota => Pb::ZeroQuota,
     }
 }
 
@@ -1347,6 +1349,7 @@ mod tests {
             RejectionKind::AuthorizationLockout,
             RejectionKind::UnknownNode,
             RejectionKind::InvalidQuotaEntityName,
+            RejectionKind::ZeroQuota,
         ] {
             assert_eq!(
                 rejection_kind_from_pb(rejection_kind_to_pb(kind) as i32),

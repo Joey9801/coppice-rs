@@ -3249,9 +3249,10 @@ export class MockWorld {
     if (
       !Number.isFinite(input.quotaUcu) ||
       !Number.isInteger(input.quotaUcu) ||
-      input.quotaUcu < 0
+      input.quotaUcu < 1
     ) {
-      throw new MockInvalid('quotaUcu must be a non-negative integer')
+      // A zero quota is refused like the HTTP handler does (ADR 0047).
+      throw new MockInvalid('quotaUcu must be a positive integer')
     }
     // `parent` is a ref on the wire (id or path); either way, one that names
     // nothing is a 409 `UnknownQuotaEntity`, naming what was sent.

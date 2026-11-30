@@ -56,6 +56,49 @@ fn a_name_outside_the_segment_grammar_is_rejected_at_apply() {
     }
 }
 
+/// ADR 0047: a zero quota would make any usage an infinite penalty for the
+/// entity and every descendant, so apply refuses it on create and on update.
+#[test]
+fn a_zero_quota_is_rejected_on_create_and_update() {
+    let mut sm = tree();
+    let zero = |entity, parent, name: &str| {
+        Command::ConfigureQuotaEntity(ConfigureQuotaEntity {
+            entity,
+            parent,
+            name: name.into(),
+            quota: CostUnits::ZERO,
+            updated_at: base_ts(),
+            actor: None,
+            preemptible: None,
+        })
+    };
+    assert_eq!(
+        sm.apply(&zero(qid(9), None, "fresh")).unwrap_err(),
+        RejectionReason::ZeroQuota(qid(9))
+    );
+    assert!(!sm.quota_entities.contains_key(&qid(9)));
+    // The review case: lowering an existing team's quota to zero.
+    assert_eq!(
+        sm.apply(&zero(qid(2), Some(qid(1)), "eng")).unwrap_err(),
+        RejectionReason::ZeroQuota(qid(2))
+    );
+    assert_eq!(sm.quota_entities[&qid(2)].quota, CostUnits(1_000_000));
+    // One µCU is the floor, and is accepted.
+    apply_ok(
+        &mut sm,
+        Command::ConfigureQuotaEntity(ConfigureQuotaEntity {
+            entity: qid(2),
+            parent: Some(qid(1)),
+            name: "eng".into(),
+            quota: CostUnits(1),
+            updated_at: base_ts(),
+            actor: None,
+            preemptible: None,
+        }),
+    );
+    assert_eq!(sm.quota_entities[&qid(2)].quota, CostUnits(1));
+}
+
 #[test]
 fn a_sibling_clash_is_rejected_on_create() {
     let mut sm = tree();

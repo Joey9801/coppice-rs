@@ -879,6 +879,12 @@ async fn configure_quota_entity<P: ControlPlane>(
     // The segment grammar is a property of the request alone (ADR 0045), so
     // it is a 400 here rather than a round trip to apply's backstop.
     entity_ref::validate_segment(&request.name).map_err(|e| HttpError::invalid(e.to_string()))?;
+    // So is a zero quota, which apply refuses for the same reason (ADR 0047).
+    if request.quota_ucu == 0 {
+        return Err(HttpError::invalid(
+            "quota_ucu must be at least 1: a zero quota makes any usage an infinite penalty",
+        ));
+    }
     precheck(
         &*plane,
         &actor,
@@ -3622,6 +3628,39 @@ mod tests {
         .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(body_json(response).await["code"], "REJECTED");
+    }
+
+    #[tokio::test]
+    async fn configure_quota_entity_with_a_zero_quota_is_invalid_argument() {
+        // Pre-checked at the edge (ADR 0047): the mock would accept it.
+        let entity = QuotaEntityId::new();
+        let response = app(None)
+            .oneshot(post_json(
+                "/api/v1/quota-entities",
+                &format!(r#"{{ "entity": "{entity}", "name": "team", "quota_ucu": 0 }}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["code"], "INVALID_ARGUMENT");
+    }
+
+    #[tokio::test]
+    async fn configure_quota_entity_maps_apply_s_zero_quota_backstop_to_400() {
+        let entity = QuotaEntityId::new();
+        let response = app(Some(|| {
+            ApiError::Rejected(coppice_state::RejectionReason::ZeroQuota(
+                QuotaEntityId::new(),
+            ))
+        }))
+        .oneshot(post_json(
+            "/api/v1/quota-entities",
+            &format!(r#"{{ "entity": "{entity}", "name": "team", "quota_ucu": 1000 }}"#),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["code"], "INVALID_ARGUMENT");
     }
 
     #[tokio::test]

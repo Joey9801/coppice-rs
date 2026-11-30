@@ -526,6 +526,10 @@ pub enum RejectionKind {
     /// request (400) everywhere. The HTTP edge pre-checks the grammar, so
     /// this is the backstop for a request that skipped that check.
     InvalidQuotaEntityName,
+    /// A zero quota (ADR 0047): a malformed request (400) everywhere. The
+    /// HTTP edge pre-checks it, so this is the backstop for a request that
+    /// skipped that check.
+    ZeroQuota,
 }
 
 impl RejectionKind {
@@ -540,6 +544,7 @@ impl RejectionKind {
             R::AuthorizationLockout => RejectionKind::AuthorizationLockout,
             R::UnknownNode(_) => RejectionKind::UnknownNode,
             R::InvalidQuotaEntityName(_) => RejectionKind::InvalidQuotaEntityName,
+            R::ZeroQuota(_) => RejectionKind::ZeroQuota,
             _ => RejectionKind::Other,
         }
     }
