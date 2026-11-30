@@ -724,7 +724,10 @@ This composes with segment rolls because recovery only appends to the
 open database: closed segments are never modified and no cross-file
 transaction is required. Operationally, the daemon must use the `local`
 or `json-file` log driver; its `max-size`/`max-file` rotation bounds how
-far back a long-dead agent can catch up.
+far back a long-dead agent can catch up. Podman's Docker-compatible API
+accepts the same options but ignores `max-file` and empties its single
+`k8s-file` log whenever it reaches `max-size`, so on Podman a size cap
+can leave catch-up only the few lines written since the last truncation.
 
 After an exit, the follower drains before the session's `reap` removes
 the container — but it does not wait for the daemon to close the follow
