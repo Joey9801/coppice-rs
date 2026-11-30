@@ -137,6 +137,8 @@ fn rejection_code(kind: RejectionKind) -> ErrorCode {
         // A name outside the ADR 0045 grammar is a malformed request on every
         // endpoint that can carry one, never a race.
         RejectionKind::InvalidQuotaEntityName => ErrorCode::InvalidArgument,
+        // So is a zero quota (ADR 0047).
+        RejectionKind::ZeroQuota => ErrorCode::InvalidArgument,
         RejectionKind::Other
         | RejectionKind::UnknownQuotaEntity
         | RejectionKind::InvalidAuthorization
@@ -191,7 +193,8 @@ pub fn authorization_error(e: ApiError) -> HttpError {
         RejectionKind::PermissionDenied
         | RejectionKind::Other
         | RejectionKind::UnknownNode
-        | RejectionKind::InvalidQuotaEntityName => e.into(),
+        | RejectionKind::InvalidQuotaEntityName
+        | RejectionKind::ZeroQuota => e.into(),
     }
 }
 

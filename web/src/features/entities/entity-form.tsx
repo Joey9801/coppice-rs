@@ -89,7 +89,9 @@ export function EntityForm(props: EntityFormProps) {
   const showNameError = nameError !== null && segment !== ''
 
   const quotaCu = Number(quotaInput)
-  const quotaValid = quotaInput.trim() !== '' && Number.isFinite(quotaCu) && quotaCu >= 0
+  // At least 1 µCU once converted: the server refuses a zero quota (ADR 0047).
+  const quotaValid =
+    quotaInput.trim() !== '' && Number.isFinite(quotaCu) && costUnitsToUcu(quotaCu) >= 1
   const canSubmit = nameError === null && quotaValid && !mutation.isPending
 
   const submit = (event: React.FormEvent) => {

@@ -478,6 +478,9 @@ message ForwardWriteOutcome {
     // everywhere. The HTTP edge pre-checks the grammar, so this reaches a
     // client only if that check was skipped.
     REJECTION_KIND_INVALID_QUOTA_ENTITY_NAME = 6;
+    // A zero quota (ADR 0047): 400 everywhere. The HTTP edge pre-checks it,
+    // so this reaches a client only if that check was skipped.
+    REJECTION_KIND_ZERO_QUOTA = 7;
   }
   // The receiver is not the leader (the forwarder's view was stale, or
   // leadership moved under it). It never forwards again — the originating
