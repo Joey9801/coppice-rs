@@ -266,7 +266,7 @@ pub async fn daemon_capacity(docker: &Docker) -> Option<(u32, u64)> {
 
 /// The HTTP status code carried by a bollard error, when it is a server-side
 /// response error. The lifecycle layer matches on 404/409 (304 never surfaces
-/// here — bollard treats it as success, see `lifecycle::stop`).
+/// here — bollard returns it as an `Ok` variant, see `lifecycle::stop`).
 pub(crate) fn status_code(err: &bollard::errors::Error) -> Option<u16> {
     match err {
         bollard::errors::Error::DockerResponseServerError { status_code, .. } => Some(*status_code),
