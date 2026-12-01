@@ -74,9 +74,9 @@ export function formatUcuRatePerHour(rateUcuPerSecond: number): string {
 
 /**
  * A cost/scheduling multiplier: "×2", "×1.5" (trimmed to a few sig figs), or
- * "unbounded" for a non-finite multiplier (e.g. a zero-quota entity's
- * penalty, which the wire serializes as `null` and the real client maps to
- * `Infinity` — see `real-client.ts`'s `orInfinity`).
+ * "unbounded" for a non-finite multiplier (a `null` penalty or ratio on the
+ * wire, which the real client maps to `Infinity` — see `real-client.ts`'s
+ * `orInfinity`; unreachable from a real cluster since ADR 0047).
  */
 export function formatMultiplier(multiplier: number): string {
   if (!Number.isFinite(multiplier)) return 'unbounded'

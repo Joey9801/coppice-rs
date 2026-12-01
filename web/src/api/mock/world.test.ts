@@ -146,19 +146,18 @@ function assertInvariants(world: MockWorld, nowUs: number): void {
       expect(detail.accrual).toBeNull()
       expect(detail.queue).not.toBeNull()
       const q = detail.queue!
-      expect(q.multiplier).toBeGreaterThanOrEqual(1)
+      // A backfill class sits below the default multiplier (ADR 0047).
+      expect(q.multiplier).toBeGreaterThan(0)
       expect(q.ageSeconds).toBeGreaterThanOrEqual(0)
       expect(q.penaltyChain.length).toBeGreaterThanOrEqual(1)
-      // The penalty product is the product of the chain's links (and every
-      // link is ≥ 1), so the explainer is internally consistent.
+      // The penalty product is the product of the chain's links, capped at
+      // 10⁶ like each link (ADR 0047), so the explainer is internally
+      // consistent and always finite.
       const product = q.penaltyChain.reduce((p, c) => p * c.penalty, 1)
-      if (Number.isFinite(q.penaltyProduct)) {
-        expect(q.penaltyProduct).toBeCloseTo(product, 9)
-      } else {
-        expect(q.penaltyProduct).toBe(Number.POSITIVE_INFINITY)
-        expect(product).toBe(Number.POSITIVE_INFINITY)
-      }
+      expect(q.penaltyProduct).toBeCloseTo(Math.min(1e6, product), 9)
       expect(q.penaltyProduct).toBeGreaterThanOrEqual(1)
+      expect(q.penaltyProduct).toBeLessThanOrEqual(1e6)
+      for (const link of q.penaltyChain) expect(link.penalty).toBeLessThanOrEqual(1e6)
       // No attempt has a live (non-terminal) allocation for a queued job.
       for (const attempt of detail.attempts) {
         expect(attempt.state).toBe('Terminal')
@@ -1185,5 +1184,65 @@ describe('mock directional logs', () => {
     expect(later.entries.slice(0, head.entries.length).map((e) => e.id)).toEqual(
       head.entries.map((e) => e.id),
     )
+  })
+})
+
+describe('mock queue scoring (ADR 0047)', () => {
+  // `score` and `penaltyProduct` are private: the mock ranks inside its own
+  // tick, so reach in through a structural view rather than widening the API.
+  interface ScoringJob {
+    spec: { priority: number; quotaEntity: string }
+    submittedAtUs: number
+  }
+  interface ScoringView {
+    jobs: Map<string, ScoringJob>
+    score(job: ScoringJob): number
+    penaltyProduct(entityId: string): number
+  }
+  interface EntityUsage {
+    parent: string | null
+    usageUcu: number
+    quotaUcu: number
+  }
+  const HOUR = 3_600_000_000
+  const H = 24 * HOUR
+
+  function setup() {
+    const view = new MockWorld(NOW_US) as unknown as ScoringView
+    const base = [...view.jobs.values()][0]!
+    const job = (priority: number, ageUs: number): ScoringJob => ({
+      ...base,
+      spec: { ...base.spec, priority },
+      submittedAtUs: NOW_US - ageUs,
+    })
+    return { view, job, p: view.penaltyProduct(base.spec.quotaEntity) }
+  }
+
+  it('divides the whole numerator, age credit included, by the penalty', () => {
+    const { view, job, p } = setup()
+    // Default class: m = 1, w_age = 0.5 per horizon.
+    expect(view.score(job(0, 0))).toBeCloseTo(1 / p, 12)
+    expect(view.score(job(0, 2 * H))).toBeCloseTo((1 + 0.5 * 2) / p, 12)
+  })
+
+  it('never ages a backfill class, so fresh default work stays ahead', () => {
+    const { view, job } = setup()
+    const weeksOldBackfill = view.score(job(-1, 30 * 24 * HOUR))
+    expect(weeksOldBackfill).toBe(view.score(job(-1, 0)))
+    expect(view.score(job(0, 0))).toBeGreaterThan(weeksOldBackfill)
+  })
+
+  it('caps the penalty product at 10⁶', () => {
+    const { view, job } = setup()
+    const entities = (view as unknown as { entities: Map<string, EntityUsage> }).entities
+    const leaf = job(0, 0).spec.quotaEntity
+    // 10⁴× over quota is a 10⁸ quadratic penalty, far past the ceiling.
+    let cur = entities.get(leaf)
+    while (cur) {
+      cur.usageUcu = cur.quotaUcu * 10_000
+      cur = cur.parent ? entities.get(cur.parent) : undefined
+    }
+    expect(view.penaltyProduct(leaf)).toBe(1e6)
+    expect(view.score(job(0, 0))).toBe(1 / 1e6)
   })
 })

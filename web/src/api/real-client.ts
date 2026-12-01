@@ -869,8 +869,9 @@ function mapJobSpec(s: WireJobSpecView): JobSpec {
 
 /**
  * `over_quota_ratio`/`penalty` are `f64` on the server and serialize as JSON
- * `null` when infinite (a zero-quota entity with nonzero usage — see the
- * dto.rs `QuotaEntityNode` doc comment); JSON has no infinity. Modeled as
+ * `null` when infinite; JSON has no infinity. Since ADR 0047 the server
+ * refuses a zero quota and caps the penalty at 10⁶, so a real cluster no
+ * longer sends `null`, but the wire type still allows it. Modeled as
  * `number | null` here and mapped to `Number.POSITIVE_INFINITY` below so the
  * app-side type stays a plain `number` with the honest in-memory value.
  */

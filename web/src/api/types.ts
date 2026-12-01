@@ -407,7 +407,10 @@ export interface JobSummary {
  * snapshot, never be recomputed per request.
  */
 export interface QueuePositionExplainer {
-  /** Priority multiplier m(j) from the job's priority class (≥ 1). */
+  /**
+   * Priority multiplier m(j) from the job's priority class. Usually ≥ 1; a
+   * backfill class may sit below the default (ADR 0047).
+   */
   multiplier: number
   /** One entry per quota entity from leaf to root. */
   penaltyChain: Array<{
@@ -420,10 +423,10 @@ export interface QueuePositionExplainer {
     quotaUcu: number
     /** usage/quota above 1.0 counts against you. */
     overQuotaRatio: number
-    /** This entity's multiplicative penalty ≥ 1. */
+    /** This entity's multiplicative penalty, in [1, 10⁶] (ADR 0047). */
     penalty: number
   }>
-  /** Product of the chain penalties, P(j). Infinite when any link is. */
+  /** Product of the chain penalties, P(j), capped at 10⁶ (ADR 0047). */
   penaltyProduct: number
   /** Seconds since submission (the input to the scheduler's age credit). */
   ageSeconds: number

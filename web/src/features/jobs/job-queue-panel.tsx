@@ -22,13 +22,14 @@ function sig(n: number, digits = 4): string {
  * Why a queued job sits where it does, in operator terms.
  *
  * The scheduler ranks queued jobs by an effective score with three inputs:
- * the job's priority class, the quota pressure along its entity path, and a
- * small credit that grows as the job waits. This panel explains each input
+ * the job's priority class, a credit that grows as the job waits, and the
+ * quota pressure along its entity path, which divides the other two
+ * (ADR 0047: `(m + w(class) · age / H) / P`). This panel explains each input
  * from the terms the server actually provides — it never shows a literal
  * queue position or a "final" score, because the server does not compute
- * one: ranking happens inside the scheduler pass, and the age term's weight
- * is scheduler-local. The quotient below is the priority term only; raw
- * arithmetic is secondary detail, not the headline.
+ * one: ranking happens inside the scheduler pass, and the per-class age
+ * weights are scheduler-local. The quotient below is the priority share
+ * only; raw arithmetic is secondary detail, not the headline.
  */
 export function JobQueuePanel({ queue }: { queue: QueuePositionExplainer }) {
   const overQuota = queue.penaltyChain.filter((l) => l.overQuotaRatio > 1)
@@ -41,9 +42,9 @@ export function JobQueuePanel({ queue }: { queue: QueuePositionExplainer }) {
       </CardHeader>
       <CardContent className="space-y-6 p-4">
         <p className="text-sm text-muted-foreground">
-          The scheduler admits queued jobs by <span className="text-foreground">priority</span>,
-          discounted by <span className="text-foreground">quota pressure</span> and lifted by a{' '}
-          <span className="text-foreground">waiting credit</span>. This is what it sees for this
+          The scheduler admits queued jobs by <span className="text-foreground">priority</span> plus
+          a <span className="text-foreground">waiting credit</span>, both divided by{' '}
+          <span className="text-foreground">quota pressure</span>. This is what it sees for this
           job:
         </p>
 
@@ -54,7 +55,7 @@ export function JobQueuePanel({ queue }: { queue: QueuePositionExplainer }) {
               ×{sig(queue.multiplier)}
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              The job's priority class multiplies its ranking directly.
+              The job's priority class sets the base of its ranking.
             </p>
           </div>
           <div className="rounded-lg border bg-muted/30 p-3">
@@ -71,8 +72,8 @@ export function JobQueuePanel({ queue }: { queue: QueuePositionExplainer }) {
               {overQuota.length === 0
                 ? 'Every entity on the path is within quota — no discount.'
                 : overQuota.length === 1 && overQuota[0]
-                  ? `${overQuota[0].path} is over quota, discounting the ranking.`
-                  : `${overQuota.length} entities are over quota, discounting the ranking.`}
+                  ? `${overQuota[0].path} is over quota, dividing priority and waiting credit alike.`
+                  : `${overQuota.length} entities are over quota, dividing priority and waiting credit alike.`}
             </p>
           </div>
           <div className="rounded-lg border bg-muted/30 p-3">
@@ -81,10 +82,10 @@ export function JobQueuePanel({ queue }: { queue: QueuePositionExplainer }) {
               {formatDuration(queue.ageSeconds)}
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              Waiting earns a credit that quota pressure cannot reduce, giving this job a permanent
-              head start over anything submitted after it. Every queued job's credit grows at the
-              same rate, so waiting does not reorder jobs already in the queue — that shifts as
-              quota usage decays.
+              Waiting earns a credit at a rate set by the job's priority class; a backfill class may
+              earn none at all. Quota pressure divides the credit too, so an over-quota entity's
+              jobs gain ground more slowly. Jobs of one class from one entity earn it at the same
+              rate, so waiting alone never reorders them.
             </p>
           </div>
         </div>
@@ -141,21 +142,26 @@ export function JobQueuePanel({ queue }: { queue: QueuePositionExplainer }) {
         <details className="text-sm">
           <summary className="cursor-pointer text-muted-foreground">Score arithmetic</summary>
           <div className="mt-2 rounded-lg border bg-muted/30 p-3 font-mono text-xs">
-            priority term = <span title="priority multiplier">{sig(queue.multiplier)}</span>
-            <span className="text-muted-foreground"> ÷ </span>
-            <span title="penalty product">{sig(pressure)}</span>
-            <span className="text-muted-foreground"> = </span>
-            <span className="font-semibold text-foreground">
-              {sig(queue.multiplier / pressure)}
-            </span>
-            <span className="text-muted-foreground">
-              {' '}
-              + waiting credit (computed by the scheduler)
-            </span>
+            <div>
+              score = (<span title="priority multiplier">{sig(queue.multiplier)}</span>
+              <span className="text-muted-foreground"> + waiting credit</span>)
+              <span className="text-muted-foreground"> ÷ </span>
+              <span title="penalty product">{sig(pressure)}</span>
+            </div>
+            <div className="mt-1">
+              priority share = {sig(queue.multiplier)}
+              <span className="text-muted-foreground"> ÷ </span>
+              {sig(pressure)}
+              <span className="text-muted-foreground"> = </span>
+              <span className="font-semibold text-foreground">
+                {sig(queue.multiplier / pressure)}
+              </span>
+            </div>
           </div>
           <p className="mt-2 text-xs text-muted-foreground">
-            The scheduler ranks by this priority term plus a waiting credit it computes itself, so
-            the total is not shown here. Entities over quota divide the ranking; waiting adds to it.
+            The waiting credit depends on scheduler-side weights for each priority class, so the
+            total is not shown here. Entities over quota divide the whole score, waiting credit
+            included.
           </p>
         </details>
       </CardContent>

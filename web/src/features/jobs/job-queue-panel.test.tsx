@@ -80,7 +80,9 @@ describe('JobQueuePanel', () => {
     expect(screen.getByText('Ranking discount')).toBeInTheDocument()
     // Over-quota links are flagged as the discount source; within-quota ones
     // read as no pressure.
-    expect(screen.getByText(/over quota, discounting the ranking/)).toBeInTheDocument()
+    expect(
+      screen.getByText(/over quota, dividing priority and waiting credit alike/),
+    ).toBeInTheDocument()
   })
 
   it('reads as no pressure when every entity is within quota', () => {
@@ -112,12 +114,49 @@ describe('JobQueuePanel', () => {
     // The composed figure lives behind the disclosure, not the headline.
     const details = screen.getByText('Score arithmetic').closest('details')!
     expect(details).not.toHaveAttribute('open')
-    expect(details).toHaveTextContent('priority term')
+    // ADR 0047's shape: the penalty divides priority and waiting credit
+    // together, and the priority share is the only figure computed here.
+    expect(details).toHaveTextContent('score = (2 + waiting credit) ÷ 16')
+    expect(details).toHaveTextContent('priority share = 2 ÷ 16 = 0.125')
     // The age credit is the scheduler's own composition — never presented
     // as a number this panel invented.
-    expect(details).toHaveTextContent(/waiting credit \(computed by the scheduler\)/)
+    expect(details).toHaveTextContent(/scheduler-side weights for each priority class/)
   })
 
+  it('tells the waiting credit apart by class and divides it by quota pressure', () => {
+    render(<JobQueuePanel queue={explainer()} />)
+
+    expect(screen.getByText(/a backfill class may earn none at all/)).toBeInTheDocument()
+    expect(screen.getByText(/Quota pressure divides the credit too/)).toBeInTheDocument()
+    expect(screen.queryByText(/quota pressure cannot reduce/)).not.toBeInTheDocument()
+  })
+
+  it('renders a penalty at the 10⁶ ceiling (ADR 0047)', () => {
+    render(
+      <JobQueuePanel
+        queue={explainer({
+          penaltyChain: [
+            {
+              entity: 'quota-00000000-0000-0000-0000-000000000001',
+              name: 'far-over-team',
+              path: 'acme/far-over-team',
+              usageUcu: 5_000_000,
+              quotaUcu: 1_000,
+              overQuotaRatio: 5_000,
+              penalty: 1_000_000,
+            },
+          ],
+          penaltyProduct: 1_000_000,
+        })}
+      />,
+    )
+
+    expect(screen.getByText('÷1000000')).toBeInTheDocument()
+  })
+
+  // The server caps the penalty and refuses a zero quota (ADR 0047), so this
+  // is unreachable from a real cluster; the wire still allows `null` (read
+  // back as Infinity), and the panel must not turn it into NaN.
   it('renders an infinite penalty product without showing NaN', () => {
     render(
       <JobQueuePanel
