@@ -127,10 +127,18 @@ const REGULAR_DRAIN = {
 /** A simulation µs span → the whole seconds a view type carries. */
 const secondsOf = (us: number): number => Math.trunc(us / SECOND_US)
 
-/** Priority class → scheduling multiplier m(j) (ADR 0021). */
-const PRIORITY_MULTIPLIER: Record<number, number> = { 0: 1, 1: 2, 2: 4 }
+/**
+ * Priority class → scheduling multiplier m(j) (ADR 0021). Class -1 is a
+ * backfill class (ADR 0047): half the default multiplier, and it never ages.
+ */
+const PRIORITY_MULTIPLIER: Record<number, number> = { [-1]: 0.5, 0: 1, 1: 2, 2: 4 }
+/** Default age weight `w_age`, for every class without an override. */
 const W_AGE = 0.5
+/** Per-class age weights (ADR 0047's `[scheduler.age_weights]`). */
+const AGE_WEIGHTS: Record<number, number> = { [-1]: 0 }
 const AGE_HORIZON_US = 24 * HOUR_US
+/** Ceiling on each penalty factor and on the product (ADR 0047's `MAX_PENALTY`). */
+const MAX_PENALTY = 1e6
 /**
  * Charge policy (ADR 0029/0046), mirroring `coppice_state::PolicyConfig` defaults:
  * - a bounded job's upfront charge covers its `max_runtime`; a job with no
@@ -1007,6 +1015,7 @@ export class MockWorld {
   private makeSpec(): Omit<JobSpecInternal, 'preemption'> {
     const shape = this.rng.weighted(SHAPES)
     const priority = this.rng.weighted([
+      [-1, 2],
       [0, 6],
       [1, 3],
       [2, 1],
@@ -2209,12 +2218,15 @@ export class MockWorld {
     return PRIORITY_MULTIPLIER[priority] ?? 1
   }
 
+  private ageWeight(priority: number): number {
+    return AGE_WEIGHTS[priority] ?? W_AGE
+  }
+
   /**
    * Mirrors the server's `over_quota_ratio` (dto.rs `QuotaEntityNode`):
-   * `usage / quota`, but `Infinity` for a zero-quota entity with nonzero
-   * usage (reachable here via `configureQuotaEntity`, which lets an update
-   * drop `quotaUcu` to 0 while deliberately preserving accumulated usage) —
-   * not the `0` a naive `quota > 0 ? … : 0` guard would give.
+   * `usage / quota`. `configureQuotaEntity` refuses a zero quota, as the
+   * server does (ADR 0047), so the `Infinity` branch is unreachable; it stays
+   * total like the Rust function, and `penalty` caps it anyway.
    */
   private overQuotaRatio(usageUcu: number, quotaUcu: number): number {
     if (quotaUcu > 0) return usageUcu / quotaUcu
@@ -2240,18 +2252,27 @@ export class MockWorld {
         usageUcu: cur.usageUcu,
         quotaUcu: cur.quotaUcu,
         overQuotaRatio: ratio,
-        penalty: Math.max(1, ratio * ratio),
+        penalty: Math.min(MAX_PENALTY, Math.max(1, ratio * ratio)),
       })
       cur = cur.parent ? this.entities.get(cur.parent) : undefined
     }
     return chain
   }
 
+  /** P(j): the chain's product, capped like each factor (ADR 0047). */
+  private penaltyProduct(entityId: string): number {
+    const product = this.penaltyChain(entityId).reduce((p, c) => p * c.penalty, 1)
+    return Math.min(MAX_PENALTY, product)
+  }
+
+  /**
+   * ADR 0047's effective score, `(m + w(class) · age / H) / P`: the penalty
+   * divides the age credit too, and a zero-weight (backfill) class never ages.
+   */
   private score(job: MJob): number {
-    const chain = this.penaltyChain(job.spec.quotaEntity)
-    const penaltyProduct = chain.reduce((p, c) => p * c.penalty, 1)
-    const ageUs = this.nowUs - job.submittedAtUs
-    return this.multiplier(job.spec.priority) / penaltyProduct + (W_AGE * ageUs) / AGE_HORIZON_US
+    const ageUs = Math.max(0, this.nowUs - job.submittedAtUs)
+    const credit = (this.ageWeight(job.spec.priority) * ageUs) / AGE_HORIZON_US
+    return (this.multiplier(job.spec.priority) + credit) / this.penaltyProduct(job.spec.quotaEntity)
   }
 
   // ---- lookups -------------------------------------------------------------
@@ -2973,12 +2994,12 @@ export class MockWorld {
 
   private queueExplainer(job: MJob): QueuePositionExplainer {
     const chain = this.penaltyChain(job.spec.quotaEntity)
-    const penaltyProduct = chain.reduce((p, c) => p * c.penalty, 1)
+    const penaltyProduct = this.penaltyProduct(job.spec.quotaEntity)
     const multiplier = this.multiplier(job.spec.priority)
     const ageUs = this.nowUs - job.submittedAtUs
     // Same terms the server serves: the ranking inputs only — no literal
     // queue position, and no age-term total (the scheduler composes that
-    // with its own `w_age`/horizon knobs; see types.ts).
+    // with its own per-class age weights and horizon; see types.ts).
     return {
       multiplier,
       penaltyChain: chain.map((link) => ({ ...link, path: this.entityPath(link.entity) })),
