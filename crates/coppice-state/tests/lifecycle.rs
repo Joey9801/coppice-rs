@@ -1755,6 +1755,70 @@ fn stale_and_duplicate_reports_reject_monotonically() {
     );
 }
 
+/// `submit_cmd` with the command's `submitted_at` moved to `at`.
+fn submit_at(job: JobId, at: coppice_core::time::Timestamp) -> Command {
+    match submit_cmd(job, cpu(1_000), None, RetryPolicy::default()) {
+        Command::SubmitJob(mut c) => {
+            c.submitted_at = at;
+            Command::SubmitJob(c)
+        }
+        other => other,
+    }
+}
+
+/// ADR 0026 as amended: a fresh submission's id must be a UUIDv7 minted
+/// within the admission window around the command's own `submitted_at` —
+/// generous behind (a long retry loop), tight ahead (a future id would pin
+/// its job to the top of the newest-first list).
+#[test]
+fn a_fresh_submission_requires_a_v7_id_inside_the_window() {
+    use coppice_core::id::{JOB_ID_MAX_AGE, JOB_ID_MAX_AHEAD};
+    let invalid = |r: RejectionReason| matches!(r, RejectionReason::InvalidJobId(_));
+    let mut sm = setup();
+
+    // Not v7 at all: a v4, and a hand-rolled counter id.
+    for raw in [uuid::Uuid::new_v4(), uuid::Uuid::from_u128(7)] {
+        let r = sm.apply(&submit_at(JobId(raw), base_ts())).unwrap_err();
+        assert!(invalid(r.clone()), "{r:?}");
+    }
+
+    // Minted too long before the submission reached the leader.
+    let old = JobId::v7_at(ts(TS_US - JOB_ID_MAX_AGE.as_micros() - 1_000), 1);
+    let r = sm.apply(&submit_at(old, base_ts())).unwrap_err();
+    assert!(invalid(r.clone()), "{r:?}");
+    // Minted too far in the future.
+    let ahead = JobId::v7_at(ts(TS_US + JOB_ID_MAX_AHEAD.as_micros() + 1_000), 2);
+    let r = sm.apply(&submit_at(ahead, base_ts())).unwrap_err();
+    assert!(invalid(r.clone()), "{r:?}");
+    assert!(sm.jobs.is_empty(), "no rejected submission lands in state");
+
+    // Both edges of the window are admitted.
+    let oldest = JobId::v7_at(ts(TS_US - JOB_ID_MAX_AGE.as_micros()), 3);
+    apply_ok(&mut sm, submit_at(oldest, base_ts()));
+    let newest = JobId::v7_at(ts(TS_US + JOB_ID_MAX_AHEAD.as_micros()), 4);
+    apply_ok(&mut sm, submit_at(newest, base_ts()));
+}
+
+/// The window applies only to fresh submissions: a retry of a committed
+/// submission is resolved by identity however long the client took, so a
+/// retry loop spanning more than the window still gets its accepted no-op.
+#[test]
+fn a_retry_of_a_committed_submission_is_exempt_from_the_window() {
+    use coppice_core::id::JOB_ID_MAX_AGE;
+    let mut sm = setup();
+    apply_ok(&mut sm, submit_at(jid(1), base_ts()));
+    let much_later = ts(TS_US + 2 * JOB_ID_MAX_AGE.as_micros());
+    let applied = sm
+        .apply(&submit_at(jid(1), much_later))
+        .expect("an identical retry is an accepted no-op whatever the id's age");
+    assert_eq!(applied, Applied::default());
+    assert_eq!(
+        sm.jobs[&jid(1)].submitted_at,
+        base_ts(),
+        "the original commit stands"
+    );
+}
+
 #[test]
 fn submit_validates_identity_and_entity() {
     let mut sm = setup();

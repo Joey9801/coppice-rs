@@ -46,6 +46,11 @@ the client mints the `JobId` and it is the submission's idempotency identity,
 so a retry re-sends the identical request and resolves to the original job —
 `Unavailable` and `NotLeader` are safe to retry blindly.
 
+A **new** submission's id must be a `job-<uuidv7>` whose timestamp is at most
+24 h old and at most 5 min in the future when it reaches the leader; anything
+else is `INVALID_ARGUMENT`. A retry of an already-committed submission is
+exempt, however old its id.
+
 The API is the proposer for the `SubmitJob`, `AbortJob`, and admin commands
 (`SetNodeDrain`, `ConfigureQuotaEntity`, `UpdatePolicy`,
 `BumpClusterVersion`) in the catalog, and pre-validates them so apply-time

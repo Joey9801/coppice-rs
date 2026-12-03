@@ -973,6 +973,10 @@ pub enum RejectionReason {
     UnknownQuotaEntity(QuotaEntityId),
     #[error("job {0} already exists with a different spec")]
     SubmitSpecMismatch(JobId),
+    /// A fresh submission's client-minted id is not a UUIDv7 within the
+    /// admission window around its `submitted_at` (ADR 0026 as amended).
+    #[error("invalid job id: {0}")]
+    InvalidJobId(String),
     #[error("attempt {0} already exists")]
     DuplicateAttempt(AttemptId),
     #[error("allocation {0} already exists")]

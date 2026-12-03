@@ -40,8 +40,13 @@ pub fn base_ts() -> Timestamp {
 
 pub const ROOT: QuotaEntityId = QuotaEntityId(Uuid::from_u128(0xEE));
 
+/// A fixture job id: a valid UUIDv7 minted at [`TS_US`] (ADR 0026 admits
+/// only v7 ids near their `submitted_at`), ordered by `n`.
 pub fn jid(n: u128) -> JobId {
-    JobId(Uuid::from_u128(n))
+    JobId::v7_at(
+        base_ts(),
+        u64::try_from(n).expect("fixture job numbers fit in u64"),
+    )
 }
 pub fn nid(n: u128) -> NodeId {
     NodeId(Uuid::from_u128(n))
@@ -337,13 +342,16 @@ pub fn submit_full(
 /// attempt `aid(n)` / allocation `alid(n)`, started at `started_at`. The node
 /// must have room: the allocation is asserted funded.
 pub fn run_on(sm: &mut StateMachine, n: u128, node: NodeId, started_at: Timestamp) {
-    let requested = sm.jobs[&jid(n)].spec.requests;
+    run_job_on(sm, jid(n), n, node, started_at);
+}
+
+/// [`run_on`] for a job whose id is not `jid(n)` — one submitted far enough
+/// from [`TS_US`] that its id had to be minted at its own submission instant.
+pub fn run_job_on(sm: &mut StateMachine, job: JobId, n: u128, node: NodeId, started_at: Timestamp) {
+    let requested = sm.jobs[&job].spec.requests;
     apply_ok(
         sm,
-        place_cmd(
-            placement(jid(n), aid(n), alid(n), node, requested),
-            started_at,
-        ),
+        place_cmd(placement(job, aid(n), alid(n), node, requested), started_at),
     );
     assert_eq!(
         sm.allocations[&alid(n)].allocation.state,
