@@ -77,3 +77,64 @@ revision" note on the `ControlPlane` contract.
 - Server-side minting is gone: every client (CLI, UI, curl) must generate
   `job-<uuid>` before submitting. This is the standard cost of
   client-supplied idempotency keys.
+
+### Amendment (2026-12-03): admissible ids, and the submitter is identity
+
+The decision above *declared* `job-<uuidv7>` but enforced only
+`job-<uuid>`, and the Consequences' "ids are unguessable" was an
+assumption about clients, not a property the server checked. A hand-rolled
+client minting some other form — a v4, a counter, a hash of the job name —
+was accepted, with three costs:
+
+- **The job list is ordered by id.** `GET /api/v1/jobs` walks the jobs map
+  in descending `JobId` order as its newest-first order (ADR 0024's v7
+  prefix). Nearly every v4 id — and any id with a future timestamp — sorts
+  above every honestly minted v7 id, so one such client's jobs head the
+  list for everyone and filtered scans spend their budget walking past
+  them before reaching anyone else's.
+- **Predictable ids can be squatted.** Another principal who can predict
+  an id can commit a different spec under it first, turning the owner's
+  real submission into `SubmitSpecMismatch`. And because identity did not
+  include the submitter, that principal resending the owner's *identical*
+  payload was told it succeeded.
+- **Deterministic ids silently merge distinct submissions** that happen to
+  share a spec.
+
+So, for a **fresh** submission (an id the state does not hold):
+
+1. **The id must be an RFC 9562 UUIDv7.** Checked as pure request shape at
+   admission (`INVALID_ARGUMENT`) and re-checked at apply.
+2. **Its timestamp must lie inside an admission window around the
+   command's `submitted_at`:** at most `JOB_ID_MAX_AGE` (24 h) behind, at
+   most `JOB_ID_MAX_AHEAD` (5 min) ahead. The window is asymmetric on
+   purpose. A future timestamp is what pins a job to the top of the list,
+   so it stays tight — clock skew only. An old timestamp only sorts the
+   job lower and harms nobody, and the id is the idempotency key, so a
+   client may legitimately keep retrying one submission for hours (a
+   network partition, a long outage) before a request gets through.
+   Admission rejects an id outside the window as `INVALID_ARGUMENT`.
+
+   Apply re-checks the window against the command's own `submitted_at`,
+   never a clock, so the verdict is deterministic; a violation that reaches
+   apply rejects as `InvalidJobId`. The proposer re-stamps `submitted_at`
+   on every send, so the window measures how long the *submission* took to
+   arrive, not how long ago the client first tried.
+
+A **retry of a committed submission is exempt from both checks.** It is
+resolved by identity exactly as above, however old its id: the dedup
+window remains "until eviction" (ADR 0012), not the admission window.
+Admission judges the window only for an id its view does not hold, and
+renders a terminal refusal only behind the read barrier (ADR 0038), so a
+retry whose original commit this replica has not yet applied is found
+there rather than refused.
+
+**The submitter is part of identity.** An identical spec from a principal
+other than the original `submitted_by` is `SubmitSpecMismatch`, not an
+accepted no-op. Submit authority is checked first, so a principal with no
+authority over the entity is refused as `PERMISSION_DENIED` and learns
+nothing about whose job the id names. Actor-less internal proposals are
+unaffected.
+
+The window bounds are constants in `coppice_core::id`, not replicated
+policy: apply must judge them identically on every replica, and a future
+need to tune them per cluster would move them into `PolicyConfig`.

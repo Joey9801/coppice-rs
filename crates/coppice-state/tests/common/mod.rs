@@ -41,8 +41,13 @@ pub fn base_ts() -> Timestamp {
 
 pub const ROOT: QuotaEntityId = QuotaEntityId(Uuid::from_u128(0xEE));
 
+/// A fixture job id: a valid UUIDv7 minted at [`TS_US`] (ADR 0026 admits
+/// only v7 ids near their `submitted_at`), ordered by `n`.
 pub fn jid(n: u128) -> JobId {
-    JobId(Uuid::from_u128(n))
+    JobId::v7_at(
+        base_ts(),
+        u64::try_from(n).expect("fixture job numbers fit in u64"),
+    )
 }
 pub fn nid(n: u128) -> NodeId {
     NodeId(Uuid::from_u128(n))

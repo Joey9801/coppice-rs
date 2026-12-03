@@ -143,25 +143,50 @@ impl StateMachine {
             // given", so it is compared with the stored job's resolved notice
             // — not the current floor, which may have moved since. An
             // explicit notice is compared as written.
+            //
+            // The id's age is deliberately not checked here: a retry of a
+            // committed submission is resolved by identity however long the
+            // client took to get through. Identity includes *who* submitted:
+            // another principal resending the same id and spec is a
+            // different submission, not a retry, and must not be told it
+            // owns this job.
             if submitted.preemption.notice.is_none() {
                 submitted.preemption.notice = existing.spec.preemption.notice;
             }
-            return if same_submission(&existing.spec, &submitted) {
-                // Even the accepted no-op re-checks authority at its own log
-                // position (ADR 0023): a retry racing a revocation rejects
-                // rather than silently succeeding. The original commit — and
-                // its `submitted_by` — stands either way.
-                self.authorize(
-                    c.actor.as_ref(),
-                    Verb::Submit {
-                        entity: &c.job.quota_entity,
-                    },
-                )?;
+            if !same_submission(&existing.spec, &submitted) {
+                return Err(RejectionReason::SubmitSpecMismatch(c.job.id));
+            }
+            // Even the accepted no-op re-checks authority at its own log
+            // position (ADR 0023): a retry racing a revocation rejects rather
+            // than silently succeeding. It runs before the submitter check so
+            // a principal with no submit authority is refused as such and
+            // learns nothing about whose job the id names.
+            self.authorize(
+                c.actor.as_ref(),
+                Verb::Submit {
+                    entity: &c.job.quota_entity,
+                },
+            )?;
+            // The original commit — and its `submitted_by` — stands either way.
+            let same_submitter = c.actor.as_ref().is_none_or(|actor| {
+                existing.spec.submitted_by.as_deref() == Some(actor.principal.as_str())
+            });
+            return if same_submitter {
                 Ok(Applied::default())
             } else {
                 Err(RejectionReason::SubmitSpecMismatch(c.job.id))
             };
         }
+        // A fresh submission's id must be a UUIDv7 minted within the
+        // admission window around this command's own `submitted_at`
+        // (ADR 0026 as amended). Judged against the stamp the command
+        // carries, never a clock, so every replica reaches the same verdict.
+        // The API checks the same rule at admission; this is the backstop
+        // for a proposer that skipped it.
+        c.job
+            .id
+            .check_fresh(c.submitted_at)
+            .map_err(|e| RejectionReason::InvalidJobId(e.to_string()))?;
         // A fresh submission resolves an unset notice to the current floor.
         let notice = preemption::resolve_notice(
             submitted.preemption.notice,
