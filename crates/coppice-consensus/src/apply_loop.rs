@@ -362,7 +362,8 @@ mod tests {
 
         let root = QuotaEntityId(uuid::Uuid::from_u128(0xE0));
         let team = QuotaEntityId(uuid::Uuid::from_u128(0xE1));
-        let job = JobId(uuid::Uuid::from_u128(1));
+        // A v7 id minted at the submission's own instant (ADR 0026).
+        let job = JobId::v7_at(ts(2), 1);
         let entity = |id, parent| {
             coppice_state::Command::ConfigureQuotaEntity(ConfigureQuotaEntity {
                 entity: id,

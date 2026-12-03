@@ -388,6 +388,11 @@ pub(crate) async fn submit_job_here<C: Consensus>(
     // present, is non-empty.
     let invalid = |m: String| LocalWriteError::Api(ApiError::Invalid(m));
     let job = req.job;
+    // ADR 0026 as amended: the id must be a UUIDv7. A pure shape check — a
+    // retry of a committed submission carries the same (v7) id, so it is
+    // never refused here. Its *timestamp* is judged later, and only for an
+    // id the state does not already hold.
+    job.check_version().map_err(|e| invalid(e.to_string()))?;
     if req.command.is_empty() {
         return Err(invalid("missing command".into()));
     }
@@ -485,13 +490,22 @@ pub(crate) async fn submit_job_here<C: Consensus>(
     // judges identity and re-checks authority — even if the policy has
     // since moved its notice out of range. (A view that has not yet seen the
     // original commit falls through to the barrier like any other miss.)
+    //
+    // The job id's admission window (ADR 0026 as amended) is the same kind
+    // of rule: it binds only a fresh submission, so it is judged only for an
+    // id the view does not hold, against the very `submitted_at` the command
+    // will carry — apply re-checks it against that stamp. A retry whose
+    // original commit this view has not applied yet falls through to the
+    // barrier and is found there.
+    let submitted_at = Timestamp::now();
     let found = lookup_linearized(consensus, views, |view| {
         let found = (
             resolve_ref(view, &req.quota_entity)?,
             multiplier_for(view, req.priority)?,
         );
-        (view.state().jobs.contains_key(&job) || notice_fits(view, preemption.notice))
-            .then_some(found)
+        (view.state().jobs.contains_key(&job)
+            || (notice_fits(view, preemption.notice) && job.check_fresh(submitted_at).is_ok()))
+        .then_some(found)
     })
     .await?;
     let (quota_entity, multiplier) = match found {
@@ -499,14 +513,19 @@ pub(crate) async fn submit_job_here<C: Consensus>(
         // Authoritative now: at the linearized barrier this replica led, and
         // the state held no such entity, or no such class. Either is a
         // genuinely bad request — the entity first, as the 409 an unknown id
-        // earns at apply, then the class, as the 400 it always was.
+        // earns at apply, then the class, as the 400 it always was, then a
+        // fresh job id outside its admission window (ADR 0026 as amended).
         Err(view) => {
+            let id_error = job.check_fresh(submitted_at).err();
             return Err(match resolve_ref(&view, &req.quota_entity) {
                 None => LocalWriteError::Api(ApiError::unknown_quota_entity(&req.quota_entity)),
                 Some(_) if multiplier_for(&view, req.priority).is_none() => invalid(format!(
                     "no multiplier configured for priority {}",
                     req.priority
                 )),
+                Some(_) if id_error.is_some() => {
+                    invalid(id_error.map(|e| e.to_string()).unwrap_or_default())
+                }
                 Some(_) => {
                     let policy = &view.state().policy;
                     let notice = preemption.notice.unwrap_or_default();
@@ -558,7 +577,7 @@ pub(crate) async fn submit_job_here<C: Consensus>(
             preemption,
         },
         multiplier,
-        submitted_at: Timestamp::now(),
+        submitted_at,
         actor: Some(actor.clone()),
     });
 
@@ -2262,6 +2281,90 @@ mod tests {
         let result = cp.submit_job(fresh, test_actor()).await;
         assert!(matches!(result, Err(ApiError::Invalid(_))), "{result:?}");
         assert_eq!(consensus.proposed().len(), 1, "nothing more proposed");
+    }
+
+    /// ADR 0026 as amended: a job id that is not a UUIDv7 is refused as
+    /// request shape, before any view is consulted or anything proposed.
+    #[tokio::test]
+    async fn a_non_v7_job_id_is_invalid() {
+        for raw in [uuid::Uuid::new_v4(), uuid::Uuid::from_u128(1)] {
+            let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+            let result = cp
+                .submit_job(submit_request(JobId(raw)), test_actor())
+                .await;
+            match result {
+                Err(ApiError::Invalid(m)) => assert!(m.contains("UUIDv7"), "{m}"),
+                other => panic!("expected Invalid, got {other:?}"),
+            }
+            assert!(consensus.proposed().is_empty(), "nothing proposed");
+        }
+    }
+
+    /// A fresh id outside the admission window is refused by the leader,
+    /// behind the barrier; inside it, the command carries the very
+    /// `submitted_at` the window was judged against, for apply to re-check.
+    #[tokio::test]
+    async fn the_leader_checks_a_fresh_id_against_the_admission_window() {
+        use coppice_core::id::{JOB_ID_MAX_AGE, JOB_ID_MAX_AHEAD};
+        let now = Timestamp::now();
+        let stale = JobId::v7_at(
+            now.saturating_sub(JOB_ID_MAX_AGE + Duration::from_mins(1)),
+            1,
+        );
+        let ahead = JobId::v7_at(
+            now.saturating_add(JOB_ID_MAX_AHEAD + Duration::from_mins(1)),
+            2,
+        );
+        for (job, needle) in [(stale, "ago"), (ahead, "future")] {
+            let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+            consensus.set_read_index(1);
+            match cp.submit_job(submit_request(job), test_actor()).await {
+                Err(ApiError::Invalid(m)) => assert!(m.contains(needle), "{m}"),
+                other => panic!("expected Invalid, got {other:?}"),
+            }
+            assert!(consensus.proposed().is_empty(), "nothing proposed");
+        }
+
+        // Hours old but inside the window: a long retry loop still lands.
+        let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let job = JobId::v7_at(now.saturating_sub(Duration::from_hours(6)), 3);
+        cp.submit_job(submit_request(job), test_actor())
+            .await
+            .expect("accepted");
+        match consensus.proposed().as_slice() {
+            [Command::SubmitJob(submit)] => {
+                assert_eq!(submit.job.id.check_fresh(submit.submitted_at), Ok(()));
+            }
+            other => panic!("expected one submission, got {other:?}"),
+        }
+    }
+
+    /// A retry of an already-committed submission is never refused on its
+    /// id's age: apply resolves it by identity however long it took.
+    #[tokio::test]
+    async fn a_committed_retry_is_not_refused_on_the_id_window() {
+        use coppice_core::id::JOB_ID_MAX_AGE;
+        use coppice_core::resource::Resources;
+        let (consensus, mut publisher) = FakeConsensus::new(ProposeOutcome::Accepted);
+        let job = JobId::v7_at(
+            Timestamp::now().saturating_sub(JOB_ID_MAX_AGE + Duration::from_hours(1)),
+            1,
+        );
+        let mut state = state_with_priorities(&[0]);
+        state.jobs.insert(
+            job,
+            crate::test_support::job_record(job, "busybox", Resources::default(), None),
+        );
+        publisher.publish_now(&state, 1);
+        let views = consensus.views();
+        let consensus = Arc::new(consensus);
+        let cp = CoordinatorControlPlane::new(Arc::clone(&consensus), views, ClusterId::new());
+        consensus.set_read_index(1);
+
+        cp.submit_job(submit_request(job), test_actor())
+            .await
+            .expect("proposed");
+        assert_eq!(consensus.proposed().len(), 1, "reached apply");
     }
 
     #[tokio::test]
