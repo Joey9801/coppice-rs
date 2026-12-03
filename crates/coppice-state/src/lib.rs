@@ -971,7 +971,9 @@ pub enum RejectionReason {
     UnknownAllocation(AllocationId),
     #[error("quota entity {0} not found")]
     UnknownQuotaEntity(QuotaEntityId),
-    #[error("job {0} already exists with a different spec")]
+    /// The id is already taken by a different submission: a different spec,
+    /// or the same spec from a different principal (ADR 0026 as amended).
+    #[error("job {0} already exists with a different spec or submitter")]
     SubmitSpecMismatch(JobId),
     /// A fresh submission's client-minted id is not a UUIDv7 within the
     /// admission window around its `submitted_at` (ADR 0026 as amended).

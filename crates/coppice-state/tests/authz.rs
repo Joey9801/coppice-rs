@@ -191,6 +191,37 @@ fn idempotent_resubmission_reauthorizes_at_its_own_log_position() {
     assert_eq!(sm.jobs[&jid(1)].spec.submitted_by.as_deref(), Some("ana"));
 }
 
+/// ADR 0026 as amended: who submitted is part of a submission's identity.
+/// Another principal with full submit authority who resends the same id and
+/// spec is not retrying — it is told the id is taken, never handed success
+/// for a job it does not own.
+#[test]
+fn a_matching_resubmission_by_another_principal_is_a_mismatch() {
+    let mut sm = tree_setup();
+    install(
+        &mut sm,
+        vec![
+            principal_binding("root", Role::Admin, None),
+            group_binding("batch-users", Role::Submitter, None),
+        ],
+    );
+    let ana = actor_in("ana", &["batch-users"]);
+    let bo = actor_in("bo", &["batch-users"]);
+    apply_ok(&mut sm, with_actor(submit_to(1, ROOT), ana.clone()));
+
+    let reason = sm
+        .apply(&with_actor(submit_to(1, ROOT), bo))
+        .expect_err("another submitter's identical payload is not a retry");
+    assert_eq!(reason, RejectionReason::SubmitSpecMismatch(jid(1)));
+
+    // ana's own retry is still the accepted no-op, and ownership is intact.
+    let applied = sm
+        .apply(&with_actor(submit_to(1, ROOT), ana))
+        .expect("the original submitter's retry is an accepted no-op");
+    assert_eq!(applied, Applied::default());
+    assert_eq!(sm.jobs[&jid(1)].spec.submitted_by.as_deref(), Some("ana"));
+}
+
 /// Ownership is read from replicated state at apply: a principal aborts its
 /// own job with no binding at all, and someone else's only as operator.
 #[test]
