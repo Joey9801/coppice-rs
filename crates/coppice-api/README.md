@@ -49,7 +49,8 @@ so a retry re-sends the identical request and resolves to the original job —
 A **new** submission's id must be a `job-<uuidv7>` whose timestamp is at most
 24 h old and at most 5 min in the future when it reaches the leader; anything
 else is `INVALID_ARGUMENT`. A retry of an already-committed submission is
-exempt, however old its id.
+exempt, however old its id. An identical payload resent under someone else's
+job id is `REJECTED`, not a retry: the submitter is part of the identity.
 
 The API is the proposer for the `SubmitJob`, `AbortJob`, and admin commands
 (`SetNodeDrain`, `ConfigureQuotaEntity`, `UpdatePolicy`,

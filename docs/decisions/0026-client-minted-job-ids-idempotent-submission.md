@@ -78,7 +78,7 @@ revision" note on the `ControlPlane` contract.
   `job-<uuid>` before submitting. This is the standard cost of
   client-supplied idempotency keys.
 
-### Amendment (2026-12-03): admissible job ids
+### Amendment (2026-12-03): admissible ids, and the submitter is identity
 
 The decision above *declared* `job-<uuidv7>` but enforced only
 `job-<uuid>`, and the Consequences' "ids are unguessable" was an
@@ -94,7 +94,9 @@ was accepted, with three costs:
   them before reaching anyone else's.
 - **Predictable ids can be squatted.** Another principal who can predict
   an id can commit a different spec under it first, turning the owner's
-  real submission into `SubmitSpecMismatch`.
+  real submission into `SubmitSpecMismatch`. And because identity did not
+  include the submitter, that principal resending the owner's *identical*
+  payload was told it succeeded.
 - **Deterministic ids silently merge distinct submissions** that happen to
   share a spec.
 
@@ -125,6 +127,13 @@ Admission judges the window only for an id its view does not hold, and
 renders a terminal refusal only behind the read barrier (ADR 0038), so a
 retry whose original commit this replica has not yet applied is found
 there rather than refused.
+
+**The submitter is part of identity.** An identical spec from a principal
+other than the original `submitted_by` is `SubmitSpecMismatch`, not an
+accepted no-op. Submit authority is checked first, so a principal with no
+authority over the entity is refused as `PERMISSION_DENIED` and learns
+nothing about whose job the id names. Actor-less internal proposals are
+unaffected.
 
 The window bounds are constants in `coppice_core::id`, not replicated
 policy: apply must judge them identically on every replica, and a future

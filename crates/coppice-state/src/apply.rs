@@ -146,21 +146,32 @@ impl StateMachine {
             //
             // The id's age is deliberately not checked here: a retry of a
             // committed submission is resolved by identity however long the
-            // client took to get through.
+            // client took to get through. Identity includes *who* submitted:
+            // another principal resending the same id and spec is a
+            // different submission, not a retry, and must not be told it
+            // owns this job.
             if submitted.preemption.notice.is_none() {
                 submitted.preemption.notice = existing.spec.preemption.notice;
             }
-            return if same_submission(&existing.spec, &submitted) {
-                // Even the accepted no-op re-checks authority at its own log
-                // position (ADR 0023): a retry racing a revocation rejects
-                // rather than silently succeeding. The original commit — and
-                // its `submitted_by` — stands either way.
-                self.authorize(
-                    c.actor.as_ref(),
-                    Verb::Submit {
-                        entity: &c.job.quota_entity,
-                    },
-                )?;
+            if !same_submission(&existing.spec, &submitted) {
+                return Err(RejectionReason::SubmitSpecMismatch(c.job.id));
+            }
+            // Even the accepted no-op re-checks authority at its own log
+            // position (ADR 0023): a retry racing a revocation rejects rather
+            // than silently succeeding. It runs before the submitter check so
+            // a principal with no submit authority is refused as such and
+            // learns nothing about whose job the id names.
+            self.authorize(
+                c.actor.as_ref(),
+                Verb::Submit {
+                    entity: &c.job.quota_entity,
+                },
+            )?;
+            // The original commit — and its `submitted_by` — stands either way.
+            let same_submitter = c.actor.as_ref().is_none_or(|actor| {
+                existing.spec.submitted_by.as_deref() == Some(actor.principal.as_str())
+            });
+            return if same_submitter {
                 Ok(Applied::default())
             } else {
                 Err(RejectionReason::SubmitSpecMismatch(c.job.id))
