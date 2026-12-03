@@ -240,10 +240,15 @@ fn a_zero_weight_class_yields_until_the_penalty_exceeds_the_class_ratio() {
     // Class -1 at 1x, under-quota root entity, queued for 30 days.
     submit_full(&mut sm, BACKFILL, cpu(9_000), -1, false, 1, Some(600));
     // Class 0 at 2x, submitted just now; and the charging job, both on
-    // `entity`.
-    for (n, requests, multiplier) in [(URGENT, cpu(9_000), 2), (CHARGER, cpu(10_000), 1)] {
+    // `entity`. Their ids are minted at `now`, 30 days past `jid`'s instant,
+    // as a fresh submission's id must be (ADR 0026).
+    let (urgent, charger) = (
+        JobId::v7_at(now, URGENT as u64),
+        JobId::v7_at(now, CHARGER as u64),
+    );
+    for (job, requests, multiplier) in [(urgent, cpu(9_000), 2), (charger, cpu(10_000), 1)] {
         let Command::SubmitJob(mut c) = submit_cmd(
-            jid(n),
+            job,
             requests,
             Some(600),
             PriorityMultiplier::from_integer(multiplier),
@@ -254,7 +259,7 @@ fn a_zero_weight_class_yields_until_the_penalty_exceeds_the_class_ratio() {
         c.job.quota_entity = entity;
         apply_ok(&mut sm, Command::SubmitJob(c));
     }
-    run_on(&mut sm, CHARGER, nid(2), now);
+    run_job_on(&mut sm, charger, CHARGER, nid(2), now);
     let usage = sm.quota_entities[&entity].usage.usage.0;
 
     // Re-quota the entity so its usage reads `usage / quota` over, and
@@ -285,7 +290,7 @@ fn a_zero_weight_class_yields_until_the_penalty_exceeds_the_class_ratio() {
     assert!(p > 1.0 && p < 2.0, "penalty {p}");
     assert_eq!(
         funded(backfill_lane.clone(), &sm),
-        vec![jid(URGENT)],
+        vec![urgent],
         "30 days of age buy a zero-weight class nothing"
     );
     // Without the override the backfill job's age crosses the class gap.

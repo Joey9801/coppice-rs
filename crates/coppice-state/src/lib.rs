@@ -24,7 +24,8 @@ use coppice_core::allocation::Allocation;
 use coppice_core::attempt::{Attempt, AttemptState, PreemptReason, Preemption};
 use coppice_core::entity_ref::{QuotaEntityPath, QuotaEntityRef};
 use coppice_core::id::{
-    AllocationId, AttemptId, EnrollTokenId, GroupId, JobId, MachineId, NodeId, QuotaEntityId,
+    AllocationId, AttemptId, EnrollTokenId, GroupId, JobId, JobIdError, MachineId, NodeId,
+    QuotaEntityId,
 };
 use coppice_core::job::{Job, JobState};
 use coppice_core::node::Node;
@@ -973,6 +974,10 @@ pub enum RejectionReason {
     UnknownQuotaEntity(QuotaEntityId),
     #[error("job {0} already exists with a different spec")]
     SubmitSpecMismatch(JobId),
+    /// A fresh submission's client-minted id is not a UUIDv7 within the
+    /// admission window around its `submitted_at` (ADR 0026 as amended).
+    #[error("invalid job id: {0}")]
+    InvalidJobId(JobIdError),
     #[error("attempt {0} already exists")]
     DuplicateAttempt(AttemptId),
     #[error("allocation {0} already exists")]

@@ -238,6 +238,10 @@ Every call returns `coppice_client::Result`. An `Error` carries the server's
 
 Submission is idempotent on the `JobId` you mint, so retrying a `submit_job`
 that failed with a retryable error is safe as long as you resend the same id.
+Mint ids with `JobId::new()`: the server only admits a new submission whose
+id is a UUIDv7 minted at most 24 hours before (or 5 minutes after, by the
+server's clock) the request gets through. Retries of a submission that already
+committed are accepted whatever the id's age.
 
 ## Authentication
 

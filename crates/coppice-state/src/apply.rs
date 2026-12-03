@@ -143,6 +143,10 @@ impl StateMachine {
             // given", so it is compared with the stored job's resolved notice
             // — not the current floor, which may have moved since. An
             // explicit notice is compared as written.
+            //
+            // The id's age is deliberately not checked here: a retry of a
+            // committed submission is resolved by identity however long the
+            // client took to get through.
             if submitted.preemption.notice.is_none() {
                 submitted.preemption.notice = existing.spec.preemption.notice;
             }
@@ -162,6 +166,16 @@ impl StateMachine {
                 Err(RejectionReason::SubmitSpecMismatch(c.job.id))
             };
         }
+        // A fresh submission's id must be a UUIDv7 minted within the
+        // admission window around this command's own `submitted_at`
+        // (ADR 0026 as amended). Judged against the stamp the command
+        // carries, never a clock, so every replica reaches the same verdict.
+        // The API checks the same rule at admission; this is the backstop
+        // for a proposer that skipped it.
+        c.job
+            .id
+            .check_fresh(c.submitted_at)
+            .map_err(RejectionReason::InvalidJobId)?;
         // A fresh submission resolves an unset notice to the current floor.
         let notice = preemption::resolve_notice(
             submitted.preemption.notice,
