@@ -20,7 +20,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+# The one version for everything: the `coppice` binary, the GitHub release tag
+# (`v<version>`), and `coppice-client` on crates.io. Bump it here and in the
+# `coppice-client` dependency entry below together — cargo refuses to resolve
+# the workspace if they disagree.
+version = "0.0.3"
 edition = "2021"
 rust-version = "1.94.1"
 license = "MIT OR Apache-2.0"
@@ -42,8 +46,9 @@ coppice-scheduler = { path = "crates/coppice-scheduler" }
 coppice-discovery = { path = "crates/coppice-discovery" }
 coppice-api = { path = "crates/coppice-api" }
 # The published client library. `version` alongside `path` because this is the
-# one crate in the workspace meant to be released to crates.io: a dependent
-# resolves it by path here and by version anywhere else.
+# one crate in the workspace released to crates.io (every other crate is
+# `publish = false`): a dependent resolves it by path here and by version
+# anywhere else. Must equal `workspace.package.version`.
 coppice-client = { path = "crates/coppice-client", version = "0.0.3" }
 coppice-coordinator = { path = "crates/coppice-coordinator" }
 # Test and bench infrastructure only — always a dev-dependency, never shipped.

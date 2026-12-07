@@ -2,6 +2,7 @@
 name = "coppice-core"
 description = "Shared domain model for Coppice: jobs, nodes, resources, IDs, and lifecycle types."
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

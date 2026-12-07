@@ -2,6 +2,7 @@
 name = "coppice-api"
 description = "External API layer: submission, queries, subscriptions, and admin endpoints."
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

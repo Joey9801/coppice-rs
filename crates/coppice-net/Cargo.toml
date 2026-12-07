@@ -2,6 +2,7 @@
 name = "coppice-net"
 description = "tonic service stubs for every Coppice gRPC surface: Raft transport, membership admin, and the agent session."
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
