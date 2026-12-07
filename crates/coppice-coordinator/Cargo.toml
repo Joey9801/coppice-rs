@@ -2,6 +2,7 @@
 name = "coppice-coordinator"
 description = "Coordinator daemon: the replicated control plane binding consensus, scheduling, and the API."
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

@@ -2,6 +2,7 @@
 name = "coppice-agent"
 description = "Node agent daemon: local container execution and reconciliation with coordinator intent."
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

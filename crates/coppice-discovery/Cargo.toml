@@ -2,6 +2,7 @@
 name = "coppice-discovery"
 description = "Seed discovery (ADR 0037 §2): the advisory candidate-address backends shared by the coordinator and the agent."
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

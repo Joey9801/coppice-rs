@@ -2,6 +2,7 @@
 name = "coppice-consensus"
 description = "Raft consensus integration: log replication, leader election, and snapshots."
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

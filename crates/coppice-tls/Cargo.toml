@@ -2,6 +2,7 @@
 name = "coppice-tls"
 description = "Cluster-owned PKI plus hot-reloadable coordinator mTLS material (ADR 0037 §4): the `pki` module mints the cluster CA and issues the coordinator/agent/operator leaf profiles, and the reload store hand-rolls a connection-time rustls acceptor with a mtime/SIGHUP reload task."
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

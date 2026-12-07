@@ -2,6 +2,7 @@
 name = "coppice-scheduler"
 description = "Asynchronous scheduler engine: bin packing, constraints, quotas, and reservations."
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
