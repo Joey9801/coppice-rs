@@ -1,0 +1,167 @@
+name: release
+
+# Cuts a release of the workspace at its current version, on demand:
+#
+#   1. reads `workspace.package.version` from Cargo.toml (one version for
+#      everything) and refuses if `v<version>` is already tagged or
+#      `coppice-client <version>` is already on crates.io — bump the version
+#      in a PR first;
+#   2. builds the x86_64 `coppice` tarball (release-build.yml) and packages
+#      `coppice-client` as the `.crate` file crates.io receives;
+#   3. creates the `v<version>` tag and GitHub release on the dispatched commit
+#      with both attached, each with a `.sha256`;
+#   4. publishes `coppice-client` to crates.io.
+#
+# crates.io goes last because a version there can never be replaced, only
+# yanked; everything before it can be re-run. If the publish job fails,
+# "Re-run failed jobs" retries just that job against the existing release.
+#
+# crates.io auth is trusted publishing (OIDC), not a stored token: crates.io
+# is configured to trust this repository, this workflow file, and the
+# `crates-io` environment, and `crates-io-auth-action` swaps the job's OIDC
+# token for a short-lived publish token. Renaming this file or the
+# environment breaks publishing until the crates.io config is updated too.
+on:
+  workflow_dispatch:
+
+# Releases are serial, and a running one is never cancelled half-way.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: decide the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      # Releases come from main only: a release of an unreviewed branch would
+      # put unreviewed code on crates.io, permanently.
+      - name: require main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::dispatch the release workflow on main, not ${{ github.ref }}"
+          exit 1
+
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update --profile minimal
+
+      - id: version
+        name: read and check the version
+        run: |
+          set -euo pipefail
+          meta="$(cargo metadata --no-deps --locked --format-version 1)"
+          version="$(jq -r '.packages[] | select(.name == "coppice-client") | .version' <<<"$meta")"
+          # Every crate inherits the workspace version; a crate that sets its
+          # own would make the tag lie about what it contains.
+          others="$(jq -r --arg v "$version" '.packages[] | select(.version != $v) | "\(.name) \(.version)"' <<<"$meta")"
+          if [ -n "$others" ]; then
+            echo "::error::crates not at the workspace version $version:"
+            echo "$others"
+            exit 1
+          fi
+          tag="v$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "::error::$tag is already tagged; bump workspace.package.version first"
+            exit 1
+          fi
+          status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -A "coppice-release (https://github.com/${GITHUB_REPOSITORY})" \
+            "https://crates.io/api/v1/crates/coppice-client/$version")"
+          if [ "$status" != 404 ]; then
+            echo "::error::crates.io answered $status for coppice-client $version (expected 404: not yet published)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag from ${GITHUB_SHA}" >> "$GITHUB_STEP_SUMMARY"
+
+  binary:
+    name: build the binary
+    needs: prepare
+    uses: ./.github/workflows/release-build.yml
+    with:
+      targets: '["x86_64-unknown-linux-gnu"]'
+      version: ${{ needs.prepare.outputs.tag }}
+
+  client:
+    name: package coppice-client
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-client
+      # `cargo package` builds the packaged crate in isolation, so this also
+      # proves the published sources compile without the rest of the
+      # workspace.
+      - run: cargo package -p coppice-client --locked
+      - name: collect
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          crate="coppice-client-${{ needs.prepare.outputs.version }}.crate"
+          cp "target/package/$crate" dist/
+          ( cd dist && sha256sum "$crate" > "$crate.sha256" )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coppice-client-crate
+          path: dist/
+          if-no-files-found: error
+
+  github-release:
+    name: create the GitHub release
+    needs: [prepare, binary, client]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coppice-*
+          merge-multiple: true
+          path: dist
+      # Creates the tag on the dispatched commit. Create-if-absent plus
+      # `--clobber` so a re-run of this job replaces the assets rather than
+      # failing on the release it made last time.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+
+  crates-io:
+    name: publish coppice-client to crates.io
+    needs: [prepare, github-release]
+    runs-on: ubuntu-latest
+    # The environment crates.io's trusted-publisher config names. Add
+    # required reviewers to it in the repository settings to put a human
+    # approval in front of the irreversible step.
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish -p coppice-client --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

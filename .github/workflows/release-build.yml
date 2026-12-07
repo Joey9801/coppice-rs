@@ -5,13 +5,29 @@ name: release build
 #
 # Manual only. A release build of the whole workspace on two architectures is
 # expensive in runner minutes, and nothing downstream needs one per commit:
-# it is dispatched when a tarball is wanted (a demo bring-up, a release), and
-# `workflow_call` lets the AWS demo workflow build the very tarball it
-# deploys. Dispatching on a `v*` tag ref attaches the artifacts to that tag's
-# GitHub release; dispatching on a branch just names them by short sha.
+# it is dispatched when a tarball is wanted (a demo bring-up), and
+# `workflow_call` lets release.yml and the AWS demo workflow build the very
+# tarball they ship. This workflow only builds and uploads workflow
+# artifacts; creating the GitHub release is release.yml's job.
 on:
   workflow_dispatch:
+    inputs:
+      targets:
+        description: JSON array of target triples to build.
+        type: string
+        default: '["aarch64-unknown-linux-gnu","x86_64-unknown-linux-gnu"]'
   workflow_call:
+    inputs:
+      targets:
+        description: JSON array of target triples to build.
+        type: string
+        default: '["aarch64-unknown-linux-gnu","x86_64-unknown-linux-gnu"]'
+      version:
+        description: >-
+          The version string to name the tarballs by. Empty means the tag name
+          on a tag ref, else the short sha.
+        type: string
+        default: ''
     outputs:
       version:
         description: The version string in the artifact and tarball names.
@@ -23,9 +39,11 @@ on:
         description: upload-artifact name holding the x86_64 tarball.
         value: ${{ jobs.version.outputs.artifact-x86-64 }}
 
-# One run per ref; a second dispatch on the same ref supersedes the first.
+# One run per caller and ref; a second dispatch on the same ref supersedes the
+# first. `github.workflow` is the caller's name under `workflow_call`, so a
+# demo build on main can never cancel the build inside a release of main.
 concurrency:
-  group: release-build-${{ github.ref }}
+  group: release-build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -48,12 +66,17 @@ jobs:
       artifact-aarch64: coppice-aarch64-unknown-linux-gnu
       artifact-x86-64: coppice-x86_64-unknown-linux-gnu
     steps:
-      # A tag build is named by its tag; everything else by the short sha, so
-      # the AWS demo can address "the tarball for this commit" without a
-      # release existing.
+      # A caller's explicit version wins (release.yml names by the tag it is
+      # about to create). Otherwise a tag build is named by its tag and
+      # everything else by the short sha, so the AWS demo can address "the
+      # tarball for this commit" without a release existing.
       - id: name
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.ref_type }}" = tag ]; then
+          if [ -n "$INPUT_VERSION" ]; then
+            echo "version=$INPUT_VERSION" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.ref_type }}" = tag ]; then
             echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
           else
             echo "version=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
@@ -62,19 +85,14 @@ jobs:
   build:
     name: ${{ matrix.target }}
     needs: version
-    runs-on: ${{ matrix.runner }}
+    # Native builds on each architecture — the repository is public, so the
+    # arm64 runners are free and no cross toolchain is needed. arm64 is the
+    # demo's own architecture (Graviton); x86_64 is what a release ships.
+    runs-on: ${{ startsWith(matrix.target, 'aarch64-') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Native builds on both architectures — the repository is public, so
-          # the arm64 runners are free and no cross toolchain is needed. arm64
-          # is the demo's own architecture (Graviton); x86_64 rides along so a
-          # workstation or an x86 instance can run the same tarball.
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
+        target: ${{ fromJSON(inputs.targets) }}
     steps:
       - uses: actions/checkout@v7
 
@@ -135,34 +153,3 @@ jobs:
           name: coppice-${{ matrix.target }}
           path: dist/
           if-no-files-found: error
-
-  # Publishing needs `contents: write`, so it is its own job rather than a step
-  # inside `build` — the build itself keeps the workflow's read-only default.
-  release:
-    name: attach to the release
-    # A tag alone is not a release: only `v*` tags publish, so a dispatch on
-    # any other tag builds and uploads the artifact without creating one.
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: [version, build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: coppice-*
-          merge-multiple: true
-          path: dist
-      # `gh release create` on a tag that already has a release fails, so
-      # create-if-absent and upload with --clobber: a re-run of this workflow
-      # for the same tag replaces its assets rather than erroring.
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          tag='${{ github.ref_name }}'
-          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
-              --draft=false --title "$tag" --generate-notes
-          fi
-          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber dist/*
