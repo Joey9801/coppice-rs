@@ -11,7 +11,9 @@ than repeats. The deployment it exists for is
 ## The tarball
 
 `coppice-<version>-<target>.tar.gz`, built natively on `ubuntu-24.04` and
-`ubuntu-24.04-arm`, with a `.sha256` beside it:
+`ubuntu-24.04-arm`, with a `.sha256` beside it. A
+[release](../docs/operations/releasing.md) attaches the x86_64 tarball to the
+GitHub release; the aarch64 one is built on demand for the AWS demo.
 
 ```
 coppice                                   # one static-enough binary, both roles

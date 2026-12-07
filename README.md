@@ -273,6 +273,14 @@ runs all of the above plus lint, format, test, and build for `web/`;
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) is the authoritative
 list.
 
+### Releasing
+
+One version covers the whole workspace. To cut a release, dispatch the
+`release` workflow on `main`. It tags `v<version>`, attaches the x86_64
+binary tarball and the `coppice-client` `.crate` to a GitHub release, and
+publishes the client to crates.io. [Releasing](docs/operations/releasing.md)
+has the steps and the one-time crates.io setup.
+
 ### Conventions
 
 - SQL goes through `sqlx` with compile-time checked queries. Regenerate the
