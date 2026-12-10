@@ -44,7 +44,7 @@ use crate::contact::ContactTracker;
 use crate::storage::raftpb;
 use crate::CoordinatorId;
 
-use super::convert;
+use super::{convert, APPEND_ENTRIES_BYTE_BUDGET, RAFT_GRPC_MAX_MESSAGE};
 
 /// Wire chunk size for a streaming snapshot install (ADR 0018).
 ///
@@ -350,6 +350,16 @@ fn build_channel(tls: &ClientTlsConfig, addr: &str, timeout: Duration) -> Result
     Ok(endpoint.connect_lazy())
 }
 
+/// The transport stub over `channel`, with the explicit message-size limits
+/// applied ([`RAFT_GRPC_MAX_MESSAGE`], ADR 0048 §4). Every outgoing RPC builds
+/// its stub here, so none falls back to tonic's implicit 4 MiB decode default.
+pub(super) fn transport_client(channel: Channel) -> Client<Channel> {
+    let max = RAFT_GRPC_MAX_MESSAGE.as_usize_saturating();
+    Client::new(channel)
+        .max_decoding_message_size(max)
+        .max_encoding_message_size(max)
+}
+
 impl RaftNetworkFactory<TypeConfig> for GrpcNetworkFactory {
     type Network = GrpcRaftNetwork;
 
@@ -478,8 +488,16 @@ impl RaftNetwork<TypeConfig> for GrpcRaftNetwork {
         // freezes on an idle cluster.
         self.shared.evidence.note_attempt(self.target);
         let channel = self.dial()?;
-        let mut client = Client::new(channel);
-        let req = convert::append_entries_to_pb(&rpc, self.shared.history_id);
+        let mut client = transport_client(channel);
+        // Bound the request by bytes, not only by openraft's entry count
+        // (ADR 0048 §4): send the longest prefix of `entries` that fits the
+        // budget, always at least one. `truncated_at` is the last entry sent
+        // when some were held back.
+        let (req, truncated_at) = convert::append_entries_to_pb_within(
+            &rpc,
+            self.shared.history_id,
+            APPEND_ENTRIES_BYTE_BUDGET.as_usize_saturating(),
+        );
         let resp = client
             .append_entries(req)
             .await
@@ -490,8 +508,9 @@ impl RaftNetwork<TypeConfig> for GrpcRaftNetwork {
         // counts: the peer is alive and reachable either way.
         self.shared.contact.record(self.target);
         self.shared.evidence.note_ack(self.target);
-        convert::append_response_from_pb(resp.into_inner())
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))
+        let resp = convert::append_response_from_pb(resp.into_inner())
+            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        Ok(convert::partial_if_truncated(resp, truncated_at))
     }
 
     async fn vote(
@@ -503,7 +522,7 @@ impl RaftNetwork<TypeConfig> for GrpcRaftNetwork {
         RPCError<CoordinatorId, BasicNode, RaftError<CoordinatorId>>,
     > {
         let channel = self.dial()?;
-        let mut client = Client::new(channel);
+        let mut client = transport_client(channel);
         let req = convert::vote_request_to_pb(&rpc, self.shared.history_id);
         let resp = client
             .vote(req)
@@ -529,7 +548,7 @@ impl RaftNetwork<TypeConfig> for GrpcRaftNetwork {
             .shared
             .channel_for(self.target, &self.addr)
             .map_err(|msg| StreamingError::Unreachable(Unreachable::new(&io::Error::other(msg))))?;
-        let mut client = Client::new(channel);
+        let mut client = transport_client(channel);
 
         // Header first, then the container bytes in file order as `data`
         // chunks (ADR 0018), read straight off the durable snapshot file (the

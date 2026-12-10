@@ -52,13 +52,11 @@ pub use view::{StateView, StateViews, ViewPublisher, ViewPublisherConfig};
 /// The service trait that server mounts, for the coordinator to wrap the
 /// handler below behind its own inbound test gates.
 pub use coppice_net::transport::RaftTransportService;
-/// The Raft transport service type the coordinator mounts on its mTLS server.
-///
-/// Re-exported so the coordinator names the concrete tonic service without
-/// depending on the `net` module's internals.
-pub use coppice_net::transport::Server as RaftTransportServer;
 /// The handler the transport server wraps (built by [`start`]).
 pub use net::RaftTransportHandler;
+/// The transport's explicit wire limits and the server constructor that
+/// applies them (ADR 0048 §4).
+pub use net::{raft_transport_server, APPEND_ENTRIES_BYTE_BUDGET, RAFT_GRPC_MAX_MESSAGE};
 /// The leader-local dial-redirection handle the address-repoint break-glass
 /// installs into while it repairs a stale membership address (ADR 0037 §6).
 /// Exported because it is a parameter of [`adapter::OpenraftConsensus::new`].
