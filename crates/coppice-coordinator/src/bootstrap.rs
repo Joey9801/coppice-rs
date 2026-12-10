@@ -37,11 +37,10 @@ use tonic::transport::Server;
 
 use coppice_consensus::{
     Applied, Consensus, ConsensusError, ConsensusStatus, CoordinatorId, EventTapReceiver,
-    NodeHandle, NodeOptions, OpenraftConsensus, RaftTransportServer, StartIntent, StartedNode,
-    StateViews, PROMOTION_LAG_MAX,
+    NodeHandle, NodeOptions, OpenraftConsensus, StartIntent, StartedNode, StateViews,
+    PROMOTION_LAG_MAX,
 };
 use coppice_core::id::ClusterId;
-use coppice_net::admin::Server as AdminServer;
 use coppice_state::Command;
 use coppice_tls::TlsStore;
 
@@ -1076,11 +1075,10 @@ fn assemble(
     // for every real deployment, and the seam that lets a debug-build test
     // hold this replica's replication stream still (issue #148).
     let router = Server::builder()
-        .add_service(RaftTransportServer::new(GatedRaftTransport::new(
-            transport,
-            cfg.failpoints(),
-        )))
-        .add_service(AdminServer::new(admin_service));
+        .add_service(coppice_consensus::raft_transport_server(
+            GatedRaftTransport::new(transport, cfg.failpoints()),
+        ))
+        .add_service(crate::admin::admin_server(admin_service));
 
     let (raft_server_shutdown, shutdown_rx) = oneshot::channel::<()>();
     let raft_server = tokio::spawn(async move {
@@ -1274,7 +1272,8 @@ impl ClosedSurface {
                 let grpc_listener = dup_listener(&prepared.listener)
                     .context("duplicating the raft listener for the pre-formation surface")?;
                 let incoming = coppice_tls::serve(grpc_listener, store);
-                let router = Server::builder().add_service(AdminServer::new(admin_service));
+                let router =
+                    Server::builder().add_service(crate::admin::admin_server(admin_service));
                 let mut grpc_stop = stop_rx;
                 Some(tokio::spawn(async move {
                     router

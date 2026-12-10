@@ -103,7 +103,7 @@ pub struct StartedNode {
     /// Admin/shutdown handle.
     pub handle: NodeHandle,
     /// The Raft transport handler, for the coordinator to mount on its mTLS
-    /// server as `RaftTransportServer::new(transport)`. The bare handler
+    /// server via [`raft_transport_server`](crate::raft_transport_server). The bare handler
     /// rather than the mounted service, so the coordinator can wrap it — its
     /// debug-build test gates sit in front of the inbound RPCs, and a mounted
     /// tonic service cannot be unwrapped.

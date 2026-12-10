@@ -36,7 +36,7 @@ use coppice_consensus::{
 };
 use coppice_core::id::{EnrollTokenId, MachineId, NodeId};
 use coppice_core::time::{Duration as CoreDuration, Timestamp};
-use coppice_net::admin::{Client, RaftAdminService};
+use coppice_net::admin::{Client, RaftAdminService, Server};
 use coppice_proto::convert::{enroll_role_from_pb, enroll_role_to_pb};
 use coppice_proto::pb::raft::v1 as pb;
 use coppice_state::command::{
@@ -2818,6 +2818,20 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// The admin service wrapped in its server, with the explicit message-size
+/// limits applied ([`ADMIN_GRPC_MAX_MESSAGE`], ADR 0048 §4).
+///
+/// Both mounts (the formed daemon and the pre-formation surface) go through
+/// this, so neither falls back to tonic's implicit 4 MiB decode default.
+///
+/// [`ADMIN_GRPC_MAX_MESSAGE`]: crate::limits::ADMIN_GRPC_MAX_MESSAGE
+pub(crate) fn admin_server<S: RaftAdminService>(service: S) -> Server<S> {
+    let max = crate::limits::ADMIN_GRPC_MAX_MESSAGE.as_usize_saturating();
+    Server::new(service)
+        .max_decoding_message_size(max)
+        .max_encoding_message_size(max)
+}
+
 // ---------------------------------------------------------------------------
 // Client side
 // ---------------------------------------------------------------------------
@@ -2855,7 +2869,13 @@ pub async fn admin_channel(
         .await
         .with_context(|| format!("connecting to admin target {target}"))?;
 
-    Ok(Client::new(channel))
+    // Explicit limits on the stub too (ADR 0048 §4): the ADR 0038 forward
+    // carries a submission of up to about 4 MiB, and the replies are not
+    // bounded by tonic's implicit 4 MiB default either.
+    let max = crate::limits::ADMIN_GRPC_MAX_MESSAGE.as_usize_saturating();
+    Ok(Client::new(channel)
+        .max_decoding_message_size(max)
+        .max_encoding_message_size(max))
 }
 
 /// Dial the admin surface of `target` over mTLS using a [`TlsStore`]'s

@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use coppice_core::bytes::ByteSize;
+
 /// Apply task -> event fanout ("event tap" row).
 ///
 /// `try_send`; on full the batch is DROPPED and the receiver synthesizes a gap
@@ -230,3 +232,13 @@ pub const MAX_RENEWAL_BATCHES_PER_PASS: usize = 16;
 /// allocation-lost deadlines") and will migrate into `PolicyConfig` later; a
 /// node-local constant keeps `coppice-state` frozen for now.
 pub const AGENT_LIVENESS_DEADLINE: Duration = Duration::from_secs(90);
+
+/// The largest gRPC message the membership admin service (`RaftAdminService`)
+/// accepts or sends, on the server and on every client stub (ADR 0048 §4).
+///
+/// Not a channel-inventory row: a wire limit. The admin service carries the
+/// ADR 0038 write forward, whose body is a whole submission — up to 16 MiB of
+/// JSON (ADR 0048), somewhat less once protobuf-encoded — so it sits well
+/// above that. Set explicitly so tonic's implicit 4 MiB decode default never
+/// applies.
+pub const ADMIN_GRPC_MAX_MESSAGE: ByteSize = ByteSize::from_mib(32);

@@ -114,5 +114,6 @@ same joint change) only once its replication lag is within `PROMOTION_LAG_MAX`.
   format details live in the docs above. This crate is the sequencing,
   publishing, and Raft-integration seam between them.
 - The Raft transport is mounted on the coordinator's mTLS mesh; this crate
-  builds the tonic service (`RaftTransportServer`) but does not run the server —
+  builds the tonic service (`raft_transport_server`, which applies the explicit
+  message-size limits of ADR 0048 §4) but does not run the server —
   the coordinator mounts it.
