@@ -1137,7 +1137,7 @@ async fn observed_exit_reports_before_reaping() {
     // already omits the exited container from `running`; only the terminal
     // report above, ordered ahead of it on the stream, keeps the coordinator
     // from marking the attempt lost.
-    let hb = session.heartbeat_report().await;
+    let hb = session.heartbeat_reports().await.remove(0);
     let Some(pb::agent_report::Body::Heartbeat(hb)) = hb.body else {
         panic!("heartbeat_report must produce a Heartbeat body");
     };
@@ -1172,7 +1172,9 @@ async fn heartbeat_claims_exited_container_until_exit_is_journaled() {
     // The container exits in the runtime; the session has not seen the event.
     let exit = natural_exit(0, Duration::from_micros(9), exec.now());
     exec.finish(alloc, exit);
-    let Some(pb::agent_report::Body::Heartbeat(hb)) = session.heartbeat_report().await.body else {
+    let Some(pb::agent_report::Body::Heartbeat(hb)) =
+        session.heartbeat_reports().await.remove(0).body
+    else {
         panic!("heartbeat_report must produce a Heartbeat body");
     };
     assert!(
@@ -1183,7 +1185,9 @@ async fn heartbeat_claims_exited_container_until_exit_is_journaled() {
     // Once the exit is journaled (and its terminal report produced), the
     // claim drops and the heartbeat's absence is benign.
     session.handle_observed_exit(alloc, exit).await.unwrap();
-    let Some(pb::agent_report::Body::Heartbeat(hb)) = session.heartbeat_report().await.body else {
+    let Some(pb::agent_report::Body::Heartbeat(hb)) =
+        session.heartbeat_reports().await.remove(0).body
+    else {
         panic!("heartbeat_report must produce a Heartbeat body");
     };
     assert!(
@@ -1234,7 +1238,8 @@ async fn heartbeat_does_not_claim_runtime_only_survivors() {
     );
     register(&mut s2, 1, 1, 1).await;
 
-    let Some(pb::agent_report::Body::Heartbeat(hb)) = s2.heartbeat_report().await.body else {
+    let Some(pb::agent_report::Body::Heartbeat(hb)) = s2.heartbeat_reports().await.remove(0).body
+    else {
         panic!("heartbeat_report must produce a Heartbeat body");
     };
     assert!(
@@ -1461,8 +1466,10 @@ async fn recovery_reports_journaled_stop_outcome_over_runtime_code() {
 /// all. Absent is "not measured" — a zero vector would claim an idle node.
 #[tokio::test]
 async fn heartbeat_omits_usage_when_the_executor_measures_nothing() {
-    let (_dir, session, _exec) = session();
-    let Some(pb::agent_report::Body::Heartbeat(hb)) = session.heartbeat_report().await.body else {
+    let (_dir, mut session, _exec) = session();
+    let Some(pb::agent_report::Body::Heartbeat(hb)) =
+        session.heartbeat_reports().await.remove(0).body
+    else {
         panic!("heartbeat_report must produce a Heartbeat body");
     };
     assert_eq!(
@@ -1476,7 +1483,7 @@ async fn heartbeat_omits_usage_when_the_executor_measures_nothing() {
 /// "not measured", not "idle".
 #[tokio::test]
 async fn heartbeat_carries_the_measured_usage_fold() {
-    let (_dir, session, exec) = session();
+    let (_dir, mut session, exec) = session();
     let used = Resources {
         cpu_millis: 1_500,
         memory: ByteSize::from_bytes(3 << 30),
@@ -1485,7 +1492,9 @@ async fn heartbeat_carries_the_measured_usage_fold() {
     exec.set_usage(Some(used));
 
     let before = Timestamp::now();
-    let Some(pb::agent_report::Body::Heartbeat(hb)) = session.heartbeat_report().await.body else {
+    let Some(pb::agent_report::Body::Heartbeat(hb)) =
+        session.heartbeat_reports().await.remove(0).body
+    else {
         panic!("heartbeat_report must produce a Heartbeat body");
     };
     let usage = hb.used.expect("a measured fold is reported");
@@ -1498,7 +1507,9 @@ async fn heartbeat_carries_the_measured_usage_fold() {
     );
 
     exec.set_usage(Some(Resources::ZERO));
-    let Some(pb::agent_report::Body::Heartbeat(hb)) = session.heartbeat_report().await.body else {
+    let Some(pb::agent_report::Body::Heartbeat(hb)) =
+        session.heartbeat_reports().await.remove(0).body
+    else {
         panic!("heartbeat_report must produce a Heartbeat body");
     };
     let usage = hb.used.expect("a measured zero is still a measurement");
@@ -1516,12 +1527,12 @@ async fn the_draining_announcement_rides_both_reports_and_survives_a_reconnect()
 
     assert!(!session.is_draining());
     assert!(!draining_of(&session.register_report()));
-    assert!(!draining_of(&session.heartbeat_report().await));
+    assert!(!draining_of(&session.heartbeat_reports().await.remove(0)));
 
     session.set_draining(true);
     assert!(session.is_draining());
     assert!(draining_of(&session.register_report()));
-    assert!(draining_of(&session.heartbeat_report().await));
+    assert!(draining_of(&session.heartbeat_reports().await.remove(0)));
 
     session.reset_session();
     assert!(draining_of(&session.register_report()));
@@ -1557,7 +1568,7 @@ async fn a_failed_registration_observation_sticks_in_the_readiness_snapshot() {
     assert_eq!(readiness.phase, crate::health::Phase::DockerUnavailable);
 
     // And it clears on the next observation that succeeds.
-    let _ = session.heartbeat_report().await;
+    let _ = session.heartbeat_reports().await.remove(0);
     assert_eq!(health.readiness().phase, crate::health::Phase::Ready);
 }
 
@@ -1615,4 +1626,309 @@ fn budgets(armed: Vec<ArmedWatchdog>) -> Vec<(AllocationId, Duration)> {
         .into_iter()
         .map(|w| (w.allocation, w.fires_after))
         .collect()
+}
+
+// ---- an unobservable runtime is not an empty one (issue #195) -----------
+
+/// The heartbeat's running set as allocation ids.
+async fn heartbeat_running(session: &mut TestSession) -> Vec<pbcore::AllocationId> {
+    let Some(pb::agent_report::Body::Heartbeat(hb)) =
+        session.heartbeat_reports().await.remove(0).body
+    else {
+        panic!("heartbeat_report must produce a Heartbeat body");
+    };
+    hb.running
+}
+
+/// Start `n` jobs and return their allocations, all running in the fake.
+async fn start_jobs(
+    session: &mut TestSession,
+    n: usize,
+    max_runtime_us: Option<u64>,
+) -> Vec<AllocationId> {
+    let mut allocs = Vec::new();
+    for i in 0..n {
+        let (alloc, attempt, job) = (AllocationId::new(), AttemptId::new(), JobId::new());
+        session
+            .handle_command_settled(command(
+                1,
+                1,
+                2 + i as u64,
+                start_job(alloc, attempt, job, max_runtime_us),
+            ))
+            .await
+            .unwrap();
+        allocs.push(alloc);
+    }
+    allocs
+}
+
+/// The issue's trigger: one container's inspect fails (Podman answering a
+/// vanishing container with a 500) during the heartbeat's observe. Only that
+/// container is in doubt, and it is still claimed; every other running
+/// allocation is reported exactly as before.
+#[tokio::test]
+async fn one_unreadable_container_does_not_disown_the_running_set() {
+    let (_dir, mut session, exec) = session();
+    register(&mut session, 1, 1, 1).await;
+    let allocs = start_jobs(&mut session, 3, None).await;
+
+    exec.unresolve(allocs[0]);
+    let running = heartbeat_running(&mut session).await;
+    for alloc in &allocs {
+        assert!(
+            running.contains(&(*alloc).into()),
+            "{alloc} must stay claimed while one container is unreadable"
+        );
+    }
+}
+
+/// An unresolved container whose exit is already journaled is not claimed:
+/// the coordinator already has its terminal report.
+#[tokio::test]
+async fn an_unresolved_container_with_a_journaled_exit_is_not_claimed() {
+    let (_dir, mut session, exec) = session();
+    register(&mut session, 1, 1, 1).await;
+    let [alloc] = start_jobs(&mut session, 1, None).await[..] else {
+        unreachable!()
+    };
+    let exit = natural_exit(0, Duration::from_micros(3), exec.now());
+    exec.finish(alloc, exit);
+    session.handle_observed_exit(alloc, exit).await.unwrap();
+
+    exec.unresolve(alloc);
+    assert!(!heartbeat_running(&mut session)
+        .await
+        .contains(&alloc.into()));
+}
+
+/// When the runtime cannot be listed at all, the heartbeat vouches for the
+/// journal's live work for [`super::RUNTIME_BLIND_GRACE`], then stops; the
+/// first observe that works again resets the clock.
+#[tokio::test(start_paused = true)]
+async fn an_unobservable_runtime_is_vouched_for_within_the_grace() {
+    let (_dir, mut session, exec) = session();
+    register(&mut session, 1, 1, 1).await;
+    let allocs = start_jobs(&mut session, 2, None).await;
+    let claimed =
+        |running: &[pbcore::AllocationId]| allocs.iter().all(|a| running.contains(&(*a).into()));
+
+    exec.set_observe_failing(Some("docker daemon is gone"));
+    assert!(
+        claimed(&heartbeat_running(&mut session).await),
+        "a failed observe must not report the running set empty"
+    );
+    tokio::time::advance(super::RUNTIME_BLIND_GRACE - std::time::Duration::from_secs(1)).await;
+    assert!(claimed(&heartbeat_running(&mut session).await));
+
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    assert!(
+        heartbeat_running(&mut session).await.is_empty(),
+        "past the grace the runtime is treated as gone"
+    );
+
+    // Back again: the real set is reported, and the blind clock restarts.
+    exec.set_observe_failing(None);
+    assert!(claimed(&heartbeat_running(&mut session).await));
+    exec.set_observe_failing(Some("docker daemon is gone"));
+    assert!(claimed(&heartbeat_running(&mut session).await));
+}
+
+/// A restart over an unobservable runtime reports its journaled work
+/// *unresolved* (no outcome), never `AgentError`, and still arms the
+/// max-runtime watchdog — with the full bound, since how long the container
+/// has run cannot be read.
+#[tokio::test]
+async fn registration_over_an_unobservable_runtime_loses_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (journal, state) = Journal::open(RealFs::new(dir.path())).unwrap();
+    let exec = FakeExecutor::new();
+    let mut s1 = Session::new(
+        NodeId::new(),
+        Resources::ZERO,
+        Vec::new(),
+        journal,
+        state,
+        exec.clone(),
+    );
+    register(&mut s1, 1, 1, 1).await;
+    let max = Duration::from_secs(600);
+    let [alloc] = start_jobs(&mut s1, 1, Some(max.as_micros() as u64)).await[..] else {
+        unreachable!()
+    };
+
+    let forked = exec.fork();
+    drop(s1);
+    let (journal2, state2) = Journal::open(RealFs::new(dir.path())).unwrap();
+    let mut s2 = Session::new(
+        NodeId::new(),
+        Resources::ZERO,
+        Vec::new(),
+        journal2,
+        state2,
+        forked.clone(),
+    );
+    forked.set_observe_failing(Some("docker daemon is gone"));
+    let reports = s2
+        .handle_command_settled(command(
+            1,
+            1,
+            1,
+            pb::agent_command::Body::RegisterAccepted(pb::RegisterAccepted {}),
+        ))
+        .await
+        .unwrap();
+    let Some(pb::agent_report::Body::ObservedSet(set)) =
+        reports.first().and_then(|r| r.body.clone())
+    else {
+        panic!("registration must report an ObservedSet");
+    };
+    let [entry] = &set.allocations[..] else {
+        panic!("expected one entry, got {:?}", set.allocations);
+    };
+    assert_eq!(entry.allocation, Some(alloc.into()));
+    assert!(!entry.running);
+    assert_eq!(entry.outcome, None, "unresolved, not AgentError");
+
+    let watchdogs = s2.take_armed_watchdogs();
+    assert_eq!(
+        watchdogs
+            .iter()
+            .map(|w| (w.allocation, w.fires_after))
+            .collect::<Vec<_>>(),
+        vec![(alloc, max)]
+    );
+
+    // And the heartbeat keeps claiming it while the runtime stays blind,
+    // with nothing to resolve yet.
+    let reports = s2.heartbeat_reports().await;
+    assert_eq!(reports.len(), 1, "blind: nothing can be resolved yet");
+    assert!(running_of(&reports[0]).contains(&alloc.into()));
+
+    // Back again: the agent settles what registration could not, once.
+    forked.set_observe_failing(None);
+    let reports = s2.heartbeat_reports().await;
+    assert_eq!(statuses(&reports), vec![(alloc, AttemptState::Running)]);
+    assert!(
+        statuses(&s2.heartbeat_reports().await).is_empty(),
+        "resolved once"
+    );
+}
+
+/// A container that vanished while the runtime was unobservable resolves as
+/// lost once the runtime is back — the verdict registration could not give.
+#[tokio::test]
+async fn an_owed_allocation_whose_container_vanished_resolves_as_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let (journal, state) = Journal::open(RealFs::new(dir.path())).unwrap();
+    let exec = FakeExecutor::new();
+    let mut s1 = Session::new(
+        NodeId::new(),
+        Resources::ZERO,
+        Vec::new(),
+        journal,
+        state,
+        exec.clone(),
+    );
+    register(&mut s1, 1, 1, 1).await;
+    let [alloc] = start_jobs(&mut s1, 1, None).await[..] else {
+        unreachable!()
+    };
+    let forked = exec.fork();
+    drop(s1);
+    let (journal2, state2) = Journal::open(RealFs::new(dir.path())).unwrap();
+    let mut s2 = Session::new(
+        NodeId::new(),
+        Resources::ZERO,
+        Vec::new(),
+        journal2,
+        state2,
+        forked.clone(),
+    );
+    forked.set_observe_failing(Some("docker daemon is gone"));
+    register(&mut s2, 1, 1, 1).await;
+
+    // The container disappears outright (removed behind the agent's back).
+    forked.finish(alloc, natural_exit(0, Duration::ZERO, forked.now()));
+    forked.reap(alloc).await.unwrap();
+    forked.set_observe_failing(None);
+    let reports = s2.heartbeat_reports().await;
+    assert_eq!(
+        statuses(&reports),
+        vec![(alloc, AttemptState::Terminal(AttemptOutcome::AgentError))]
+    );
+}
+
+fn running_of(report: &pb::AgentReport) -> Vec<pbcore::AllocationId> {
+    match &report.body {
+        Some(pb::agent_report::Body::Heartbeat(hb)) => hb.running.clone(),
+        other => panic!("expected a Heartbeat, got {other:?}"),
+    }
+}
+
+/// Every `AttemptStatus` in `reports`, as (allocation, observed state).
+fn statuses(reports: &[pb::AgentReport]) -> Vec<(AllocationId, AttemptState)> {
+    reports
+        .iter()
+        .filter_map(|r| match &r.body {
+            Some(pb::agent_report::Body::AttemptStatus(st)) => Some((
+                AllocationId::try_from(st.allocation.clone().unwrap()).unwrap(),
+                AttemptState::try_from(st.observed.clone().unwrap()).unwrap(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An unresolved container at registration is reported unresolved too, and
+/// gets the full-bound watchdog.
+#[tokio::test]
+async fn registration_reports_an_unreadable_container_unresolved() {
+    let (_dir, mut session, exec) = session();
+    register(&mut session, 1, 1, 1).await;
+    let max = Duration::from_secs(600);
+    let [alloc] = start_jobs(&mut session, 1, Some(max.as_micros() as u64)).await[..] else {
+        unreachable!()
+    };
+    session.take_armed_watchdogs();
+    exec.unresolve(alloc);
+
+    session.reset_session();
+    let reports = session
+        .handle_command_settled(command(
+            1,
+            1,
+            1,
+            pb::agent_command::Body::RegisterAccepted(pb::RegisterAccepted {}),
+        ))
+        .await
+        .unwrap();
+    let Some(pb::agent_report::Body::ObservedSet(set)) =
+        reports.first().and_then(|r| r.body.clone())
+    else {
+        panic!("registration must report an ObservedSet");
+    };
+    let entry = set
+        .allocations
+        .iter()
+        .find(|o| o.allocation == Some(alloc.into()))
+        .expect("the unreadable container is reported");
+    assert!(!entry.running);
+    assert_eq!(entry.outcome, None);
+    assert!(watchdog_is(&session.take_armed_watchdogs(), alloc, max));
+
+    // Still unreadable: still owed, nothing sent. Readable: running, once.
+    assert!(statuses(&session.heartbeat_reports().await).is_empty());
+    exec.resolve(alloc);
+    assert_eq!(
+        statuses(&session.heartbeat_reports().await),
+        vec![(alloc, AttemptState::Running)]
+    );
+    assert!(statuses(&session.heartbeat_reports().await).is_empty());
+}
+
+fn watchdog_is(watchdogs: &[ArmedWatchdog], alloc: AllocationId, fires_after: Duration) -> bool {
+    watchdogs
+        .iter()
+        .any(|w| w.allocation == alloc && w.fires_after == fires_after)
 }

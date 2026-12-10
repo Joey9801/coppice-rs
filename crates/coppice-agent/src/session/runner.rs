@@ -840,8 +840,8 @@ where
         // *while* draining already carries the flag, but this one covers the
         // flip landing mid-session, and re-sending it costs one small report.
         if drain.started && !drain.announced && session.is_registered() {
-            let hb = session.heartbeat_report().await;
-            send_all(&tx, vec![hb]).await?;
+            let reports = session.heartbeat_reports().await;
+            send_all(&tx, reports).await?;
             drain.announced = true;
             tracing::info!("draining announced to the coordinator; no new placements from here");
         }
@@ -852,8 +852,8 @@ where
         // re-sending the `Drain` it already delivered.
         let plan = session.plan_announcement();
         if plan != announced && session.is_registered() {
-            let hb = session.heartbeat_report().await;
-            send_all(&tx, vec![hb]).await?;
+            let reports = session.heartbeat_reports().await;
+            send_all(&tx, reports).await?;
             announced = plan;
         }
         // Then: stop, if there is nothing left to be accountable for.
@@ -909,8 +909,8 @@ where
             }
             _ = heartbeat.tick() => {
                 if session.is_registered() {
-                    let hb = session.heartbeat_report().await;
-                    send_all(&tx, vec![hb]).await?;
+                    let reports = session.heartbeat_reports().await;
+                    send_all(&tx, reports).await?;
                 }
             }
             _ = tokio::time::sleep_until(renew_at) => {

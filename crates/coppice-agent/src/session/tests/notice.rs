@@ -137,7 +137,8 @@ async fn an_interruption_notifies_every_attempt_then_stops_it_at_its_stop_time()
     }
 
     // Announced on both report shapes, with the provider deadline.
-    let pb::agent_report::Body::Heartbeat(hb) = session.heartbeat_report().await.body.unwrap()
+    let pb::agent_report::Body::Heartbeat(hb) =
+        session.heartbeat_reports().await.remove(0).body.unwrap()
     else {
         panic!("heartbeat");
     };
@@ -1980,7 +1981,7 @@ async fn the_heartbeat_echoes_the_operator_target_without_announcing_draining() 
         pb::agent_report::Body::Heartbeat(hb) => hb,
         other => panic!("not a heartbeat: {other:?}"),
     };
-    let hb = heartbeat(session.heartbeat_report().await);
+    let hb = heartbeat(session.heartbeat_reports().await.remove(0));
     assert_eq!(hb.drain_target_us, None);
 
     let d = now + secs(600);
@@ -1988,7 +1989,7 @@ async fn the_heartbeat_echoes_the_operator_target_without_announcing_draining() 
         .on_drain(drain_cmd(Some(d), secs(60)), now)
         .await
         .unwrap();
-    let hb = heartbeat(session.heartbeat_report().await);
+    let hb = heartbeat(session.heartbeat_reports().await.remove(0));
     assert_eq!(hb.drain_target_us, Some(d.as_micros()));
     assert!(!hb.draining, "an operator plan alone does not announce");
     assert_eq!(hb.interruption_deadline_us, None);
@@ -1996,7 +1997,7 @@ async fn the_heartbeat_echoes_the_operator_target_without_announcing_draining() 
 
     let i = now + secs(300);
     session.on_interruption(i, now).await.unwrap();
-    let hb = heartbeat(session.heartbeat_report().await);
+    let hb = heartbeat(session.heartbeat_reports().await.remove(0));
     assert!(hb.draining);
     assert_eq!(hb.interruption_deadline_us, Some(i.as_micros()));
     assert_eq!(hb.drain_target_us, Some(d.as_micros()));
@@ -2006,7 +2007,7 @@ async fn the_heartbeat_echoes_the_operator_target_without_announcing_draining() 
         .on_drain(drain_cmd(None, Duration::ZERO), now)
         .await
         .unwrap();
-    let hb = heartbeat(session.heartbeat_report().await);
+    let hb = heartbeat(session.heartbeat_reports().await.remove(0));
     assert_eq!(hb.drain_target_us, None);
     assert!(hb.draining, "the interruption still announces");
 }

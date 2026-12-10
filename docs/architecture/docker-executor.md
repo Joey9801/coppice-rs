@@ -92,6 +92,7 @@ One mapping table, in one place (`state.rs`), total over Docker's enum:
 | `removing` | *(not reported)* | A reap in flight; terminal evidence was already captured. |
 | `exited` | `Exited(ExitInfo)` | Evidence from inspect: `ExitCode`, `OOMKilled`, `FinishedAt − StartedAt`. |
 | `dead` | `Exited(ExitInfo)` | Daemon-side failure; if no usable exit code, synthesize executor evidence that classifies as `AgentError` (§4). |
+| *(inspect failed)* | `Unresolved` | Listed, so the container exists, but its inspect failed for a reason other than "no such container". Says neither running nor exited (§5). |
 
 The executor's internal per-allocation phase machine (driving the start
 sequence) is `Resolving → Pulling → Creating → Starting → Started`, with
@@ -311,7 +312,29 @@ name:
   chose, so the poll enforcer resumes for the right containers).
 
 `observe()` = `docker ps -a` filtered on `label=coppice.allocation`,
-mapped by the §3 table. Everything the agent needs to recover is either in
+mapped by the §3 table.
+
+Observe failures are scoped as tightly as the daemon allows (issue #195).
+A container that vanishes between the list and its inspect is simply not
+reported. One whose inspect fails any other way is reported `Unresolved`,
+and every other container is still reported. Only a failed *list* fails
+`observe()`, and that means the runtime is *unobservable*, which is not the
+same as empty. The session never reads either case as a loss:
+
+- **Heartbeat.** An `Unresolved` container with a journaled intent and no
+  journaled exit stays in `running`, like an exited one whose exit is still
+  in flight. While the runtime is unobservable, the heartbeat claims the
+  journal's live work (intents without exits, less starts in flight and
+  stops that found no container) for up to `RUNTIME_BLIND_GRACE` (5 min).
+  After that it stops claiming, and the coordinator recovers the work
+  elsewhere as lost.
+- **Registration.** `Unresolved` containers, and every live intent when
+  the runtime is unobservable, are reported *unresolved* (no outcome)
+  instead of `AgentError`. The max-runtime watchdog is armed with the full
+  bound, since the elapsed runtime cannot be read. The agent then owes
+  each of them an `AttemptStatus`, and sends it from the first heartbeat
+  observation that can see it: running, its exit outcome, or `AgentError`
+  if the container is gone. Everything the agent needs to recover is either in
 the journal (intent/tombstone/exit — already there) or on the container
 itself (labels above). **No journal schema change.** The label set *is*
 the "tags stored for recovery" — the container is the durable record of

@@ -98,6 +98,10 @@ the ObservedSet.
    never restarts a pending intent after a crash; the re-registration epoch bump
    has already fenced it, so it reports the doubt and lets the coordinator
    re-plan.
+   When the runtime could not be enumerated at all, or the container is listed
+   but unreadable, the entry is reported *unresolved* (no outcome) instead: an
+   unobservable runtime is not evidence of loss. The agent resolves it with an
+   `AttemptStatus` once a heartbeat can see it.
 
 The coordinator diffs the ObservedSet (and, continuously, heartbeat running-sets)
 against replicated intent and commits adopt/lost/stop verdicts.

@@ -337,6 +337,8 @@ fn check_invariants(
                     container.allocation
                 );
             }
+            // The crash sweep's fake runtime always reads its containers.
+            ContainerState::Unresolved => unreachable!("{ctx}: sweep runtime is never unresolved"),
             ContainerState::Exited(info) => {
                 assert!(
                     !entry.running,

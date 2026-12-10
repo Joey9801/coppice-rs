@@ -236,11 +236,20 @@ pub struct ExitEvent {
     pub exit: ExitInfo,
 }
 
-/// A container's observed state (running or exited).
+/// A container's observed state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerState {
-    Running { runtime: Duration },
+    Running {
+        runtime: Duration,
+    },
     Exited(ExitInfo),
+    /// The runtime lists the container, so it exists, but its state could not
+    /// be read this time (an inspect failed for a reason other than the
+    /// container being gone). It is neither running nor exited as far as the
+    /// agent can prove. Consumers must not read it as either: no exit is
+    /// claimed from it, and the allocation is not disowned because of it. A
+    /// later observe resolves it (issue #195).
+    Unresolved,
 }
 
 /// One container as seen in the runtime, identified by its labels. This is the
@@ -418,6 +427,12 @@ pub trait Executor: Send + Sync + 'static {
 
     /// The full set of containers this runtime knows about, by label. The
     /// runtime half of restart reconciliation (ADR 0009).
+    ///
+    /// Failure is scoped as narrowly as the runtime allows. A container whose
+    /// state cannot be read comes back as [`ContainerState::Unresolved`], and
+    /// the rest of the set is still reported. `Err` means the runtime could
+    /// not be enumerated at all: the caller then knows *nothing* about any
+    /// container, which is not the same as knowing there are none.
     async fn observe(&self) -> Result<Vec<ObservedContainer>, ExecutorError>;
 
     /// Remove an exited container's runtime record. Only the session may decide
@@ -533,6 +548,13 @@ struct FakeInner {
     /// clears the flag. Lets a test drive the "the daemon went away" readiness
     /// path without a daemon.
     fail_next_observe: Option<String>,
+    /// When set, every [`Executor::observe`] fails with this message until
+    /// cleared: a daemon that stays unreachable.
+    fail_observes: Option<String>,
+    /// Containers [`Executor::observe`] reports as
+    /// [`ContainerState::Unresolved`] (listed, but their inspect failed) until
+    /// cleared.
+    unresolved: std::collections::BTreeSet<AllocationId>,
     /// Every notice signal delivered to a running container, in order.
     signals: Vec<(AllocationId, NoticeSignal)>,
     /// A container listed here exits naturally with the given code on the
@@ -557,6 +579,8 @@ impl Default for FakeInner {
             usage: None,
             observe_delay: StdDuration::ZERO,
             fail_next_observe: None,
+            fail_observes: None,
+            unresolved: std::collections::BTreeSet::new(),
             started_env: Default::default(),
             signals: Vec::new(),
             exit_on_signal: std::collections::BTreeMap::new(),
@@ -709,6 +733,24 @@ impl FakeExecutor {
         self.lock().fail_next_observe = Some(message.to_string());
     }
 
+    /// Make every [`Executor::observe`] fail with `message` until called again
+    /// with `None`.
+    pub fn set_observe_failing(&self, message: Option<&str>) {
+        self.lock().fail_observes = message.map(str::to_string);
+    }
+
+    /// Report `allocation`'s container as [`ContainerState::Unresolved`] (its
+    /// inspect failing) from every [`Executor::observe`] until
+    /// [`FakeExecutor::resolve`] clears it.
+    pub fn unresolve(&self, allocation: AllocationId) {
+        self.lock().unresolved.insert(allocation);
+    }
+
+    /// Undo [`FakeExecutor::unresolve`].
+    pub fn resolve(&self, allocation: AllocationId) {
+        self.lock().unresolved.remove(&allocation);
+    }
+
     /// Program the container for `allocation` to exit with `code` when it
     /// receives `signal`, like a workload that traps its notice signal.
     pub fn exit_on_signal(&self, allocation: AllocationId, signal: NoticeSignal, code: i32) {
@@ -858,8 +900,12 @@ impl Executor for FakeExecutor {
         if let Some(message) = inner.fail_next_observe.take() {
             return Err(ExecutorError::Other(message));
         }
+        if let Some(message) = &inner.fail_observes {
+            return Err(ExecutorError::Other(message.clone()));
+        }
         let now = inner.now;
         let started_at = inner.started_at.clone();
+        let unresolved = inner.unresolved.clone();
         Ok(inner
             .running
             .values()
@@ -873,6 +919,12 @@ impl Executor for FakeExecutor {
                 c
             })
             .chain(inner.exited.values().copied())
+            .map(|mut c| {
+                if unresolved.contains(&c.allocation) {
+                    c.state = ContainerState::Unresolved;
+                }
+                c
+            })
             .collect())
     }
 
