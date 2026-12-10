@@ -1,5 +1,10 @@
 # 31. HTTP API surface: axum + JSON DTOs on the client listener
 
+> **Amended by [ADR 0048](0048-batched-job-submission.md).**
+> `POST /api/v1/jobs` takes a list of jobs and returns their ids with one
+> `log_index`; a refusal lists every failing item. The text below is as
+> accepted.
+
 - **Status:** Accepted
 - **Date:** 2026-07-13
 - **Builds on:** [ADR 0003](0003-protobuf-serialization-and-cluster-version-gates.md)
