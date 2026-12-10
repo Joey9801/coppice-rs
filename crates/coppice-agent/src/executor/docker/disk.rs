@@ -657,7 +657,7 @@ async fn sweep(
             .await;
         let inspect = match recheck {
             Ok(inspect) => inspect,
-            Err(err) if super::api::status_code(&err) == Some(404) => continue, // vanished
+            Err(err) if super::api::is_no_such_container(&err) => continue, // vanished
             Err(err) => {
                 tracing::warn!(%allocation, error = %err, "disk recheck inspect failed; skipping this sweep");
                 continue;
@@ -713,7 +713,8 @@ async fn kill_over_budget(
     {
         Ok(()) => true,
         Err(err) => {
-            let already_gone = matches!(super::api::status_code(&err), Some(404) | Some(409));
+            let already_gone =
+                super::api::is_no_such_container(&err) || super::api::is_state_conflict(&err);
             if !already_gone {
                 // Couldn't kill for a real reason — un-claim so a later sweep,
                 // die event, or stop can still surface this exit.
@@ -786,7 +787,7 @@ async fn wait_exit_evidence(docker: &Docker, target: &str) -> Option<crate::exec
                     return Some(info);
                 }
             }
-            Err(err) if super::api::status_code(&err) == Some(404) => return None,
+            Err(err) if super::api::is_no_such_container(&err) => return None,
             Err(_) => {} // torn read — retry
         }
         if attempt + 1 < ATTEMPTS {

@@ -269,9 +269,9 @@ pub(crate) fn spawn_follower(
                             }
                         }
                         Some(Err(err)) => {
-                            // 404 = the container is gone (raced a reap / external
+                            // No such container = gone (raced a reap / external
                             // remove): flush what we have, signal drained, end.
-                            if api::status_code(&err) == Some(404) {
+                            if api::is_no_such_container(&err) {
                                 if !buffer.is_empty() {
                                     hub.append_logs(std::mem::take(&mut buffer));
                                 }
@@ -388,9 +388,10 @@ async fn re_derive_resume(
 /// A one-shot at-least-once drain of an already-dead container's logs
 /// (docker-executor.md §8.2), for reap's catch-up path when no live follower
 /// exists. Derives the same boundary rule, fetches `follow=false` with `since`,
-/// and appends every returned chunk in ≤[`FLUSH_CHUNKS`] batches. A 404 anywhere
-/// means the container is gone — nothing more to drain (`Ok`); any other stream
-/// error is retryable so reap fails and the janitor retries.
+/// and appends every returned chunk in ≤[`FLUSH_CHUNKS`] batches. "No such
+/// container" anywhere means the container is gone — nothing more to drain
+/// (`Ok`); any other stream error is retryable so reap fails and the janitor
+/// retries.
 pub(crate) async fn catch_up(
     docker: &Docker,
     hub: &TelemetryHub,
@@ -423,7 +424,7 @@ pub(crate) async fn catch_up(
                 }
             }
             Err(err) => {
-                if api::status_code(&err) == Some(404) {
+                if api::is_no_such_container(&err) {
                     break; // gone — nothing more to drain
                 }
                 if !buffer.is_empty() {

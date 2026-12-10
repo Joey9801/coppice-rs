@@ -264,14 +264,61 @@ pub async fn daemon_capacity(docker: &Docker) -> Option<(u32, u64)> {
     Some((cpu_millis, memory_bytes))
 }
 
+// ---- daemon error dialects ----------------------------------------------
+//
+// The agent talks to two daemons through one API: Docker, and Podman's
+// Docker-compatible service. They agree on the common answers — a plain miss is
+// 404 on both, killing a stopped container is 409 on both — but not on every
+// one. Podman answers some races with a 500 whose message names the real cause
+// (issue #195). So the rest of the executor never matches a raw status code:
+// it asks one of the predicates below, and each one owns both dialects. The raw
+// [`status_code`] stays private to this module for exactly that reason.
+
 /// The HTTP status code carried by a bollard error, when it is a server-side
-/// response error. The lifecycle layer matches on 404/409 (304 never surfaces
-/// here — bollard returns it as an `Ok` variant, see `lifecycle::stop`).
-pub(crate) fn status_code(err: &bollard::errors::Error) -> Option<u16> {
+/// response error. 304 never surfaces here — bollard returns it as an `Ok`
+/// variant (see `lifecycle::stop`).
+fn status_code(err: &bollard::errors::Error) -> Option<u16> {
     match err {
         bollard::errors::Error::DockerResponseServerError { status_code, .. } => Some(*status_code),
         _ => None,
     }
+}
+
+/// Whether a container-scoped call failed because the container does not exist
+/// (never created, already removed, or removed while the call was in flight).
+///
+/// Docker answers 404. Podman answers 404 for a name it cannot resolve at all,
+/// but when the container goes away *between* resolving the name and reading
+/// its record — the race a high exit rate hits constantly — it answers 500 with
+/// `no container with ID … found in database: no such container` (Podman 5.7).
+/// Both mean the same thing, so both count. Any other 500 stays a platform
+/// error.
+pub(crate) fn is_no_such_container(err: &bollard::errors::Error) -> bool {
+    match err {
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        } => true,
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 500,
+            message,
+        } => message.contains("no such container"),
+        _ => false,
+    }
+}
+
+/// Whether an image-scoped call failed because the image does not exist.
+/// Docker and Podman both answer 404 (Podman with `image not known`).
+pub(crate) fn is_no_such_image(err: &bollard::errors::Error) -> bool {
+    status_code(err) == Some(404)
+}
+
+/// Whether a call was refused because the object is in the wrong state for it:
+/// a kill of a container that is not running, a removal already in progress,
+/// an image removal while a container still uses it. Docker answers 409, and so
+/// does Podman 5.7 for the one of these the agent hits routinely (killing an
+/// exited container: `container state improper`).
+pub(crate) fn is_state_conflict(err: &bollard::errors::Error) -> bool {
+    status_code(err) == Some(409)
 }
 
 /// Whether a create failed because a container with that name already exists —
@@ -389,6 +436,50 @@ mod tests {
             status_code,
             message: message.to_string(),
         }
+    }
+
+    #[test]
+    fn no_such_container_is_docker_404_or_podman_race_500() {
+        // Docker's miss, and Podman's miss on a name it cannot resolve.
+        assert!(is_no_such_container(&server_err(
+            404,
+            "No such container: coppice-alloc-x"
+        )));
+        assert!(is_no_such_container(&server_err(
+            404,
+            "no container with name or ID \"nope\" found: no such container"
+        )));
+        // Podman 5.7's answer when the container is removed mid-inspect (#195).
+        assert!(is_no_such_container(&server_err(
+            500,
+            "no container with ID f30bc8d3 found in database: no such container"
+        )));
+        // Any other 500 is a platform failure, never a vanished container.
+        assert!(!is_no_such_container(&server_err(
+            500,
+            "unknown container state: dead: invalid argument"
+        )));
+        assert!(!is_no_such_container(&server_err(409, "no such container")));
+        assert!(!is_no_such_container(
+            &bollard::errors::Error::RequestTimeoutError
+        ));
+    }
+
+    #[test]
+    fn image_miss_and_state_conflict_match_their_codes_only() {
+        assert!(is_no_such_image(&server_err(
+            404,
+            "failed to find image x: image not known"
+        )));
+        assert!(!is_no_such_image(&server_err(500, "image not known")));
+        assert!(is_state_conflict(&server_err(
+            409,
+            "can only kill running containers. abc is in state exited: container state improper"
+        )));
+        assert!(!is_state_conflict(&server_err(
+            500,
+            "container state improper"
+        )));
     }
 
     #[test]
