@@ -62,10 +62,12 @@ No CLI shelling.
 *Daemon dialects.* The same client talks to Docker and to Podman's
 Docker-compatible service, and the two do not answer every error the same
 way. Podman answers a container removed *while* a call resolves it with a
-500 `… found in database: no such container`, not Docker's 404 (issue
-#195). So no code outside `api.rs` matches a raw HTTP status. It asks a
-predicate (`is_no_such_container`, `is_no_such_image`,
-`is_state_conflict`, `is_name_conflict`) that owns both dialects.
+500 `… found in database: no such container`, not Docker's 404, and rejects
+`status=dead` as a list filter outright (issue #195). So no code outside
+`api.rs` matches a raw HTTP status. It asks a predicate
+(`is_no_such_container`, `is_no_such_image`, `is_state_conflict`,
+`is_name_conflict`) that owns both dialects, and list filters stay to
+labels, with state filtering done client-side.
 
 `api.rs` is a thin convenience layer, not a mock seam —
 correctness testing stays on `FakeExecutor` above the trait plus a gated
@@ -744,7 +746,8 @@ the container — but it does not wait for the daemon to close the follow
 stream. Some daemons hold a dead container's `follow=true` response open
 for 1–2 s past the `die` event, which would delay reap and finalization
 by that much on every exit. Instead, **confirmation of death** — a `die`
-event, a resync listing filtered on exited/dead status, or terminal exit
+event, a resync listing showing it ended (`exited`, `dead`, or Podman's
+`stopped`; filtered client-side, see §2), or terminal exit
 evidence from an inspect (a stop's evidence paths, a limit kill's
 post-kill evidence) — fires a per-container signal that the follower
 races against the stream. The signal opens a short grace (250 ms): a

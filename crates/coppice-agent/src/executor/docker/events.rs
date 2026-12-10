@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
-use bollard::models::EventMessageTypeEnum;
+use bollard::models::{ContainerSummaryStateEnum, EventMessageTypeEnum};
 use bollard::query_parameters::{EventsOptionsBuilder, ListContainersOptionsBuilder};
 use bollard::Docker;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
@@ -265,6 +265,15 @@ fn dispatch(
     }
 }
 
+/// Whether a container-list `State` says the container has ended: `exited`,
+/// `dead`, or Podman's `stopped` (its name for exited in v5 and below,
+/// containers/podman#25591). `removing` is excluded: its evidence was captured
+/// before the reap that removes it.
+fn is_terminal_summary_state(state: ContainerSummaryStateEnum) -> bool {
+    use ContainerSummaryStateEnum as S;
+    matches!(state, S::EXITED | S::DEAD | S::STOPPED)
+}
+
 /// List this node's exited/dead labeled containers and, for each with usable evidence
 /// whose allocation is not already claimed, claim it and enqueue an
 /// [`ExitEvent`]. Unconditional on purpose (see the module docs): an exit that
@@ -284,10 +293,9 @@ async fn resync(
         "label".to_string(),
         vec![LABEL_ALLOCATION.to_string(), format!("{LABEL_NODE}={node}")],
     );
-    filters.insert(
-        "status".to_string(),
-        vec!["exited".to_string(), "dead".to_string()],
-    );
+    // No daemon-side `status` filter: Podman rejects `status=dead` outright
+    // (500 `unknown container state: dead`, issue #195), which failed every
+    // resync on a Podman host. The node's labeled set is small, so filter here.
     let options = ListContainersOptionsBuilder::new()
         .all(true)
         .filters(&filters)
@@ -295,6 +303,9 @@ async fn resync(
     let summaries = docker.list_containers(Some(options)).await?;
 
     for summary in summaries {
+        if !summary.state.is_some_and(is_terminal_summary_state) {
+            continue;
+        }
         let Some(allocation) = summary
             .labels
             .as_ref()
@@ -303,7 +314,7 @@ async fn resync(
         else {
             continue;
         };
-        // The listing filtered on exited/dead status, so this container is
+        // The state filter above admits only ended containers, so this one is
         // proven dead regardless of who holds the claim: fire the follower's
         // fast drain (§8.2) — it also backstops a disk kill whose evidence
         // gathering failed before it could fire. Then the cheap pre-check to
@@ -496,6 +507,30 @@ async fn handle_die(
                 "die event without usable exit evidence; un-claiming for later resync"
             );
             lock_state(state).claimed.remove(&allocation);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resync_admits_only_ended_list_states() {
+        use ContainerSummaryStateEnum as S;
+        for ended in [S::EXITED, S::DEAD, S::STOPPED] {
+            assert!(is_terminal_summary_state(ended), "{ended}");
+        }
+        for live in [
+            S::EMPTY,
+            S::CREATED,
+            S::RUNNING,
+            S::PAUSED,
+            S::RESTARTING,
+            S::REMOVING,
+            S::STOPPING,
+        ] {
+            assert!(!is_terminal_summary_state(live), "{live}");
         }
     }
 }
