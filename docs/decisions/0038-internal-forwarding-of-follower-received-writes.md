@@ -1,5 +1,10 @@
 # 38. Internal forwarding of follower-received client writes
 
+> **Amended by [ADR 0048](0048-batched-job-submission.md).**
+> `ForwardSubmitJob` is replaced by `ForwardSubmitJobs`, which carries the
+> whole list of jobs under the same single-hop, DTO-shaped rules. The text
+> below is as accepted.
+
 - **Status:** Accepted
 - **Date:** 2026-08-26
 - **Amends:** [ADR 0031](0031-http-api-surface.md) (writes on a follower
