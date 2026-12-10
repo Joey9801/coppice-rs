@@ -541,7 +541,7 @@ impl ImageCache {
                         }
                         Ok(true)
                     }
-                    Err(err) if api::status_code(&err) == Some(404) => Ok(false),
+                    Err(err) if api::is_no_such_image(&err) => Ok(false),
                     Err(err) => Err(classify::classify_pull_error(&err, reference)),
                 }
             };
@@ -675,7 +675,7 @@ impl ImageCache {
                     inspect,
                 })
             }
-            Err(err) if api::status_code(&err) == Some(404) => {}
+            Err(err) if api::is_no_such_image(&err) => {}
             Err(err) => return Err(classify::classify_pull_error(&err, reference)),
         }
         // Absent: pull under the global concurrent-pull permit (the inspect
@@ -905,10 +905,10 @@ impl ImageCache {
                         Ok(_) => true,
                         // Already gone: treat as a successful eviction (drop the
                         // entry).
-                        Err(err) if api::status_code(&err) == Some(404) => true,
+                        Err(err) if api::is_no_such_image(&err) => true,
                         // In use by a container, or multiple tags share the id:
                         // leave it, the daemon is the backstop.
-                        Err(err) if api::status_code(&err) == Some(409) => {
+                        Err(err) if api::is_state_conflict(&err) => {
                             tracing::debug!(digest, image = %id, "skipping eviction: image in use or multiply tagged");
                             false
                         }

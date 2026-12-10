@@ -57,7 +57,17 @@ crates/coppice-agent/src/
 ```
 
 Docker client: **bollard** (async, typed, events/stats/logs streaming).
-No CLI shelling. `api.rs` is a thin convenience layer, not a mock seam —
+No CLI shelling.
+
+*Daemon dialects.* The same client talks to Docker and to Podman's
+Docker-compatible service, and the two do not answer every error the same
+way. Podman answers a container removed *while* a call resolves it with a
+500 `… found in database: no such container`, not Docker's 404 (issue
+#195). So no code outside `api.rs` matches a raw HTTP status. It asks a
+predicate (`is_no_such_container`, `is_no_such_image`,
+`is_state_conflict`, `is_name_conflict`) that owns both dialects.
+
+`api.rs` is a thin convenience layer, not a mock seam —
 correctness testing stays on `FakeExecutor` above the trait plus a gated
 real-Docker integration suite (§12).
 
@@ -269,7 +279,7 @@ commit as any natural-exit verdict does.
 signal, delivered to PID 1 only (the shell-wrapper caveat of `SIGTERM`
 applies). It is not a stop: no kill-in-flight marker is armed, so an exit
 the workload chooses in response is its own and keeps the ordinary OOM
-settle. A container that is gone (404) or not running (409) answers
+settle. A container that is gone or not running (409) answers
 `NotRunning` rather than an error — the session marks the attempt anyway,
 and the journaled notice intent classifies whatever exit it had
 (`Preempted` for a non-zero exit). The stop path for a preemption is the

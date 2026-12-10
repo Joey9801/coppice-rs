@@ -612,7 +612,7 @@ pub(crate) async fn stop(
                 ))),
             }
         }
-        Err(err) if api::status_code(&err) == Some(404) => Ok(StopOutcome::Unknown),
+        Err(err) if api::is_no_such_container(&err) => Ok(StopOutcome::Unknown),
         Err(err) => Err(ExecutorError::Other(format!(
             "stopping container {name}: {err}"
         ))),
@@ -645,7 +645,7 @@ async fn natural_exit_info(
 /// ?signal=…`). Docker signals PID 1 only, so the shell-wrapper caveat of
 /// `SIGTERM` applies to every notice signal too.
 ///
-/// A container that is gone (404) or not running (409) is
+/// A container that is gone or not running (409) is
 /// [`SignalOutcome::NotRunning`], not an error. The signal is not a kill, so
 /// no kill-in-flight marker is armed: an exit the workload chooses in response
 /// is its own and keeps the ordinary OOM settle.
@@ -660,7 +660,7 @@ pub(crate) async fn signal(
         .build();
     match inner.docker.kill_container(&name, Some(options)).await {
         Ok(()) => Ok(SignalOutcome::Delivered),
-        Err(err) if matches!(api::status_code(&err), Some(404) | Some(409)) => {
+        Err(err) if api::is_no_such_container(&err) || api::is_state_conflict(&err) => {
             Ok(SignalOutcome::NotRunning)
         }
         Err(err) => Err(ExecutorError::Other(format!(
@@ -893,8 +893,8 @@ const REAP_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5
 pub(crate) const RESERVATION_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Remove an exited container's runtime record. The contract is no-op-safe:
-/// 404 (already gone) and 409 (removal already in progress) are `Ok`. Other
-/// errors surface so the session's janitor retries. Anonymous volumes go with
+/// "no such container" (already gone) and 409 (removal already in progress) are
+/// `Ok`. Other errors surface so the session's janitor retries. Anonymous volumes go with
 /// the evidence (`v: true`); never force (`force: false`) — an exited container
 /// is the terminal evidence, never a live one to kill.
 ///
@@ -921,15 +921,14 @@ pub(crate) async fn reap(inner: &Inner, allocation: AllocationId) -> Result<(), 
         .build();
     match inner.docker.remove_container(&name, Some(options)).await {
         Ok(()) => {}
-        Err(err) => match api::status_code(&err) {
-            Some(404) => {} // already gone — the contract says no-op
-            Some(409) => {
-                tracing::debug!(container = %name, "reap: removal already in progress");
-            }
-            _ => {
-                return Err(ExecutorError::Other(format!("reaping {name}: {err}")));
-            }
-        },
+        // Already gone — the contract says no-op.
+        Err(err) if api::is_no_such_container(&err) => {}
+        Err(err) if api::is_state_conflict(&err) => {
+            tracing::debug!(container = %name, "reap: removal already in progress");
+        }
+        Err(err) => {
+            return Err(ExecutorError::Other(format!("reaping {name}: {err}")));
+        }
     }
     // Clear all tracking for the allocation and push the gauge. The collector
     // entry is removed here and its tasks aborted defensively (the follower has
@@ -1207,7 +1206,7 @@ async fn catch_up_drain(
     name: &str,
 ) -> Result<Option<ContainerIds>, ExecutorError> {
     let Some(inspect) = inspect_container(inner, name).await? else {
-        return Ok(None); // 404 — the container is gone
+        return Ok(None); // the container is gone
     };
     let Some(ids) =
         super::parse_container_ids(inspect.config.as_ref().and_then(|cfg| cfg.labels.as_ref()))
@@ -1293,15 +1292,15 @@ async fn derive_catchup_boundary(
 
 // ---- shared helpers -----------------------------------------------------
 
-/// Inspect a container by name or id, folding a 404 into `None` (vanished /
-/// never existed). Other errors surface as [`ExecutorError`].
+/// Inspect a container by name or id, folding "no such container" into `None`
+/// (vanished / never existed; [`api::is_no_such_container`]). Other errors surface as [`ExecutorError`].
 async fn inspect_container(
     inner: &Inner,
     target: &str,
 ) -> Result<Option<bollard::models::ContainerInspectResponse>, ExecutorError> {
     match inner.docker.inspect_container(target, INSPECT_OPTS).await {
         Ok(inspect) => Ok(Some(inspect)),
-        Err(err) if api::status_code(&err) == Some(404) => Ok(None),
+        Err(err) if api::is_no_such_container(&err) => Ok(None),
         Err(err) => Err(ExecutorError::Other(format!("inspecting {target}: {err}"))),
     }
 }

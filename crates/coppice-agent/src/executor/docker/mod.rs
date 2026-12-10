@@ -927,7 +927,7 @@ pub(crate) async fn update_fractional_containers(
             // A die/reap can race the pool update. Its release path owns
             // removing the allocator entry; absence here must not reject an
             // unrelated whole-core start or prevent later updates in the loop.
-            if api::status_code(&err) == Some(404) {
+            if api::is_no_such_container(&err) {
                 tracing::debug!(%allocation, "fractional container vanished during cpuset update");
                 continue;
             }
@@ -961,10 +961,10 @@ async fn container_is_inactive(docker: &Docker, target: &str) -> bool {
     )
 }
 
-/// The pure verdict behind [`container_is_inactive`]: gone (404) or present in
-/// a non-active state. Inspect errors other than 404 answer `false` — without
-/// evidence the container is truly done, the caller must keep treating its
-/// update failure as real.
+/// The pure verdict behind [`container_is_inactive`]: gone or present in a
+/// non-active state. Other inspect errors answer `false` — without evidence the
+/// container is truly done, the caller must keep treating its update failure
+/// as real.
 fn inactive_verdict(inspect: Result<ContainerInspectResponse, bollard::errors::Error>) -> bool {
     match inspect {
         Ok(inspect) => !inspect
@@ -972,7 +972,7 @@ fn inactive_verdict(inspect: Result<ContainerInspectResponse, bollard::errors::E
             .as_ref()
             .and_then(|state| state.status)
             .is_some_and(is_active_status),
-        Err(err) => api::status_code(&err) == Some(404),
+        Err(err) => api::is_no_such_container(&err),
     }
 }
 
@@ -1025,7 +1025,7 @@ async fn recover_cpu_allocations(
             .await
         {
             Ok(inspect) => inspect,
-            Err(err) if api::status_code(&err) == Some(404) => continue,
+            Err(err) if api::is_no_such_container(&err) => continue,
             Err(err) => {
                 return Err(ExecutorError::Other(format!(
                     "inspecting {allocation} for cpuset recovery: {err}"
@@ -1454,6 +1454,13 @@ mod tests {
         // No state at all: nothing left to occupy a cpuset.
         assert!(inactive_verdict(Ok(ContainerInspectResponse::default())));
         assert!(inactive_verdict(Err(server_error(404))));
+        // Podman's answer for a container removed mid-inspect (#195).
+        assert!(inactive_verdict(Err(
+            bollard::errors::Error::DockerResponseServerError {
+                status_code: 500,
+                message: "no container with ID abc found in database: no such container".into(),
+            }
+        )));
     }
 
     /// An active container, or an inspect that answers nothing, must keep the
