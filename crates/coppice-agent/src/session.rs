@@ -29,10 +29,11 @@ use coppice_proto::pb::agent::v1 as pb;
 use coppice_proto::pb::core::v1 as pbcore;
 
 use crate::executor::{
-    classify_exit, Attribution, Executor, ExitCause, ExitInfo, StartSpec, StopOutcome,
+    classify_exit, Attribution, Executor, ExitCause, ExitInfo, ObservedContainer, StartSpec,
+    StopOutcome,
 };
 use crate::journal::{ExitRec, IntentRec, Journal, JournalState, TombstoneReason, Watermark};
-use crate::observed::{build_observed_set, ObservedAllocation};
+use crate::observed::{build_observed_set, build_observed_set_unobserved, ObservedAllocation};
 
 /// The outcome of the fencing check for one inbound command (ADR 0009).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,21 @@ pub struct ArmedWatchdog {
     /// When the budget was measured: the anchor `fires_after` counts from.
     pub measured_at: tokio::time::Instant,
 }
+
+/// How long the agent keeps vouching for its journaled work while the container
+/// runtime cannot be enumerated at all (issue #195).
+///
+/// A failed `observe` proves nothing about any container — a daemon restart, a
+/// socket-activated Podman service respawning, or one slow request all look
+/// the same from here, and the containers usually outlive them. So for this
+/// long the heartbeat keeps claiming every allocation the journal says is
+/// still ours, and the first observe that works settles what really happened.
+/// Past it, the runtime is treated as gone: the heartbeat stops claiming
+/// anything, and the coordinator recovers the work elsewhere as lost.
+///
+/// Generous on purpose. Vouching too long only delays noticing a real loss;
+/// giving up too soon fails healthy work, which is the bug this exists to fix.
+pub const RUNTIME_BLIND_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The transport-free session core. Generic over the filesystem seam (for the
 /// journal) and the executor.
@@ -147,6 +163,17 @@ pub struct Session<F: Fs, E: Executor> {
     interruption_source: bool,
     /// The `(notice, abort_grace)` pairs already warned about.
     sizing_warned: std::collections::BTreeSet<(Duration, Duration, Duration)>,
+    /// When `observe` started failing outright, cleared by the next one that
+    /// succeeds. While set, the runtime is *unobservable* — not empty — and
+    /// reports vouch for journaled work for up to [`RUNTIME_BLIND_GRACE`].
+    runtime_blind_since: Option<tokio::time::Instant>,
+    /// Allocations the last registration ObservedSet reported *unresolved*
+    /// because the runtime could not show them (unobservable, or their
+    /// container unreadable) rather than because a start or stop was in
+    /// flight. Nothing else will report on them, so the agent owes the
+    /// coordinator an `AttemptStatus` for each once a heartbeat's observe can
+    /// see it (agent.proto's unresolved contract).
+    owed_resolutions: std::collections::BTreeSet<AllocationId>,
 }
 
 impl<F: Fs, E: Executor> Session<F, E> {
@@ -188,6 +215,8 @@ impl<F: Fs, E: Executor> Session<F, E> {
             stop_retry_at: Default::default(),
             interruption_source: false,
             sizing_warned: Default::default(),
+            runtime_blind_since: None,
+            owed_resolutions: Default::default(),
         }
     }
 
@@ -428,28 +457,39 @@ impl<F: Fs, E: Executor> Session<F, E> {
         // Taken before the observation, so a budget derived from its runtime
         // readings is anchored no later than the reading itself.
         let observed_at = tokio::time::Instant::now();
+        // `None` when the runtime could not be enumerated: then no intent is
+        // reported lost for want of a container (issue #195).
         let runtime = match self.executor.observe().await {
             Ok(runtime) => {
                 self.note_observation(true);
-                runtime
+                Some(runtime)
             }
             Err(e) => {
-                tracing::warn!(node = %self.node, error = %e, "executor.observe failed; ObservedSet reports journal only");
+                tracing::warn!(node = %self.node, error = %e, "executor.observe failed; ObservedSet reports journaled work unresolved");
                 self.note_observation(false);
-                Vec::new()
+                None
             }
         };
-        let mut observed = build_observed_set(&self.state, &runtime);
+        let mut observed = match &runtime {
+            Some(runtime) => build_observed_set(&self.state, runtime),
+            None => build_observed_set_unobserved(&self.state),
+        };
         // A start or stop in flight is unresolved, not terminal (a start has
         // no container yet; an exit during our stop is the stop's to
         // classify). Reported with no outcome, which the coordinator neither
         // adopts nor loses; the AttemptStatus from `finish_start` /
         // `finish_stop` follows.
+        //
+        // Any other unresolved entry is one the runtime could not show; the
+        // agent owes its resolution (see `owed_resolutions`).
+        self.owed_resolutions.clear();
         for o in &mut observed {
             let in_flight =
                 self.starting.contains(&o.allocation) || self.stopping.contains(&o.allocation);
             if in_flight && !o.running && !self.state.exits.contains_key(&o.allocation) {
                 o.outcome = None;
+            } else if !o.running && o.outcome.is_none() {
+                self.owed_resolutions.insert(o.allocation);
             }
         }
         let now = Timestamp::now();
@@ -462,7 +502,7 @@ impl<F: Fs, E: Executor> Session<F, E> {
         // journaled is spent evidence — remove it. Exited containers with no
         // journaled exit are left intact; their evidence is still needed.
         use crate::executor::ContainerState;
-        for c in &runtime {
+        for c in runtime.iter().flatten() {
             if matches!(c.state, ContainerState::Exited(_))
                 && self.state.exits.contains_key(&c.allocation)
             {
@@ -477,24 +517,41 @@ impl<F: Fs, E: Executor> Session<F, E> {
         // plus runtime evidence (how long the container has run): a restart
         // has no timers left at all. An overrun saturates to zero and fires at
         // once.
-        for c in &runtime {
-            let ContainerState::Running { runtime: ran } = c.state else {
-                continue;
-            };
-            if self.state.exits.contains_key(&c.allocation) {
+        //
+        // Where the runtime cannot say how long a container has run (it is
+        // unresolved, or the runtime unobservable), the full bound is armed:
+        // a late kill, never a missing one. The stop it triggers is a no-op
+        // if the container turns out to be gone.
+        let ran: std::collections::BTreeMap<AllocationId, Option<Duration>> = match &runtime {
+            Some(runtime) => runtime
+                .iter()
+                .filter_map(|c| match c.state {
+                    ContainerState::Running { runtime } => Some((c.allocation, Some(runtime))),
+                    ContainerState::Unresolved => Some((c.allocation, None)),
+                    ContainerState::Exited(_) => None,
+                })
+                .collect(),
+            None => self.state.intents.keys().map(|a| (*a, None)).collect(),
+        };
+        for (allocation, ran) in ran {
+            if self.state.exits.contains_key(&allocation) {
                 continue;
             }
             let Some(max) = self
                 .state
                 .intents
-                .get(&c.allocation)
+                .get(&allocation)
                 .and_then(|i| i.max_runtime)
             else {
                 continue;
             };
+            let fires_after = match ran {
+                Some(ran) => max.saturating_sub(ran).max(Duration::ZERO),
+                None => max,
+            };
             self.armed_watchdogs.push(ArmedWatchdog {
-                allocation: c.allocation,
-                fires_after: max.saturating_sub(ran).max(Duration::ZERO),
+                allocation,
+                fires_after,
                 measured_at: observed_at,
             });
         }
@@ -1035,13 +1092,29 @@ impl<F: Fs, E: Executor> Session<F, E> {
         }
     }
 
-    /// Record the outcome of an `observe()` call in the health snapshot: the
+    /// Record the outcome of an `observe()` call: in the health snapshot (the
     /// agent's only continuous evidence that its container runtime is still
-    /// there, and what `/readyz` reports as `docker-unavailable` (ADR 0041).
-    fn note_observation(&self, ok: bool) {
+    /// there, and what `/readyz` reports as `docker-unavailable`, ADR 0041),
+    /// and in the blind clock behind [`RUNTIME_BLIND_GRACE`].
+    fn note_observation(&mut self, ok: bool) {
         if let Some(health) = &self.health {
             health.set_docker_ok(ok);
         }
+        if ok {
+            if let Some(since) = self.runtime_blind_since.take() {
+                tracing::info!(node = %self.node, blind_for = ?since.elapsed(), "container runtime observable again");
+            }
+        } else {
+            self.runtime_blind_since
+                .get_or_insert_with(tokio::time::Instant::now);
+        }
+    }
+
+    /// Whether `allocation` is still this agent's to account for: the
+    /// per-allocation form of [`outstanding_live_work`]. The claim the
+    /// heartbeat makes for any container the runtime cannot show has ended.
+    fn accountable(&self, allocation: &AllocationId) -> bool {
+        self.state.intents.contains_key(allocation) && !self.state.exits.contains_key(allocation)
     }
 
     /// A periodic heartbeat: capacity, the currently-running allocation set,
@@ -1066,27 +1139,38 @@ impl<F: Fs, E: Executor> Session<F, E> {
     /// *intent-holding* survivor whose exit went unjournaled is claimed, and
     /// self-heals in one cycle: the resulting stop lands `AlreadyExited`,
     /// journaling the exit and dropping the claim.
-    pub async fn heartbeat_report(&self) -> pb::AgentReport {
+    ///
+    /// The coordinator reads an allocation missing from `running` as lost, so
+    /// the set must never shrink for want of *evidence* — only on evidence of
+    /// absence (issue #195). A container the runtime lists but cannot read
+    /// ([`ContainerState::Unresolved`]) is claimed on the same journal terms
+    /// as an exited one. When the runtime cannot be enumerated at all, the
+    /// claim falls back to the journal alone (see [`Self::blind_running_set`]).
+    ///
+    /// The heartbeat is the first report; any `AttemptStatus` the agent owes
+    /// from a registration it made half-blind ([`Self::resolve_owed`]) follows
+    /// it, from the same observation.
+    pub async fn heartbeat_reports(&mut self) -> Vec<pb::AgentReport> {
         use crate::executor::ContainerState;
+        let mut resolutions = Vec::new();
         let running = match self.executor.observe().await {
             Ok(containers) => {
                 self.note_observation(true);
+                resolutions = self.resolve_owed(&containers);
                 containers
                     .into_iter()
                     .filter(|c| match c.state {
                         ContainerState::Running { .. } => true,
-                        ContainerState::Exited(_) => {
-                            self.state.intents.contains_key(&c.allocation)
-                                && !self.state.exits.contains_key(&c.allocation)
+                        ContainerState::Exited(_) | ContainerState::Unresolved => {
+                            self.accountable(&c.allocation)
                         }
                     })
                     .map(|c| c.allocation.into())
                     .collect()
             }
             Err(e) => {
-                tracing::warn!(node = %self.node, error = %e, "executor.observe failed for heartbeat; running set empty");
                 self.note_observation(false);
-                Vec::new()
+                self.blind_running_set(&e)
             }
         };
         // Best-effort job-attributable usage, folded from samples the executor
@@ -1096,7 +1180,7 @@ impl<F: Fs, E: Executor> Session<F, E> {
             .executor
             .sample_usage()
             .map(|used| coppice_proto::convert::node_usage_to_pb(&used, Timestamp::now()));
-        self.report(pb::agent_report::Body::Heartbeat(pb::Heartbeat {
+        let heartbeat = self.report(pb::agent_report::Body::Heartbeat(pb::Heartbeat {
             capacity: Some((&self.capacity).into()),
             running,
             image_cache: Some(self.executor.cache_inventory()),
@@ -1106,7 +1190,89 @@ impl<F: Fs, E: Executor> Session<F, E> {
             // The operator deadline this agent accepted (ADR 0044 §5): the
             // echo the leader reconciles the node's drain record against.
             drain_target_us: self.drain_target().map(Timestamp::as_micros),
-        }))
+        }));
+        std::iter::once(heartbeat).chain(resolutions).collect()
+    }
+
+    /// Settle what the last registration could not: for each allocation in
+    /// `owed_resolutions` that this observation can now show, the
+    /// `AttemptStatus` the ObservedSet would have carried — running, or the
+    /// outcome its runtime evidence or journal gives, or `AgentError` if its
+    /// container is gone. The same rules as registration (`observed.rs`),
+    /// applied late. One still unreadable stays owed; one whose stop has
+    /// since begun is left to the stop's own report.
+    ///
+    /// Deliberately per-allocation `AttemptStatus`, not a second ObservedSet:
+    /// the coordinator reads an ObservedSet's silence about an attempt as loss,
+    /// which is only sound right after a registration fenced every in-flight
+    /// `StartJob` (ADR 0009) — no longer true by the time this runs.
+    fn resolve_owed(&mut self, containers: &[ObservedContainer]) -> Vec<pb::AgentReport> {
+        if self.owed_resolutions.is_empty() {
+            return Vec::new();
+        }
+        let set = build_observed_set(&self.state, containers);
+        // Anything owed that the set no longer names (nothing in the journal
+        // or the runtime) has nothing left to resolve.
+        self.owed_resolutions
+            .retain(|a| set.iter().any(|o| o.allocation == *a));
+        let mut reports = Vec::new();
+        for o in set {
+            if !self.owed_resolutions.contains(&o.allocation) {
+                continue;
+            }
+            if self.stopping.contains(&o.allocation) {
+                self.owed_resolutions.remove(&o.allocation);
+                continue;
+            }
+            let report = if o.running {
+                self.running_status(o.allocation, o.attempt, o.job)
+            } else if let Some(outcome) = o.outcome {
+                self.terminal_status(o.allocation, o.attempt, o.job, outcome, o.runtime)
+            } else {
+                continue; // still unreadable: stays owed
+            };
+            tracing::info!(node = %self.node, allocation = %o.allocation, "resolved an allocation registration reported unresolved");
+            self.owed_resolutions.remove(&o.allocation);
+            reports.push(report);
+        }
+        reports
+    }
+
+    /// The heartbeat's running set while the runtime cannot be enumerated: the
+    /// journal's accountable allocations, for up to [`RUNTIME_BLIND_GRACE`]
+    /// since observation first failed, then nothing.
+    ///
+    /// Starts still in flight are left out, as a working observe would leave
+    /// them out (they have no running container yet). So are stops that
+    /// already found no container: those are known gone.
+    fn blind_running_set(&self, err: &crate::executor::ExecutorError) -> Vec<pbcore::AllocationId> {
+        let blind_for = self
+            .runtime_blind_since
+            .map(|since| since.elapsed())
+            .unwrap_or_default();
+        if blind_for > RUNTIME_BLIND_GRACE {
+            tracing::error!(
+                node = %self.node,
+                error = %err,
+                ?blind_for,
+                "container runtime unobservable past the grace; no longer vouching for running work"
+            );
+            return Vec::new();
+        }
+        let running: Vec<pbcore::AllocationId> = self
+            .outstanding_live_work()
+            .into_iter()
+            .filter(|a| !self.starting.contains(a) && !self.stop_abandoned.contains(a))
+            .map(Into::into)
+            .collect();
+        tracing::warn!(
+            node = %self.node,
+            error = %err,
+            ?blind_for,
+            claimed = running.len(),
+            "executor.observe failed for heartbeat; vouching for journaled work"
+        );
+        running
     }
 
     /// Re-report the current known status of an allocation without acting.

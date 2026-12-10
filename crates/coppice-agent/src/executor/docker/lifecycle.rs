@@ -728,6 +728,10 @@ fn grace_to_secs_ceil(grace: Duration) -> i32 {
 /// and not reported; the running snapshot is replaced wholesale and the gauge
 /// pushed.
 ///
+/// Only a failed *list* fails the call. A container whose inspect fails for any
+/// reason but "no such container" is reported [`ContainerState::Unresolved`]
+/// (§5), never allowed to fail the whole observation.
+///
 /// The `coppice.node` scope is load-bearing, not hygiene: a daemon can be shared
 /// with other agents (and, in the integration suite, other executors), and their
 /// containers are not ours to reconcile — least of all to remove as debris. One
@@ -770,9 +774,27 @@ pub(crate) async fn observe(inner: &Inner) -> Result<Vec<ObservedContainer>, Exe
         // Inspect by id where available (the name is a fallback).
         let cname = container_name(ids.allocation);
         let target = summary.id.as_deref().unwrap_or(&cname);
-        let Some(inspect) = inspect_container(inner, target).await? else {
+        let inspect = match inspect_container(inner, target).await {
+            Ok(Some(inspect)) => inspect,
             // Vanished between list and inspect — nothing to report.
-            continue;
+            Ok(None) => continue,
+            // Listed, so it exists, but its state is unreadable this time.
+            // Report exactly that for this one container and carry on: one
+            // bad inspect must not blind the agent to every other container
+            // (issue #195). It keeps whatever running-set membership it had,
+            // so the gauge does not flap either.
+            Err(err) => {
+                tracing::warn!(
+                    allocation = %ids.allocation,
+                    error = %err,
+                    "observe could not read one container's state; reporting it unresolved"
+                );
+                if lock_state(&inner.state).running.contains(&ids.allocation) {
+                    running.insert(ids.allocation);
+                }
+                observed.push(report(ids, ContainerState::Unresolved));
+                continue;
+            }
         };
         // Recovery evidence feeds journaling like any natural exit, so give a
         // lagging OOMKilled commit its bounded window too (issue #34); almost

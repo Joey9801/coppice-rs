@@ -404,6 +404,15 @@ and is never claimed, and neither is a runtime-only recovery survivor
 registration ObservedSet, and a claim would draw a `StopJob` the agent
 has no intent to resolve.
 
+The running set shrinks only on evidence of absence, never for want of
+evidence. A container the runtime lists but cannot inspect stays claimed
+on the same journal terms. If the runtime cannot be listed at all, the
+agent claims its journaled live work for a bounded grace
+(`RUNTIME_BLIND_GRACE`), then stops claiming and lets the coordinator
+recover the work as lost. A registration made while the runtime is unreadable
+reports that work *unresolved*. The agent sends each one's `AttemptStatus`
+once it can see the container (issue #195).
+
 A heartbeat also carries **node usage** (`Heartbeat.used`), the agent's
 best-effort fold of the per-container samples its executor already
 collects. Every dimension — cpu, memory, disk — is *job-attributable*:
