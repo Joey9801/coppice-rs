@@ -1,5 +1,12 @@
 # 31. HTTP API surface: axum + JSON DTOs on the client listener
 
+> **Amended by [ADR 0049](0049-batched-job-reads-and-aborts.md).**
+> `POST /api/v1/jobs/query` reads many jobs by id, and `POST
+> /api/v1/jobs/abort` aborts many jobs with one outcome per job. The
+> single-job abort is a batch of one: it answers an unknown job `404`, and
+> the edge no longer pre-checks abort authority. The text below is as
+> accepted.
+
 > **Amended by [ADR 0048](0048-batched-job-submission.md).**
 > `POST /api/v1/jobs` takes a list of jobs and answers `200` with one outcome
 > per job and a `log_index`; a refused job is its outcome, not a request

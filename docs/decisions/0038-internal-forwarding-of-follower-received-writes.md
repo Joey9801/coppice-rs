@@ -1,5 +1,10 @@
 # 38. Internal forwarding of follower-received client writes
 
+> **Amended by [ADR 0049](0049-batched-job-reads-and-aborts.md).**
+> `ForwardAbortJob` is replaced by `ForwardAbortJobs`, which carries a list
+> of aborts under the same single-hop rules and returns the leader's per-job
+> outcomes. The text below is as accepted.
+
 > **Amended by [ADR 0048](0048-batched-job-submission.md).**
 > `ForwardSubmitJob` is replaced by `ForwardSubmitJobs`, which carries the
 > whole list of jobs under the same single-hop, DTO-shaped rules and returns
