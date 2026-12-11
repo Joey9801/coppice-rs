@@ -222,8 +222,10 @@ for missing in answer.not_found() {
 # Ok(()) }
 ```
 
-`query_jobs_in_chunks` reads any number of ids as consecutive reads of at most
-4,096 each.
+An answer is bounded by the server's response byte budget (64 MiB by default):
+the ids past it come back in `omitted`, to be asked for again.
+`query_jobs_in_chunks` reads any number of ids, at most 4,096 per read, and
+re-asks for omitted ids itself, so its answers cover every id once, in order.
 
 ## Preemption
 

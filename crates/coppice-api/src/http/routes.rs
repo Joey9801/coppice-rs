@@ -661,6 +661,10 @@ pub const MAX_QUERY_BODY: usize = 1024 * 1024;
 /// honouring `?consistency=` and `?min_index=` from the query string. Only
 /// the list itself can make it fail: empty, over the limit, or a body that
 /// does not parse.
+///
+/// The answer is bounded too: entries stop at the plane's
+/// [`max_query_response_bytes`](ControlPlane::max_query_response_bytes), and
+/// the ids past it come back in `omitted` for the caller to re-ask.
 async fn query_jobs<P: ControlPlane>(
     State(plane): State<Arc<P>>,
     ReadQuery(read): ReadQuery,
@@ -689,13 +693,25 @@ async fn query_jobs<P: ControlPlane>(
     let view = plane
         .read_state(read.into_options(Consistency::Bounded))
         .await?;
-    let response = super::project::query_jobs(view.state(), &request.jobs, view.applied_index());
+    let indexes = ReadIndexes {
+        applied_index: view.applied_index(),
+        committed_index: view.committed_index(),
+    };
+    // Projecting and encoding up to the budget is CPU work proportional to
+    // the answer, so it runs off the async workers.
+    let budget = plane.max_query_response_bytes();
+    let body = tokio::task::spawn_blocking(move || {
+        super::project::query_jobs_body(view.state(), &request.jobs, view.applied_index(), budget)
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "batched job read panicked");
+        HttpError::new(ErrorCode::Internal, "the batched read failed")
+    })?;
     Ok((
-        ReadIndexes {
-            applied_index: view.applied_index(),
-            committed_index: view.committed_index(),
-        },
-        Json(response),
+        indexes,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
     ))
 }
 
@@ -3114,6 +3130,30 @@ mod tests {
         );
     }
 
+    /// A repeated job id is malformed as a whole (ADR 0049): refused at the
+    /// edge, before the plane is asked anything.
+    #[tokio::test]
+    async fn a_batched_abort_naming_a_job_twice_is_refused_whole() {
+        let job = JobId::new();
+        let plane = stub_plane(state_with_jobs(&[job]));
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json(
+                "/api/v1/jobs/abort",
+                &format!(r#"{{ "jobs": [{{ "job": "{job}" }}, {{ "job": "{job}" }}] }}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "INVALID_ARGUMENT");
+        assert!(body["message"].as_str().unwrap().contains("more than once"));
+        assert!(plane.actors().is_empty(), "nothing reached the plane");
+        assert_eq!(
+            plane.state.lock().unwrap().jobs[&job].state,
+            coppice_core::job::JobState::Queued
+        );
+    }
+
     #[tokio::test]
     async fn a_batched_abort_refuses_unknown_fields_and_bodies_over_the_limit() {
         let job = JobId::new();
@@ -3139,30 +3179,6 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(body["code"], "INVALID_ARGUMENT");
         assert!(body["message"].as_str().unwrap().contains("1 MiB"));
-    }
-
-    /// A repeated job id is malformed as a whole (ADR 0049): refused at the
-    /// edge, before the plane is asked anything.
-    #[tokio::test]
-    async fn a_batched_abort_naming_a_job_twice_is_refused_whole() {
-        let job = JobId::new();
-        let plane = stub_plane(state_with_jobs(&[job]));
-        let response = router(Arc::clone(&plane))
-            .oneshot(post_json(
-                "/api/v1/jobs/abort",
-                &format!(r#"{{ "jobs": [{{ "job": "{job}" }}, {{ "job": "{job}" }}] }}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = body_json(response).await;
-        assert_eq!(body["code"], "INVALID_ARGUMENT");
-        assert!(body["message"].as_str().unwrap().contains("more than once"));
-        assert!(plane.actors().is_empty(), "nothing reached the plane");
-        assert_eq!(
-            plane.state.lock().unwrap().jobs[&job].state,
-            coppice_core::job::JobState::Queued
-        );
     }
 
     #[tokio::test]
@@ -4210,6 +4226,13 @@ mod tests {
         assert_eq!(jobs[0]["attempts"], serde_json::json!([]));
         assert!(jobs[1].get("summary").is_none());
         assert!(jobs[1].get("attempts").is_none());
+        // Well inside the default budget: nothing omitted.
+        assert_eq!(body["omitted"], serde_json::json!([]));
+        assert!(response_is_json(&body));
+    }
+
+    fn response_is_json(body: &serde_json::Value) -> bool {
+        serde_json::from_value::<dto::QueryJobsResponse>(body.clone()).is_ok()
     }
 
     #[tokio::test]

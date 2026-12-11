@@ -860,19 +860,38 @@ impl Client {
 
     /// Read any number of jobs as consecutive reads of at most
     /// [`MAX_JOBS_PER_QUERY`](crate::types::MAX_JOBS_PER_QUERY) ids each,
-    /// returning the answers in chunk order. An empty slice makes no request.
+    /// returning the answers in order. An empty slice makes no request.
     ///
-    /// Each chunk is its own read, so different chunks may come from
-    /// different views; pin them with
-    /// [`ReadOptions::at_least`] if that matters. Reads change nothing, so an
-    /// `Err` is safe to retry whole.
+    /// An answer that stopped at the server's response byte budget lists the
+    /// rest as `omitted`; those ids are asked for again in the next read, so
+    /// together the answers' `jobs` cover every requested id exactly once, in
+    /// request order, and every returned answer's `omitted` is empty.
+    ///
+    /// Each read is its own, so different answers may come from different
+    /// views; pin them with [`ReadOptions::at_least`] if that matters. Reads
+    /// change nothing, so an `Err` is safe to retry whole.
     pub async fn query_jobs_in_chunks(
         &self,
         jobs: &[JobId],
     ) -> Result<Vec<Versioned<QueryJobsResponse>>> {
         let mut answers = Vec::with_capacity(jobs.len().div_ceil(MAX_JOBS_PER_QUERY));
-        for chunk in jobs.chunks(MAX_JOBS_PER_QUERY) {
-            answers.push(self.query_jobs(chunk).await?);
+        let mut next = 0;
+        while next < jobs.len() {
+            let chunk = &jobs[next..jobs.len().min(next + MAX_JOBS_PER_QUERY)];
+            let mut answer = self.query_jobs(chunk).await?;
+            let answered = answer.value.jobs.len();
+            // The server always answers at least one id; anything else would
+            // loop forever, so it is reported rather than retried.
+            if answered == 0 || answered + answer.value.omitted.len() != chunk.len() {
+                return Err(Error::InvalidResponse(format!(
+                    "a read of {} ids answered {answered} and omitted {}",
+                    chunk.len(),
+                    answer.value.omitted.len()
+                )));
+            }
+            answer.value.omitted.clear();
+            answers.push(answer);
+            next += answered;
         }
         Ok(answers)
     }

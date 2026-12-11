@@ -858,6 +858,7 @@ log_level = "warn"
             coppice_coordinator::HistorySink::None,
             housekeeping_interval,
             coppice_scheduler::SchedulerConfig::default(),
+            coppice_api::DEFAULT_MAX_QUERY_RESPONSE_BYTES,
             // The test fleet's config harness runs the open posture (the same
             // `[auth] insecure_open = true` a dev cluster uses), so the fleet
             // tests drive the API without credentials exactly as before.

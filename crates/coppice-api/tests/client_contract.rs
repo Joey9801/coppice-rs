@@ -302,6 +302,7 @@ fn job_read_models_round_trip_through_the_client() {
                 attempts: None,
             },
         ],
+        omitted: vec![jid(3), jid(4)],
     });
 
     let spec = dto::JobSpecView {

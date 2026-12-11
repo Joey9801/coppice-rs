@@ -28,6 +28,11 @@ use http::dto::{
     UpdateAuthorizationRequest, UpdateAuthorizationResponse, UpdateJobMetadataResponse,
 };
 
+/// The default for [`ControlPlane::max_query_response_bytes`]: 64 MiB of
+/// entries, far above what a typical batched read of thousands of jobs needs,
+/// so it binds only on reads of unusually heavy jobs (ADR 0049).
+pub const DEFAULT_MAX_QUERY_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 /// The argument of [`ControlPlane::update_job_metadata`] (ADR 0042).
 ///
 /// **Not a wire body**, like [`SetNodeDrainRequest`]: the two HTTP
@@ -922,6 +927,13 @@ pub trait ControlPlane: Send + Sync + 'static {
         req: UpdateAuthorizationRequest,
         actor: coppice_state::Actor,
     ) -> impl Future<Output = Result<UpdateAuthorizationResponse, ApiError>> + Send;
+
+    /// The most bytes of entries one `POST /api/v1/jobs/query` answer may
+    /// carry (ADR 0049): node-local configuration, so each replica may set its
+    /// own. Ids past it are answered as `omitted`, for the caller to re-ask.
+    fn max_query_response_bytes(&self) -> usize {
+        DEFAULT_MAX_QUERY_RESPONSE_BYTES
+    }
 
     /// Resolve a read at the requested consistency and return a snapshot of
     /// the replicated state with its staleness metadata.

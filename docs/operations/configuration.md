@@ -234,6 +234,14 @@ preemption_min_improvement = "1h"       # earliness a preemption must buy over t
 # [scheduler.age_weights]
 # -1 = 0.0
 
+[api]
+# Node-local limits on the public client API (ADR 0020). Optional; the value
+# shown is the default.
+# The most bytes of entries one `POST /api/v1/jobs/query` answer carries
+# (ADR 0049). Ids past it come back in the answer's `omitted` list for the
+# caller to re-ask; the first requested job is always answered. Positive.
+max_query_response_bytes = 67108864   # 64 MiB
+
 # No [tls] table. MACHINE-PLANE material — the leaf served on the raft and
 # agent-gateway listeners, and this node's client identity toward peers — is
 # entirely cluster-owned and lives at the fixed layout

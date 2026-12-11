@@ -1445,6 +1445,8 @@ pub struct CoordinatorControlPlane<C> {
     /// means only the fanout's own shutdown ends a stream, which is the same
     /// instant in the daemon because it is the same watch.
     shutdown: Option<watch::Receiver<bool>>,
+    /// The `[api]` byte budget for one batched job read (ADR 0049).
+    max_query_response_bytes: usize,
 }
 
 impl<C> CoordinatorControlPlane<C> {
@@ -1467,6 +1469,7 @@ impl<C> CoordinatorControlPlane<C> {
             forwarder: None,
             leader_reads: None,
             shutdown: None,
+            max_query_response_bytes: coppice_api::DEFAULT_MAX_QUERY_RESPONSE_BYTES,
             failpoints: crate::failpoints::Failpoints::default(),
         }
     }
@@ -1474,6 +1477,13 @@ impl<C> CoordinatorControlPlane<C> {
     /// Attach the runtime's shutdown watch, which event subscriptions end on
     /// (ADR 0043). The runtime calls this; see the field's doc for what a
     /// plane without one does.
+    /// Bound each batched job read's answer at `bytes` of entries (ADR 0049),
+    /// the `[api]` table's knob. Without it, the API default.
+    pub fn with_max_query_response_bytes(mut self, bytes: usize) -> Self {
+        self.max_query_response_bytes = bytes;
+        self
+    }
+
     pub fn with_shutdown(mut self, shutdown: watch::Receiver<bool>) -> Self {
         self.shutdown = Some(shutdown);
         self
@@ -1576,6 +1586,10 @@ impl<C> CoordinatorControlPlane<C> {
 impl<C: Consensus> ControlPlane for CoordinatorControlPlane<C> {
     fn cluster_id(&self) -> ClusterId {
         self.cluster_id
+    }
+
+    fn max_query_response_bytes(&self) -> usize {
+        self.max_query_response_bytes
     }
 
     async fn submit_jobs(
