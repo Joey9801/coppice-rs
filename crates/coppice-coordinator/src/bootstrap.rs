@@ -476,6 +476,8 @@ pub async fn run_with(
         resolved.config.pacing.housekeeping_interval,
         // The `[scheduler]` table (ADR 0044 §4).
         resolved.config.scheduler.to_scheduler_config(),
+        // The `[api]` table's batched-read budget (ADR 0049).
+        resolved.config.api.max_query_response_bytes,
         // The declared auth posture (ADR 0022, issue #45): `[sso]` or the
         // conspicuous `[auth] insecure_open = true`. `config::load` already
         // rejected a config that declared neither (or both), so this cannot
@@ -630,6 +632,8 @@ pub async fn serve_runtime(
         crate::limits::HOUSEKEEPING_INTERVAL,
         // Likewise the scheduler's own defaults.
         coppice_scheduler::SchedulerConfig::default(),
+        // And the default batched-read budget.
+        coppice_api::DEFAULT_MAX_QUERY_RESPONSE_BYTES,
         auth,
         // No config in hand on this seam, so nothing is armed — which is also
         // what every release build gets, since `[test_failpoints]` cannot load
@@ -674,6 +678,7 @@ pub async fn serve_runtime_with_serving_sans(
     history: HistorySink,
     housekeeping_interval: std::time::Duration,
     scheduler: coppice_scheduler::SchedulerConfig,
+    max_query_response_bytes: usize,
     auth: coppice_authn::AuthMode,
     failpoints: crate::failpoints::Failpoints,
     liveness: crate::NodeLiveness,
@@ -696,6 +701,7 @@ pub async fn serve_runtime_with_serving_sans(
         history,
         housekeeping_interval,
         scheduler,
+        max_query_response_bytes,
         auth,
         failpoints,
         liveness,

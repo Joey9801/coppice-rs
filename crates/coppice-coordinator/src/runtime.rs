@@ -242,6 +242,9 @@ pub async fn run<C>(
     // The `[scheduler]` table (ADR 0044 §4): placement-pass tuning, node-local
     // per ADR 0020. Embedders without a config pass `SchedulerConfig::default()`.
     scheduler: SchedulerConfig,
+    // The `[api]` table's byte budget for one batched job read (ADR 0049),
+    // node-local per ADR 0020. Embedders without a config pass the default.
+    max_query_response_bytes: usize,
     // How the public HTTP edge authenticates its callers (ADR 0022): the
     // posture the daemon path resolved from `[sso]` / `[auth]`. Like
     // `history`, it has no default at either seam — "authentication is off" is
@@ -375,6 +378,7 @@ where
     let control_plane = Arc::new(
         CoordinatorControlPlane::new(Arc::clone(&consensus), views.clone(), cluster_id)
             .with_derived(queue_window, fanout.clone())
+            .with_max_query_response_bytes(max_query_response_bytes)
             // Event subscriptions (ADR 0043) end on this watch, so an open
             // SSE stream never holds the listener's drain.
             .with_shutdown(shutdown_rx.clone())

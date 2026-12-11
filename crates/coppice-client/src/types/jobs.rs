@@ -858,14 +858,22 @@ impl JobQueryEntry {
 }
 
 /// The answer to a batched read: one [`JobQueryEntry`] per requested id, in
-/// request order, all read from one view.
+/// request order, all read from one view — up to the server's response byte
+/// budget, with the ids past it listed in [`omitted`](Self::omitted).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct QueryJobsResponse {
     /// The applied index of the view every entry was read from.
     pub applied_index: u64,
-    /// One entry per requested id, in request order.
+    /// Entries for a prefix of the requested ids, in request order; never
+    /// empty for a non-empty request.
     pub jobs: Vec<JobQueryEntry>,
+    /// The requested ids past the server's response byte budget, in request
+    /// order: not read for space, not missing. Query them again —
+    /// [`Client::query_jobs_in_chunks`](crate::Client::query_jobs_in_chunks)
+    /// does so itself.
+    #[serde(default)]
+    pub omitted: Vec<JobId>,
 }
 
 impl QueryJobsResponse {

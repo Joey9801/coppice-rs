@@ -1095,13 +1095,21 @@ pub struct QueryJobsRequest {
 }
 
 /// The answer to a batched read: one entry per requested id, in request
-/// order, all from the one view at `applied_index`.
+/// order, all from the one view at `applied_index` — up to the replica's
+/// response byte budget. The ids past it are listed in `omitted`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryJobsResponse {
     /// The applied index of the view every entry was read from — the same
     /// value as the `Coppice-Applied-Index` header.
     pub applied_index: u64,
+    /// Entries for a prefix of the requested ids, in request order. Never
+    /// empty for a non-empty request: the first entry is always included.
     pub jobs: Vec<JobQueryEntry>,
+    /// The requested ids past the response byte budget, in request order,
+    /// with no entry above: not read for space, not missing. Query them
+    /// again. Empty when every id was answered.
+    #[serde(default)]
+    pub omitted: Vec<JobId>,
 }
 
 /// One requested id's answer.

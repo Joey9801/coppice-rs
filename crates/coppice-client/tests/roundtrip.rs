@@ -1836,7 +1836,15 @@ async fn query_jobs_in_chunks_splits_at_the_limit_and_refuses_nothing_locally() 
     let router = with_capture(
         Router::new().route(
             "/api/v1/jobs/query",
-            post(|| async { Json(serde_json::json!({ "applied_index": 1, "jobs": [] })) }),
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let jobs: Vec<serde_json::Value> = body["jobs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| serde_json::json!({ "job": id, "status": "not_found" }))
+                    .collect();
+                Json(serde_json::json!({ "applied_index": 1, "jobs": jobs }))
+            }),
         ),
         store.clone(),
     );
@@ -1959,3 +1967,67 @@ async fn abort_jobs_posts_every_job_and_reads_each_outcome() {
     ));
 }
 
+/// A read that stopped at the server's byte budget lists the rest as
+/// `omitted`; the chunked read asks for exactly those again, so the answers
+/// cover every id once, in order.
+#[tokio::test]
+async fn query_jobs_in_chunks_re_asks_for_omitted_ids() {
+    let store = capture_store();
+    // A server with room for two entries per answer.
+    let router = with_capture(
+        Router::new().route(
+            "/api/v1/jobs/query",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let ids: Vec<serde_json::Value> = body["jobs"].as_array().unwrap().clone();
+                let (answered, omitted) = ids.split_at(ids.len().min(2));
+                let jobs: Vec<serde_json::Value> = answered
+                    .iter()
+                    .map(|id| serde_json::json!({ "job": id, "status": "not_found" }))
+                    .collect();
+                Json(serde_json::json!({ "applied_index": 1, "jobs": jobs, "omitted": omitted }))
+            }),
+        ),
+        store.clone(),
+    );
+    let base = spawn(router).await;
+    let client = Client::new(&base).unwrap();
+
+    let ids: Vec<JobId> = (0..5).map(|_| JobId::new()).collect();
+    let answers = client.query_jobs_in_chunks(&ids).await.unwrap();
+    let answered: Vec<JobId> = answers
+        .iter()
+        .flat_map(|a| a.value.jobs.iter().map(|e| e.job))
+        .collect();
+    assert_eq!(answered, ids);
+    assert!(answers.iter().all(|a| a.value.omitted.is_empty()));
+    let sent: Vec<usize> = store
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            serde_json::from_slice::<serde_json::Value>(&c.body).unwrap()["jobs"]
+                .as_array()
+                .unwrap()
+                .len()
+        })
+        .collect();
+    assert_eq!(sent, vec![5, 3, 1], "each read asks for what was omitted");
+}
+
+/// A server that answers nothing would make the chunked read loop forever;
+/// it is an error instead.
+#[tokio::test]
+async fn query_jobs_in_chunks_refuses_an_answer_that_makes_no_progress() {
+    let router = Router::new().route(
+        "/api/v1/jobs/query",
+        post(|Json(body): Json<serde_json::Value>| async move {
+            Json(serde_json::json!({ "applied_index": 1, "jobs": [], "omitted": body["jobs"] }))
+        }),
+    );
+    let base = spawn(router).await;
+    let client = Client::new(&base).unwrap();
+    assert!(matches!(
+        client.query_jobs_in_chunks(&[JobId::new()]).await,
+        Err(Error::InvalidResponse(_))
+    ));
+}

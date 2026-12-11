@@ -64,7 +64,9 @@ already ended. Abort reasons are at most 1,024 bytes (ADR 0049).
 ([ADR 0049](../../docs/decisions/0049-batched-job-reads-and-aborts.md)). It is
 a read like any other (bounded by default, `?consistency=` and `?min_index=`
 in the query string), and answers one entry per id: the job's summary row and
-attempts, or `not_found`.
+attempts, or `not_found`. Entries stop at the replica's response byte budget
+(`[api] max_query_response_bytes`, 64 MiB by default); the ids past it come back
+in `omitted` for the caller to re-ask, and the first id is always answered.
 
 A **new** submission's id must be a `job-<uuidv7>` whose timestamp is at most
 24 h old and at most 5 min in the future when it reaches the leader; anything

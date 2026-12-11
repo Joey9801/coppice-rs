@@ -802,6 +802,49 @@ async fn a_client_pointed_at_a_follower_submits_observes_and_aborts() {
         "{body}"
     );
 
+    // (c3) A batched abort through the follower (ADR 0049): the job just
+    // submitted, and one that was never submitted. The follower forwards the
+    // whole request over the admin hop; the leader answers each job.
+    let resp = client
+        .post(follower.api("/api/v1/jobs/abort"))
+        .json(&serde_json::json!({ "jobs": [
+            { "job": good.to_string(), "reason": "adr-0049-acceptance" },
+            { "job": unknown.to_string() },
+        ] }))
+        .send()
+        .await
+        .expect("batched abort reaches the follower");
+    let (status, body) = split_response(resp).await;
+    assert_eq!(status, 200, "a batched abort is answered per job: {body}");
+    assert_eq!(body["jobs"][0]["job"], good.to_string(), "{body}");
+    assert_eq!(body["jobs"][0]["status"], "accepted", "{body}");
+    assert_eq!(body["jobs"][1]["job"], unknown.to_string(), "{body}");
+    assert_eq!(body["jobs"][1]["status"], "not_found", "{body}");
+    let abort_log_index = body["log_index"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("batched abort carries no log_index: {body}"));
+
+    // (c4) Read both back in one batched read FROM THE FOLLOWER, pinned to
+    // the abort's own log index (ADR 0007 read-your-writes): the queued job
+    // ended at once, and the never-submitted one is not found.
+    let resp = client
+        .post(follower.api(&format!("/api/v1/jobs/query?min_index={abort_log_index}")))
+        .json(&serde_json::json!({ "jobs": [good.to_string(), unknown.to_string()] }))
+        .send()
+        .await
+        .expect("batched read reaches the follower");
+    let (status, body) = split_response(resp).await;
+    assert_eq!(status, 200, "the follower serves a batched read: {body}");
+    assert!(
+        body["applied_index"].as_u64() >= Some(abort_log_index),
+        "{body}"
+    );
+    assert_eq!(body["jobs"][0]["status"], "found", "{body}");
+    assert_eq!(body["jobs"][0]["summary"]["state"], "aborted", "{body}");
+    assert_eq!(body["jobs"][0]["attempts"], serde_json::json!([]), "{body}");
+    assert_eq!(body["jobs"][1]["status"], "not_found", "{body}");
+    assert_eq!(body["omitted"], serde_json::json!([]), "{body}");
+
     // (d) Observe the job by reading it back FROM THE FOLLOWER. This must NOT
     // use `?consistency=strong` — that calls a leader-only read barrier and
     // fails on a follower. Instead it uses the follower's default (bounded)

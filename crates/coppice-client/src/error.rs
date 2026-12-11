@@ -103,6 +103,11 @@ pub enum Error {
     #[error("decoding the response body")]
     Decode(#[source] serde_json::Error),
 
+    /// A 2xx body decoded, but broke a promise its endpoint makes — a batched
+    /// read whose entries and omitted ids do not add up to the request, say.
+    #[error("the response broke its endpoint's contract: {0}")]
+    InvalidResponse(String),
+
     /// A submission was answered, but not every job in it was submitted. Made
     /// by [`SubmitJobsResponse::ensure_all_submitted`](crate::SubmitJobsResponse::ensure_all_submitted);
     /// the plain `submit_jobs` call never returns it, because a refused job is

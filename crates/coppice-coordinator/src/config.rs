@@ -396,6 +396,11 @@ pub(crate) struct Config {
     #[serde(default)]
     pub(crate) scheduler: SchedulerSection,
 
+    /// The public API's node-local limits (ADR 0049). Optional; every value
+    /// defaults.
+    #[serde(default)]
+    pub(crate) api: ApiSection,
+
     /// Argon2id cost for hashing enrollment-token secrets. Optional; the
     /// defaults are the `argon2` crate's recommended production parameters.
     #[serde(default)]
@@ -1133,6 +1138,41 @@ impl Default for SchedulerSection {
     }
 }
 
+/// The `[api]` table: limits on the public client API that are node-local
+/// (ADR 0020) — each replica bounds the answers it serves, and two replicas
+/// need not agree.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApiSection {
+    /// The most bytes of entries one `POST /api/v1/jobs/query` answer carries
+    /// (ADR 0049); ids past it are answered as `omitted` for the caller to
+    /// re-ask. Must be positive.
+    #[serde(default = "default_max_query_response_bytes")]
+    pub(crate) max_query_response_bytes: usize,
+}
+
+impl Default for ApiSection {
+    fn default() -> Self {
+        ApiSection {
+            max_query_response_bytes: default_max_query_response_bytes(),
+        }
+    }
+}
+
+impl ApiSection {
+    /// Reject values the API cannot honour, at load.
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        if self.max_query_response_bytes == 0 {
+            bail!("[api] max_query_response_bytes must be positive");
+        }
+        Ok(())
+    }
+}
+
+fn default_max_query_response_bytes() -> usize {
+    coppice_api::DEFAULT_MAX_QUERY_RESPONSE_BYTES
+}
+
 fn default_max_candidates() -> usize {
     SchedulerConfig::default().max_candidates
 }
@@ -1555,6 +1595,10 @@ pub fn load(path: &Path) -> Result<ResolvedConfig> {
         .with_context(|| format!("reading coordinator config {}", path.display()))?;
     config
         .token_kdf
+        .validate()
+        .with_context(|| format!("reading coordinator config {}", path.display()))?;
+    config
+        .api
         .validate()
         .with_context(|| format!("reading coordinator config {}", path.display()))?;
     config
@@ -2395,6 +2439,31 @@ addrs = []
         let (_guard, path) = write_config(&contents);
         let err = load(&path).expect_err("an inverted renewal ramp must fail at load");
         assert!(format!("{err:#}").contains("renewal_retry_min"), "{err:#}");
+    }
+
+    /// The `[api]` table defaults when absent, takes an explicit budget, and
+    /// refuses a zero one at load (ADR 0049).
+    #[test]
+    fn api_section_defaults_and_refuses_a_zero_query_budget() {
+        let (_guard, path) = write_config(MINIMAL_EXAMPLE);
+        let absent = load(&path).expect("a config without [api] loads");
+        assert_eq!(
+            absent.config.api.max_query_response_bytes,
+            coppice_api::DEFAULT_MAX_QUERY_RESPONSE_BYTES
+        );
+
+        let contents = format!("{MINIMAL_EXAMPLE}\n[api]\nmax_query_response_bytes = 1048576\n");
+        let (_guard, path) = write_config(&contents);
+        let set = load(&path).expect("an explicit budget loads");
+        assert_eq!(set.config.api.max_query_response_bytes, 1_048_576);
+
+        let contents = format!("{MINIMAL_EXAMPLE}\n[api]\nmax_query_response_bytes = 0\n");
+        let (_guard, path) = write_config(&contents);
+        let err = load(&path).expect_err("a zero budget must fail at load");
+        assert!(
+            format!("{err:#}").contains("max_query_response_bytes"),
+            "{err:#}"
+        );
     }
 
     /// A `[token_kdf]` argon2 rejects must fail at load: the first mint can

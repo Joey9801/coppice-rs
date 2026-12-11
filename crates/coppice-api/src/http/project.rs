@@ -1433,37 +1433,70 @@ fn job_attempts(state: &StateMachine, record: &JobRecord) -> Vec<dto::AttemptVie
         .collect()
 }
 
-/// `POST /api/v1/jobs/query` (ADR 0049): one entry per requested id, in
-/// request order, each the job's summary row and attempts or `not_found`.
+/// One requested id's entry in a batched read: the job's summary row and
+/// attempts, or `not_found`.
+fn job_query_entry(state: &StateMachine, job: JobId) -> dto::JobQueryEntry {
+    match state.jobs.get(&job) {
+        Some(record) => dto::JobQueryEntry {
+            job,
+            status: dto::JobQueryStatus::Found,
+            summary: Some(job_summary(state, record)),
+            attempts: Some(job_attempts(state, record)),
+        },
+        None => dto::JobQueryEntry {
+            job,
+            status: dto::JobQueryStatus::NotFound,
+            summary: None,
+            attempts: None,
+        },
+    }
+}
+
+/// `POST /api/v1/jobs/query` (ADR 0049), rendered straight to the JSON body
+/// of a [`dto::QueryJobsResponse`].
+///
+/// Entries are added in request order while their encoded bytes fit
+/// `budget`; from the first that does not, every remaining id is listed in
+/// `omitted` instead, so a caller re-asks for a contiguous tail. The first
+/// entry is always included, so a read always makes progress. `budget`
+/// bounds the entries; the envelope and the omitted ids (at most ~45 bytes
+/// each) come on top.
+///
+/// Each entry is encoded once, here, rather than built into a response value
+/// and measured and encoded again: at a budget of tens of MiB the second pass
+/// would be most of the cost.
 ///
 /// Only the parts of `JobDetail` that are a lookup: the queue explainer, the
-/// accrual view and the cost report are what make a detail read expensive,
-/// and a batch of thousands must stay a cheap read.
-pub fn query_jobs(
+/// accrual view and the cost report are what make a detail read expensive.
+pub fn query_jobs_body(
     state: &StateMachine,
     ids: &[JobId],
     applied_index: u64,
-) -> dto::QueryJobsResponse {
-    dto::QueryJobsResponse {
-        applied_index,
-        jobs: ids
-            .iter()
-            .map(|&job| match state.jobs.get(&job) {
-                Some(record) => dto::JobQueryEntry {
-                    job,
-                    status: dto::JobQueryStatus::Found,
-                    summary: Some(job_summary(state, record)),
-                    attempts: Some(job_attempts(state, record)),
-                },
-                None => dto::JobQueryEntry {
-                    job,
-                    status: dto::JobQueryStatus::NotFound,
-                    summary: None,
-                    attempts: None,
-                },
-            })
-            .collect(),
+    budget: usize,
+) -> Vec<u8> {
+    let mut entries: Vec<u8> = Vec::new();
+    let mut answered = 0;
+    for &job in ids {
+        let entry =
+            serde_json::to_vec(&job_query_entry(state, job)).expect("a job entry always encodes");
+        let separator = usize::from(answered > 0);
+        if answered > 0 && entries.len() + separator + entry.len() > budget {
+            break;
+        }
+        if separator == 1 {
+            entries.push(b',');
+        }
+        entries.extend_from_slice(&entry);
+        answered += 1;
     }
+    let omitted = serde_json::to_vec(&ids[answered..]).expect("a list of job ids always encodes");
+    let mut body = Vec::with_capacity(entries.len() + omitted.len() + 64);
+    body.extend_from_slice(format!(r#"{{"applied_index":{applied_index},"jobs":["#).as_bytes());
+    body.extend_from_slice(&entries);
+    body.extend_from_slice(br#"],"omitted":"#);
+    body.extend_from_slice(&omitted);
+    body.push(b'}');
+    body
 }
 
 /// `GET /api/v1/jobs/{job}`. `None` when the id is not in the view (a 404 at
@@ -2313,6 +2346,51 @@ mod tests {
             .expect("the node exists");
         assert!(response.host.is_none());
         assert!(response.detected_capacity.is_none());
+    }
+
+    /// ADR 0049: a batched read stops adding entries at the byte budget and
+    /// lists every id past it, in order, as omitted — always answering at
+    /// least the first id, so a re-ask makes progress.
+    #[test]
+    fn a_batched_read_stops_at_the_budget_and_lists_the_rest_as_omitted() {
+        let mut state = StateMachine::default();
+        let ids: Vec<JobId> = (0..5).map(|_| JobId::new()).collect();
+        for &id in &ids {
+            let mut job = test_job(id, JobState::Queued, ts(0));
+            job.spec.metadata = [("blob".to_string(), "x".repeat(1_000))]
+                .into_iter()
+                .collect();
+            state.jobs.insert(id, job);
+        }
+        let missing = JobId::new();
+        let mut request = ids.clone();
+        request.insert(1, missing);
+        let parse = |body: Vec<u8>| -> dto::QueryJobsResponse {
+            serde_json::from_slice(&body).expect("the body is a QueryJobsResponse")
+        };
+
+        // Ample: everything answered, nothing omitted.
+        let all = parse(query_jobs_body(&state, &request, 9, usize::MAX));
+        assert_eq!(all.applied_index, 9);
+        assert_eq!(all.jobs.len(), request.len());
+        assert!(all.omitted.is_empty());
+        assert_eq!(all.jobs[1].status, dto::JobQueryStatus::NotFound);
+
+        // Room for two and a half found entries: the found, the missing and
+        // the next found one fit, and the contiguous rest is omitted, in
+        // request order.
+        let found = serde_json::to_vec(&all.jobs[0]).unwrap().len();
+        let some = parse(query_jobs_body(&state, &request, 9, found * 5 / 2));
+        assert_eq!(some.jobs.len(), 3);
+        let answered: Vec<JobId> = some.jobs.iter().map(|e| e.job).collect();
+        assert_eq!(answered, request[..answered.len()]);
+        assert_eq!(some.omitted, request[answered.len()..]);
+
+        // No room at all: the first entry still comes back.
+        let one = parse(query_jobs_body(&state, &request, 9, 0));
+        assert_eq!(one.jobs.len(), 1);
+        assert_eq!(one.jobs[0].job, request[0]);
+        assert_eq!(one.omitted, request[1..]);
     }
 
     fn test_job(id: JobId, state: JobState, submitted_at: Timestamp) -> coppice_state::JobRecord {
