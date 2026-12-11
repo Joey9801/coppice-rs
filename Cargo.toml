@@ -130,6 +130,12 @@ mime_guess = "2"
 # hands hyper a service over the shared router. Version tracks what axum
 # and tonic already depend on.
 tower = { version = "0.5", features = ["util"] }
+# Response compression on the client listener: gzip and brotli, negotiated
+# from `Accept-Encoding`. The JSON API and the embedded UI bundle are both
+# highly compressible text. Same tower-http axum's ecosystem already resolves.
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "compression-br"] }
+# Test-only: decodes what `tower-http`'s gzip encoder produced.
+flate2 = "1"
 # The HTTP/1+2 server behind the client listener's TLS posture (ADR 0037 §4).
 # `axum::serve` only accepts a bare `TcpListener`, so a listener that terminates
 # TLS itself must drive hyper directly: `hyper-util`'s auto builder negotiates

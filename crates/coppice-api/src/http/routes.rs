@@ -102,6 +102,7 @@ pub fn router<P: ControlPlane>(
         // SPA fallback, ADR 0031 "Serving the UI").
         .fallback(super::ui::fallback)
         .with_state(plane)
+        .layer(compression())
 }
 
 /// The pre-formation client-listener router (ADR 0037 §3).
@@ -115,7 +116,30 @@ pub fn router<P: ControlPlane>(
 /// included, answers the JSON 404 through the same fallback the full router
 /// uses, so no client mistakes a parked daemon for a broken one.
 pub fn closed_router(metrics: MetricsEndpoint, readyz: ReadyzEndpoint) -> Router {
-    operational_routes(metrics, readyz).fallback(super::ui::fallback)
+    operational_routes(metrics, readyz)
+        .fallback(super::ui::fallback)
+        .layer(compression())
+}
+
+/// Response compression for the whole client listener: the JSON API, the
+/// operational routes and the embedded UI alike, negotiated per request from
+/// `Accept-Encoding` (gzip or brotli; a request that names neither gets the
+/// identity body it always did).
+///
+/// tower-http's default predicate decides what is worth compressing: bodies
+/// under 32 bytes, images, gRPC and — the one that matters here —
+/// `text/event-stream` are passed through untouched, so the ADR 0043 SSE
+/// stream keeps flushing frame by frame instead of sitting in an encoder
+/// buffer.
+///
+/// The level is pinned because the library default is each codec's own, and
+/// brotli's is quality 11: tuned for compress-once static assets, and far too
+/// slow for a JSON answer rendered per request. Quality 4 is the usual
+/// on-the-fly brotli setting and stays close to gzip's default ratio; gzip at
+/// 4 gives up very little against its default of 6.
+fn compression() -> tower_http::compression::CompressionLayer {
+    tower_http::compression::CompressionLayer::new()
+        .quality(tower_http::compression::CompressionLevel::Precise(4))
 }
 
 /// The three operational routes both surfaces carry: the Prometheus scrape
@@ -2424,6 +2448,94 @@ mod tests {
             body["queue"]["history"][0]["t"],
             "1970-01-01T00:01:00.000000Z"
         );
+    }
+
+    fn get_accepting(uri: &str, accept_encoding: &str) -> Request<Body> {
+        Request::get(uri)
+            .header(header::ACCEPT_ENCODING, accept_encoding)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn content_encoding(response: &axum::response::Response) -> Option<&str> {
+        response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+    }
+
+    /// A client that accepts gzip gets a gzip body that decodes to exactly
+    /// the JSON an identity request gets, with `Vary: Accept-Encoding` so a
+    /// shared cache never hands one client the other's encoding.
+    #[tokio::test]
+    async fn json_responses_are_gzipped_when_the_client_accepts_it() {
+        use std::io::Read;
+
+        let plain = app(None)
+            .oneshot(
+                Request::get("/api/v1/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert_eq!(content_encoding(&plain), None);
+        let plain = body_json(plain).await;
+
+        let response = app(None)
+            .oneshot(get_accepting("/api/v1/overview", "gzip"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(content_encoding(&response), Some("gzip"));
+        assert!(
+            response
+                .headers()
+                .get_all(header::VARY)
+                .iter()
+                .any(|v| v.to_str().is_ok_and(|v| v.contains("accept-encoding"))),
+            "compressed responses must vary on accept-encoding"
+        );
+        // The staleness headers ride through the encoder untouched.
+        assert!(response
+            .headers()
+            .contains_key(super::super::COPPICE_APPLIED_INDEX));
+
+        let compressed = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&compressed[..])
+            .read_to_end(&mut decoded)
+            .expect("a valid gzip stream");
+        let decoded: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(decoded, plain);
+    }
+
+    #[tokio::test]
+    async fn json_responses_are_brotli_encoded_when_the_client_accepts_only_br() {
+        let response = app(None)
+            .oneshot(get_accepting("/api/v1/overview", "br"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(content_encoding(&response), Some("br"));
+    }
+
+    /// An SSE stream must reach the client frame by frame; an encoder would
+    /// buffer frames until it had enough to emit. tower-http's default
+    /// predicate exempts `text/event-stream`, and this pins that we rely on it.
+    #[tokio::test]
+    async fn the_event_stream_is_never_compressed() {
+        let plane = events_app(vec![crate::events::EventStreamItem::Progress { index: 4 }]);
+        let uri = format!("/api/v1/events?{}", jobs_query("team"));
+        let response = router(plane)
+            .oneshot(get_accepting(&uri, "gzip, br"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(content_encoding(&response), None);
+        let body = sse_body(response).await;
+        assert!(body.contains("event: progress"), "{body}");
     }
 
     #[tokio::test]
