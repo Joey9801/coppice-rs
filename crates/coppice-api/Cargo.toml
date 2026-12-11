@@ -43,6 +43,8 @@ tokio.workspace = true
 # `Sse` responder takes, and supplies the `take_until` that ends it at the
 # token's expiry (ADR 0043).
 tokio-stream.workspace = true
+# `CompressionLayer` over the client listener's router.
+tower-http.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
@@ -62,6 +64,8 @@ coppice-tls.workspace = true
 # client's TLS backend out of this crate's test build — and a `default-features`
 # override is ignored on a workspace dependency that did not set one.
 coppice-client = { path = "../coppice-client", default-features = false }
+# Decodes gzip-compressed responses in the compression route tests.
+flate2.workspace = true
 rustls-pemfile.workspace = true
 tokio.workspace = true
 tower.workspace = true
