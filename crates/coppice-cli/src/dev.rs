@@ -547,6 +547,7 @@ pub async fn run(args: DevArgs) -> Result<()> {
             let docker = coppice_agent::executor::docker::api::connect(&docker_host)?;
             let data_root =
                 coppice_agent::executor::docker::api::data_root(&docker, &docker_host).await?;
+            coppice_agent::executor::docker::api::warn_on_old_podman(&docker).await;
             // The daemon connects only here — after `agent_config` is already
             // built — so cpu/mem/disk overrides are patched in now rather than
             // the config being reordered around the connect. On macOS-style

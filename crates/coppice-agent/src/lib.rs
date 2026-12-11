@@ -367,6 +367,7 @@ pub async fn run_daemon_with_shutdown(
     let data_root = executor::docker::api::data_root(&docker, &docker_host)
         .await
         .context("querying the Docker daemon for its data-root")?;
+    executor::docker::api::warn_on_old_podman(&docker).await;
     let mut pressure_paths = vec![config.data_dir.clone()];
     if let Some(root) = data_root {
         pressure_paths.push(root);

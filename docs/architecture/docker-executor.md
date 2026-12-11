@@ -799,7 +799,12 @@ mid-grace shortens the remaining wait. When the agent starts shutting
 down, the executor's `expedite_drains` forces the short grace on every
 follower, so reaps still in flight finish inside the reaper's shutdown
 budget. A daemon that never closes within the grace still takes the
-catch-up and replays the boundary second. A mere exit *claim* never fires it: the disk
+catch-up and replays the boundary second.
+
+Podman releases before 5.8 stamp log lines with whole seconds over the
+Docker-compatible API (containers/podman#27696), so a replayed copy shares
+its original's timestamp and lands as a repeated tail rather than beside
+it. The agent warns at startup when it finds one. A mere exit *claim* never fires it: the disk
 enforcer claims before its SIGKILL is attempted, and draining then would
 end a still-running container's log collection early (and could not be
 undone if the kill failed). The signal channel is created with the
