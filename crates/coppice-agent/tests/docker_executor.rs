@@ -44,7 +44,7 @@
 //! `executor::docker::api`, reaching for raw `bollard` only to count containers
 //! by label as a second, independent witness of idempotency/adoption.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration as StdDuration;
 
 use bollard::query_parameters::ListContainersOptionsBuilder;
@@ -79,7 +79,7 @@ use rcgen::{
 };
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 
-use anyhow::{anyhow, bail, ensure};
+use anyhow::{anyhow, bail, ensure, Context};
 
 /// Shared, S3–S6-reusable scaffolding: the daemon gate, executor construction,
 /// spec minting, the exit/observe waiters, and best-effort cleanup.
@@ -3585,6 +3585,17 @@ async fn identical_payloads_survive_restart_within_bounds() {
 /// store must tag each chunk with its stream, so a stream-filtered read returns
 /// only that stream's lines, an unfiltered read returns both, and each stream's
 /// relative order is preserved (the numeric suffixes ascend).
+///
+/// "Preserved" is the §8.2 at-least-once order, not exactly-once (issue #196):
+/// when the dead container's follow stream does not EOF within the follower's
+/// `DIED_EOF_GRACE`, the drain falls back to a `follow=false` catch-up from the
+/// last forwarded second and stores that boundary second's lines again.
+/// Podman routinely misses the grace; Docker can too on a loaded runner. So
+/// each stream may repeat lines (see `check_stream_order` for the shapes), and
+/// every repeated line must be a single extra copy inside one whole boundary
+/// second. A stream-error reconnect is a second recovery with its own
+/// boundary second; it is not expected on a local socket, so this test does
+/// not allow for it.
 #[tokio::test]
 async fn interleaved_stdout_stderr_streams_are_tagged() {
     let Some(docker) = harness::docker().await else {
@@ -3628,14 +3639,16 @@ async fn interleaved_stdout_stderr_streams_are_tagged() {
             all.iter().any(|l| l.starts_with("out-")) && all.iter().any(|l| l.starts_with("err-")),
             "the unfiltered read must contain both streams"
         );
-        ensure!(
-            is_ascending_suffix(&stdout, "out-"),
-            "stdout relative order not preserved: {stdout:?}"
-        );
-        ensure!(
-            is_ascending_suffix(&stderr, "err-"),
-            "stderr relative order not preserved: {stderr:?}"
-        );
+        check_stream_order(&stdout, "out-").context("stdout")?;
+        check_stream_order(&stderr, "err-").context("stderr")?;
+        // Lines are unique across both streams, so any repeat is a replay: the
+        // stop-path catch-up is one recovery, confined to one boundary second.
+        // `replay_boundary` checks the one-second confinement; with the
+        // boundary taken from the repeats themselves, the helper below adds
+        // only the two-copy cap.
+        let stored = harness::stored_chunks_of(&sink, job, attempt, None).await;
+        let boundary = replay_boundary(&stored)?;
+        harness::assert_bounded_duplicates(&stored, boundary.as_slice(), 2)?;
         Ok(())
     }
     .await;
@@ -3924,25 +3937,74 @@ async fn node_service_serves_live_container_logs_over_mtls() {
     r.unwrap();
 }
 
-/// Whether every line's `prefix`-stripped integer suffix strictly ascends — the
-/// per-stream ordering witness for the interleaved-streams test.
-fn is_ascending_suffix(lines: &[String], prefix: &str) -> bool {
+/// The per-stream ordering witness for the interleaved-streams test, under the
+/// §8.2 at-least-once contract (issue #196). Every line is `prefix` + an integer.
+/// The first occurrences of those integers must strictly ascend, so no line is
+/// ever stored ahead of an earlier one.
+///
+/// A stop-path replay copies a line with its original's daemon timestamp, and
+/// the store reads back in `at` order with ties in write order. Where that
+/// copy lands depends on the daemon's timestamp precision:
+/// - Docker stamps nanoseconds, so each copy sits right after its original
+///   (`1, 1, 2, 2`). An immediate repeat is never a step back.
+/// - Podman's compat API stamps whole seconds, so the boundary second's copies
+///   follow all of its originals as a repeated tail (`1, 2, 1, 2`). That is one
+///   step back to a lower value.
+///
+/// One catch-up therefore allows at most one strict step back. A step back to
+/// an unseen value is a reorder, and the first-occurrence check catches it.
+/// The copy count is checked separately, by `assert_bounded_duplicates`.
+fn check_stream_order(lines: &[String], prefix: &str) -> anyhow::Result<()> {
+    let mut seen = HashSet::new();
+    let mut last_first: Option<u64> = None;
     let mut last: Option<u64> = None;
+    let mut step_backs = 0usize;
     for line in lines {
-        let Some(n) = line
+        let n = line
             .strip_prefix(prefix)
             .and_then(|s| s.parse::<u64>().ok())
-        else {
-            return false;
-        };
-        if let Some(prev) = last {
-            if n <= prev {
-                return false;
-            }
+            .ok_or_else(|| anyhow!("line {line:?} is not {prefix}<N>: {lines:?}"))?;
+        if last.is_some_and(|prev| n < prev) {
+            step_backs += 1;
         }
         last = Some(n);
+        if seen.insert(n) {
+            ensure!(
+                last_first.is_none_or(|prev| n > prev),
+                "relative order not preserved: {line:?} first stored after a later line: {lines:?}"
+            );
+            last_first = Some(n);
+        }
     }
-    true
+    ensure!(
+        step_backs <= 1,
+        "{step_backs} replayed runs, above the one a stop-path catch-up permits (§8.2): {lines:?}"
+    );
+    Ok(())
+}
+
+/// The whole-second floor (µs) that every repeated line's occurrences fall in,
+/// or `None` when no line repeats. Errors if the repeats span more than one
+/// second: a single catch-up replays only its own boundary second (§8.2).
+fn replay_boundary(chunks: &[StoredLogChunk]) -> anyhow::Result<Option<i64>> {
+    let mut groups: HashMap<&[u8], Vec<i64>> = HashMap::new();
+    for chunk in chunks {
+        groups
+            .entry(&chunk.bytes[..])
+            .or_default()
+            .push(chunk.at.as_micros());
+    }
+    let floors: BTreeSet<i64> = groups
+        .values()
+        .filter(|ats| ats.len() > 1)
+        .flatten()
+        .map(|at| at - at.rem_euclid(1_000_000))
+        .collect();
+    ensure!(
+        floors.len() <= 1,
+        "replayed lines span more than one boundary second (§8.2): {floors:?}"
+    );
+    Ok(floors.first().copied())
 }
 
 /// The reserved resumption-identity block (ADR 0044 §2) reaches PID 1.
@@ -4003,6 +4065,90 @@ async fn resumption_identity_reaches_the_container() {
 
     harness::cleanup(&exec, &[alloc]).await;
     r.unwrap();
+}
+
+/// `check_stream_order` accepts the §8.2 boundary-second replay (issue #196's
+/// exact Podman sequence) and still rejects a real reorder or a second replay.
+/// Needs no daemon.
+#[test]
+fn stream_order_check_accepts_one_boundary_replay_only() {
+    let lines = |ns: &[u64]| -> Vec<String> { ns.iter().map(|n| format!("out-{n}")).collect() };
+    // Issue #196: a complete stream with `out-10..12` replayed once.
+    let replayed = lines(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 10, 11, 12]);
+    check_stream_order(&replayed, "out-").unwrap();
+    // Two real Podman sequences captured with the grace forced to zero.
+    check_stream_order(&lines(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11]), "out-").unwrap();
+    check_stream_order(
+        &lines(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 11, 12]),
+        "out-",
+    )
+    .unwrap();
+    // Docker's nanosecond stamps put each copy right after its original.
+    check_stream_order(&lines(&[0, 1, 1, 2, 2, 3]), "out-").unwrap();
+    check_stream_order(&lines(&[0, 1, 2, 2, 3, 3, 4]), "out-").unwrap();
+    // The replay can be followed by lines the catch-up had not yet forwarded.
+    check_stream_order(&lines(&[0, 1, 2, 1, 2, 3, 4]), "out-").unwrap();
+    check_stream_order(&lines(&[0, 1, 2, 3]), "out-").unwrap();
+    // A line stored ahead of an earlier one is a reorder, not a replay.
+    check_stream_order(&lines(&[0, 2, 1, 3]), "out-").unwrap_err();
+    // Two replays need two recoveries; the stop path has only one.
+    check_stream_order(&lines(&[0, 1, 0, 1, 0, 1]), "out-").unwrap_err();
+    // A foreign line fails the parse.
+    check_stream_order(&["out-0".to_string(), "err-1".to_string()], "out-").unwrap_err();
+}
+
+/// `replay_boundary` finds the one second a stop-path replay re-stores and
+/// rejects repeats spread over two seconds; `assert_bounded_duplicates` then
+/// rejects a third copy. The chunks are synthetic, in Podman's whole-second
+/// shape (issue #196) and Docker's sub-second one. Needs no daemon.
+#[test]
+fn replay_boundary_confines_repeats_to_one_second() {
+    let chunk = |secs: i64, line: &str| StoredLogChunk {
+        id: String::new(),
+        at: Timestamp::from_micros(secs * 1_000_000).expect("in range"),
+        stream: LogStream::Stdout,
+        bytes: bytes::Bytes::from(format!("{line}\n")),
+        truncated: false,
+    };
+    let clean = [chunk(9, "out-0"), chunk(10, "out-1")];
+    assert_eq!(replay_boundary(&clean).unwrap(), None);
+    let replayed = [
+        chunk(9, "out-0"),
+        chunk(10, "out-1"),
+        chunk(10, "out-2"),
+        chunk(10, "out-1"),
+        chunk(10, "out-2"),
+    ];
+    assert_eq!(replay_boundary(&replayed).unwrap(), Some(10_000_000));
+    let two_seconds = [
+        chunk(9, "out-0"),
+        chunk(10, "out-1"),
+        chunk(9, "out-0"),
+        chunk(10, "out-1"),
+    ];
+    replay_boundary(&two_seconds).unwrap_err();
+
+    // Docker: sub-second stamps, each copy keeps its original's `at`.
+    let at = |micros: i64| Timestamp::from_micros(micros).expect("in range");
+    let fine = |micros: i64, line: &str| StoredLogChunk {
+        at: at(micros),
+        ..chunk(0, line)
+    };
+    let docker = [
+        fine(9_800_000, "out-0"),
+        fine(10_200_000, "out-1"),
+        fine(10_200_000, "out-1"),
+        fine(10_400_000, "out-2"),
+        fine(10_400_000, "out-2"),
+    ];
+    let boundary = replay_boundary(&docker).unwrap();
+    assert_eq!(boundary, Some(10_000_000));
+    harness::assert_bounded_duplicates(&docker, boundary.as_slice(), 2).unwrap();
+
+    // A third copy needs a second recovery; the stop path has only one.
+    let thrice = [chunk(10, "out-1"), chunk(10, "out-1"), chunk(10, "out-1")];
+    let boundary = replay_boundary(&thrice).unwrap();
+    harness::assert_bounded_duplicates(&thrice, boundary.as_slice(), 2).unwrap_err();
 }
 
 /// `docker-test-images.txt` is the one list `scripts/pull-test-images.sh` reads
