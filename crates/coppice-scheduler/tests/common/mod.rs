@@ -15,8 +15,9 @@ use coppice_core::quota::{CostUnits, CostWeights, PriorityClass, PriorityMultipl
 use coppice_core::resource::Resources;
 use coppice_core::time::{Duration, Timestamp};
 use coppice_state::command::{
-    AbortJob, AllocationSpec, CommitPlacements, ConfigureQuotaEntity, DispatchAttempt, Placement,
-    RecordAttemptStarted, RegisterNode, SetNodeDrain, SubmitJob, UpdatePolicy,
+    AbortJob, AllocationSpec, CommitPlacements, ConfigureQuotaEntity, DispatchAttempt,
+    JobSubmission, Placement, RecordAttemptStarted, RegisterNode, SetNodeDrain, SubmitJobs,
+    UpdatePolicy,
 };
 use coppice_state::{Applied, Command, PolicyConfig, RejectionReason, StateMachine};
 use uuid::Uuid;
@@ -190,24 +191,26 @@ pub fn submit_cmd_with(
     at: Timestamp,
     preemption: coppice_core::preemption::PreemptionSpec,
 ) -> Command {
-    Command::SubmitJob(SubmitJob {
-        job: Job {
-            id: job,
-            image: "registry/img:latest".into(),
-            command: vec!["run".into()],
-            entrypoint: None,
-            requests,
-            priority: PriorityClass(0),
-            max_runtime: max_runtime_s.map(Duration::from_secs),
-            quota_entity: ROOT,
-            retry: RetryPolicy::default(),
-            abort_requested: None,
-            submitted_by: None,
-            metadata: Default::default(),
-            env: Default::default(),
-            preemption,
-        },
-        multiplier,
+    Command::SubmitJobs(SubmitJobs {
+        jobs: vec![JobSubmission {
+            job: Job {
+                id: job,
+                image: "registry/img:latest".into(),
+                command: vec!["run".into()],
+                entrypoint: None,
+                requests,
+                priority: PriorityClass(0),
+                max_runtime: max_runtime_s.map(Duration::from_secs),
+                quota_entity: ROOT,
+                retry: RetryPolicy::default(),
+                abort_requested: None,
+                submitted_by: None,
+                metadata: Default::default(),
+                env: Default::default(),
+                preemption,
+            },
+            multiplier,
+        }],
         submitted_at: at,
         actor: None,
     })
@@ -321,7 +324,7 @@ pub fn submit_full(
     multiplier: u32,
     max_runtime_s: Option<i64>,
 ) {
-    let Command::SubmitJob(mut c) = submit_cmd_with(
+    let Command::SubmitJobs(mut c) = submit_cmd_with(
         jid(n),
         requests,
         max_runtime_s,
@@ -332,10 +335,10 @@ pub fn submit_full(
             ..Default::default()
         },
     ) else {
-        unreachable!("submit_cmd_with builds a SubmitJob");
+        unreachable!("submit_cmd_with builds a SubmitJobs");
     };
-    c.job.priority = PriorityClass(priority);
-    apply_ok(sm, Command::SubmitJob(c));
+    c.jobs[0].job.priority = PriorityClass(priority);
+    apply_ok(sm, Command::SubmitJobs(c));
 }
 
 /// Place, dispatch and start the already-submitted job `n` on `node` as

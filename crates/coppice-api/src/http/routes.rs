@@ -29,7 +29,7 @@ use coppice_core::time::Timestamp;
 
 use super::dto::{
     self, AbortJobRequest, AbortJobResponse, ConfigureQuotaEntityRequest,
-    ReplaceJobMetadataRequest, ReplaceJobMetadataResponse, SubmitJobRequest,
+    ReplaceJobMetadataRequest, ReplaceJobMetadataResponse, SubmitJobsRequest,
     UpdateJobMetadataRequest, UpdateJobMetadataResponse,
 };
 use crate::{Consistency, ControlPlane, UpdateJobMetadataCall};
@@ -294,7 +294,15 @@ fn state_routes<P: ControlPlane>() -> Router<Arc<P>> {
         // Jobs. List/detail are bounded; timeline and usage are eventual
         // (derived: ring events / samples); logs are provisional until log
         // storage exists.
-        .route("/jobs", get(list_jobs::<P>).post(submit_job::<P>))
+        // The submission's own body limit (ADR 0048) replaces axum's 2 MiB
+        // default, so a full submission fits and a larger one is refused by
+        // the framework before it is buffered.
+        .route(
+            "/jobs",
+            get(list_jobs::<P>)
+                .post(submit_jobs::<P>)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_SUBMISSION_BODY)),
+        )
         .route("/jobs/{job}", get(get_job::<P>))
         .route("/jobs/{job}/abort", post(abort_job::<P>))
         // The ADR 0042 metadata writes, one path and two verbs: PUT is the
@@ -628,32 +636,47 @@ async fn list_jobs<P: ControlPlane>(
     ))
 }
 
-/// `POST /api/v1/jobs` — body `SubmitJobRequest`, response
-/// `SubmitJobResponse` (echoed client-minted id + `log_index` for a
-/// read-your-writes `min_index`, ADR 0026/0007).
+/// The most bytes a submission's body may hold (ADR 0048).
 ///
-/// `quota_entity` is a [`QuotaEntityRef`], handed to the plane unresolved:
-/// the leader resolves a path inside its write path (ADR 0045, ADR 0038), and
-/// one naming nothing there is the 409 an unknown id earns at apply.
+/// A product limit, like [`MAX_JOBS_PER_SUBMISSION`]: the leader splits a
+/// submission into small Raft entries whatever its size, so this bounds the
+/// request a coordinator buffers and forwards, not any one entry.
 ///
-/// Gated on `submitter` or higher over the charged quota entity (ADR 0023):
-/// [`precheck`] answers 403 before anything is proposed, and the actor rides
-/// the command for apply's authoritative re-check.
-async fn submit_job<P: ControlPlane>(
+/// [`MAX_JOBS_PER_SUBMISSION`]: coppice_core::job::MAX_JOBS_PER_SUBMISSION
+pub const MAX_SUBMISSION_BODY: usize = 16 * 1024 * 1024;
+
+/// `POST /api/v1/jobs` (ADR 0048) — body `SubmitJobsRequest`, response
+/// `SubmitJobsResponse`: one outcome per job, in request order, plus a
+/// `log_index` for a read-your-writes `min_index` (ADR 0026/0007).
+///
+/// Each job is judged on its own, so a refused job — malformed, charging an
+/// entity the caller may not submit to, naming an entity that does not exist
+/// — is that job's outcome in a 200, never a whole-request error. The
+/// request fails as a whole only for what is not about any one job: a body
+/// that does not parse or is over the limit, an empty or oversized list, no
+/// leader, or the write unavailable.
+///
+/// Each job's `quota_entity` is a [`QuotaEntityRef`], handed to the plane
+/// unresolved, and submit authority is judged per job by the leader's write
+/// path rather than pre-checked here (ADR 0023, ADR 0045, ADR 0038): a 403
+/// would refuse every job for the sake of one.
+async fn submit_jobs<P: ControlPlane>(
     State(plane): State<Arc<P>>,
     RequestActor(actor): RequestActor,
-    body: Result<Json<SubmitJobRequest>, JsonRejection>,
+    body: Result<Json<SubmitJobsRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, HttpError> {
-    let Json(request) = body.map_err(bad_body)?;
-    precheck(
-        &*plane,
-        &actor,
-        Intent::Submit {
-            entity: &request.quota_entity,
-        },
-    )
-    .await?;
-    let response = plane.submit_job(request, actor).await?;
+    let Json(request) = body.map_err(|rejection| {
+        if rejection.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+            HttpError::invalid(format!(
+                "the submission body is larger than the {} MiB limit; \
+                 split the jobs into several submissions",
+                MAX_SUBMISSION_BODY / (1024 * 1024)
+            ))
+        } else {
+            bad_body(rejection)
+        }
+    })?;
+    let response = plane.submit_jobs(request, actor).await?;
     Ok(Json(response))
 }
 
@@ -1238,7 +1261,7 @@ mod tests {
     use coppice_authn::{no_ca, AuthnChain};
     use tower::ServiceExt;
 
-    use super::super::dto::SubmitJobResponse;
+    use super::super::dto::SubmitJobsResponse;
     use crate::{
         ApiError, CoordinatorMemberSummary, CoordinatorSummary, JobTimelineWindow, QueueWindow,
         ReadOptions, ReadView, StampedEvent, UsageSnapshot,
@@ -1317,7 +1340,7 @@ mod tests {
         /// for the same reason `actors` is: a field the handler silently
         /// drops still answers 200, so the only way to prove `metadata`
         /// survives the edge is to look at what actually arrived.
-        submitted: std::sync::Mutex<Option<dto::SubmitJobRequest>>,
+        submitted: std::sync::Mutex<Option<dto::SubmitJobsRequest>>,
         /// Every ADR 0042 metadata edit the plane was handed, in call order
         /// — the *domain* edit, so a test asserts which arm the handler
         /// built as well as the routing.
@@ -1361,13 +1384,20 @@ mod tests {
             self.actors.lock().unwrap().push(actor);
         }
 
-        /// The single `SubmitJobRequest` a one-submit test drove.
-        fn only_submitted(&self) -> dto::SubmitJobRequest {
+        /// The submission a one-submit test drove.
+        fn submission(&self) -> dto::SubmitJobsRequest {
             self.submitted
                 .lock()
                 .unwrap()
                 .clone()
                 .expect("a submission reached the plane")
+        }
+
+        /// The single job of a one-job submission.
+        fn only_submitted(&self) -> dto::JobSubmission {
+            let mut jobs = self.submission().jobs;
+            assert_eq!(jobs.len(), 1, "expected a one-job submission");
+            jobs.remove(0)
         }
 
         /// The single ADR 0042 edit a one-write test drove; an unexpected
@@ -1458,26 +1488,37 @@ mod tests {
         /// the leader does (ADR 0045), so an unresolvable path answers as it
         /// would through the real write path. The request is recorded as it
         /// arrived — unresolved, as the handler must hand it over.
-        async fn submit_job(
+        async fn submit_jobs(
             &self,
-            req: dto::SubmitJobRequest,
+            req: dto::SubmitJobsRequest,
             actor: coppice_state::Actor,
-        ) -> Result<SubmitJobResponse, ApiError> {
+        ) -> Result<SubmitJobsResponse, ApiError> {
             self.record(actor);
-            if self
-                .state
-                .lock()
-                .unwrap()
-                .resolve_quota_entity_ref(&req.quota_entity)
-                .is_none()
-            {
-                return Err(ApiError::unknown_quota_entity(&req.quota_entity));
-            }
-            let job = req.job;
+            // Each job resolved as the leader resolves it (ADR 0045, 0048): a
+            // reference naming nothing is that job's refused outcome, the
+            // rest are submitted.
+            let jobs = {
+                let state = self.state.lock().unwrap();
+                req.jobs
+                    .iter()
+                    .map(
+                        |job| match state.resolve_quota_entity_ref(&job.quota_entity) {
+                            Some(_) => dto::JobOutcome::submitted(job.job),
+                            None => dto::JobOutcome::refused(
+                                job.job,
+                                crate::ItemFault::Rejected(
+                                    crate::RejectionKind::UnknownQuotaEntity,
+                                ),
+                                ApiError::unknown_quota_entity(&job.quota_entity).to_string(),
+                            ),
+                        },
+                    )
+                    .collect()
+            };
             *self.submitted.lock().unwrap() = Some(req);
             match self.fail_with {
                 Some(make) => Err(make()),
-                None => Ok(SubmitJobResponse { job, log_index: 7 }),
+                None => Ok(SubmitJobsResponse { jobs, log_index: 7 }),
             }
         }
 
@@ -2502,14 +2543,17 @@ mod tests {
             coppice_core::id::QuotaEntityId::new()
         );
         let response = app(None)
-            .oneshot(post_json("/api/v1/jobs", &request_body))
+            .oneshot(post_json("/api/v1/jobs", &as_submission(&request_body)))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_json(response).await;
         // DTO contract: snake_case keys, bare typed-string ids, integers
         // as JSON numbers.
-        assert_eq!(body["job"], job.as_str());
+        assert_eq!(
+            body["jobs"],
+            serde_json::json!([{ "job": job.as_str(), "status": "submitted" }])
+        );
         assert_eq!(body["log_index"], 7);
     }
 
@@ -2530,7 +2574,7 @@ mod tests {
             coppice_core::id::QuotaEntityId::new()
         );
         let response = app(None)
-            .oneshot(post_json("/api/v1/jobs", &request_body))
+            .oneshot(post_json("/api/v1/jobs", &as_submission(&request_body)))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -2552,7 +2596,7 @@ mod tests {
             coppice_core::id::QuotaEntityId::new()
         );
         let response = app(None)
-            .oneshot(post_json("/api/v1/jobs", &request_body))
+            .oneshot(post_json("/api/v1/jobs", &as_submission(&request_body)))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -2940,7 +2984,7 @@ mod tests {
         })
         .to_string();
         let response = router(Arc::clone(&plane))
-            .oneshot(post_json("/api/v1/jobs", &body))
+            .oneshot(post_json("/api/v1/jobs", &as_submission(&body)))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -2969,7 +3013,7 @@ mod tests {
         })
         .to_string();
         let response = router(Arc::clone(&plane))
-            .oneshot(post_json("/api/v1/jobs", &body))
+            .oneshot(post_json("/api/v1/jobs", &as_submission(&body)))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -2993,7 +3037,7 @@ mod tests {
         })
         .to_string();
         let response = router(Arc::clone(&plane))
-            .oneshot(post_json("/api/v1/jobs", &body))
+            .oneshot(post_json("/api/v1/jobs", &as_submission(&body)))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -3021,7 +3065,7 @@ mod tests {
         })
         .to_string();
         let response = router(Arc::clone(&plane))
-            .oneshot(post_json("/api/v1/jobs", &body))
+            .oneshot(post_json("/api/v1/jobs", &as_submission(&body)))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -5357,7 +5401,7 @@ mod tests {
     }
 
     fn submit_body(entity: QuotaEntityId) -> String {
-        format!(
+        as_submission(&format!(
             r#"{{
                 "image": "busybox",
                 "command": ["run"],
@@ -5366,7 +5410,12 @@ mod tests {
                 "quota_entity": "{entity}"
             }}"#,
             JobId::new()
-        )
+        ))
+    }
+
+    /// One job's JSON as a one-job submission body (ADR 0048).
+    fn as_submission(job: &str) -> String {
+        format!(r#"{{ "jobs": [{job}] }}"#)
     }
 
     /// A configure body. `name` matters for an existing entity: name and
@@ -5463,8 +5512,10 @@ mod tests {
         let chain = oidc_chain(&idp).await;
         let (state, tree) = authz_fixture(|_| Vec::new());
 
+        // Not `POST /api/v1/jobs`: submit authority is judged per job by the
+        // leader (ADR 0048), so a submission is never a whole-request 403 —
+        // see the coordinator's write-path tests and `sso_http`.
         for request in [
-            post_json("/api/v1/jobs", &submit_body(tree.team_a)),
             post_json(&format!("/api/v1/jobs/{}/abort", tree.job), "{}"),
             post_json(
                 "/api/v1/quota-entities",
@@ -5490,47 +5541,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_scoped_submitter_submits_in_scope_and_nowhere_else() {
-        // The subtree rule end to end. `squad` is a descendant of the scope
-        // and `team-b` a sibling of it — the pair that decides whether "scope"
-        // means a subtree or a single entity — and `org` is the ancestor,
-        // which a scoped grant must never reach upward to.
-        let idp = coppice_testkit::oidc::FakeIdp::start().await;
-        let chain = oidc_chain(&idp).await;
-        let (state, tree) = authz_fixture(|t| {
-            vec![group_binding(
-                "batch-users",
-                Role::Submitter,
-                Some(t.team_a),
-            )]
-        });
-
-        for (entity, label, expected) in [
-            (tree.team_a, "the scope itself", StatusCode::OK),
-            (tree.squad, "a descendant", StatusCode::OK),
-            (tree.team_b, "a sibling", StatusCode::FORBIDDEN),
-            (tree.org, "the ancestor", StatusCode::FORBIDDEN),
-        ] {
-            let (status, body, plane) = authz_case(
-                &idp,
-                Arc::clone(&chain),
-                state.clone(),
-                "user-42",
-                &["batch-users"],
-                post_json("/api/v1/jobs", &submit_body(entity)),
-            )
-            .await;
-            assert_eq!(status, expected, "{label}: {body}");
-            if expected == StatusCode::OK {
-                accepted_actor(&plane, "user-42", &["batch-users"]);
-            } else {
-                assert_denied(status, &body, &plane);
-            }
-        }
-        idp.shutdown().await;
-    }
-
-    #[tokio::test]
     async fn a_principal_subject_binding_grants_exactly_like_a_group_one() {
         // Subjects are two spellings of the same thing — an exact string
         // against `sub` or against a groups-claim entry — and neither is
@@ -5538,7 +5548,10 @@ mod tests {
         let idp = coppice_testkit::oidc::FakeIdp::start().await;
         let chain = oidc_chain(&idp).await;
         let (state, tree) =
-            authz_fixture(|t| vec![principal_binding("svc-ci", Role::Submitter, Some(t.team_a))]);
+            authz_fixture(|t| vec![principal_binding("svc-ci", Role::Operator, Some(t.team_a))]);
+        // An abort, because it is pre-checked at the edge; a submission's
+        // authority is judged per job by the leader instead (ADR 0048).
+        let abort = || post_json(&format!("/api/v1/jobs/{}/abort", tree.job), "{}");
 
         // The named principal, carrying no groups at all.
         let (status, body, plane) = authz_case(
@@ -5547,7 +5560,7 @@ mod tests {
             state.clone(),
             "svc-ci",
             &[],
-            post_json("/api/v1/jobs", &submit_body(tree.team_a)),
+            abort(),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -5555,15 +5568,8 @@ mod tests {
 
         // Somebody whose *group* happens to be named `svc-ci` is not that
         // principal: subject kind is part of the match, not decoration.
-        let (status, body, plane) = authz_case(
-            &idp,
-            chain,
-            state,
-            "impostor",
-            &["svc-ci"],
-            post_json("/api/v1/jobs", &submit_body(tree.team_a)),
-        )
-        .await;
+        let (status, body, plane) =
+            authz_case(&idp, chain, state, "impostor", &["svc-ci"], abort()).await;
         assert_denied(status, &body, &plane);
         idp.shutdown().await;
     }
@@ -6467,6 +6473,156 @@ mod tests {
         assert_eq!(body["bindings"], serde_json::json!([]));
     }
 
+    // ---- Batched submission (ADR 0048) -------------------------------------
+
+    /// One job's JSON, charging `entity`.
+    fn job_json(entity: QuotaEntityId) -> serde_json::Value {
+        serde_json::json!({
+            "job": JobId::new(),
+            "image": "busybox",
+            "command": ["run"],
+            "requests": { "cpu_millis": 1000, "memory_bytes": 0, "disk_bytes": 0 },
+            "quota_entity": entity,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_submission_hands_the_plane_every_job_in_order() {
+        let plane = stub_plane(coppice_state::StateMachine::default());
+        let jobs: Vec<_> = (0..3).map(|_| job_json(QuotaEntityId::new())).collect();
+        let ids: Vec<_> = jobs.iter().map(|j| j["job"].clone()).collect();
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json(
+                "/api/v1/jobs",
+                &serde_json::json!({ "jobs": jobs }).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let answered: Vec<_> = body["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["job"].clone())
+            .collect();
+        assert_eq!(answered, ids);
+        let submitted: Vec<_> = plane
+            .submission()
+            .jobs
+            .iter()
+            .map(|j| serde_json::json!(j.job))
+            .collect();
+        assert_eq!(submitted, ids);
+        // One submission, one plane call, one actor.
+        plane.only_actor();
+    }
+
+    /// Submit authority is not pre-checked at the edge (ADR 0048): a job the
+    /// caller may not charge is refused by the leader as that job's outcome,
+    /// so the edge hands every job to the plane rather than answering 403
+    /// for the sake of one.
+    #[tokio::test]
+    async fn the_edge_never_refuses_a_submission_on_authority() {
+        let idp = coppice_testkit::oidc::FakeIdp::start().await;
+        let chain = oidc_chain(&idp).await;
+        let (state, tree) =
+            authz_fixture(|t| vec![group_binding("eng", Role::Submitter, Some(t.team_a))]);
+        let body = serde_json::json!({
+            "jobs": [job_json(tree.team_a), job_json(tree.team_b)],
+        })
+        .to_string();
+        let (status, body, plane) = authz_case(
+            &idp,
+            chain,
+            state,
+            "ana",
+            &["eng"],
+            post_json("/api/v1/jobs", &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            plane.submission().jobs.len(),
+            2,
+            "every job reaches the plane"
+        );
+        idp.shutdown().await;
+    }
+
+    /// A refused job is that job's outcome in a 200, never a request error
+    /// (ADR 0048): the other jobs of the submission are submitted.
+    #[tokio::test]
+    async fn a_refused_job_is_an_outcome_in_a_200() {
+        let (state, tree) = authz_fixture(|_| Vec::new());
+        let plane = stub_plane(state);
+        let mut missing = job_json(tree.team_a);
+        missing["quota_entity"] = serde_json::json!("org/no-such-team");
+        let jobs = vec![job_json(tree.team_a), missing.clone()];
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json(
+                "/api/v1/jobs",
+                &serde_json::json!({ "jobs": jobs }).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["jobs"][0]["status"], "submitted");
+        assert!(body["jobs"][0].get("code").is_none(), "{body}");
+        assert_eq!(body["jobs"][1]["job"], missing["job"]);
+        assert_eq!(body["jobs"][1]["status"], "refused");
+        assert_eq!(body["jobs"][1]["code"], "REJECTED");
+        assert!(body["jobs"][1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("org/no-such-team"));
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_submission_limit_is_refused_naming_the_limit() {
+        let plane = stub_plane(coppice_state::StateMachine::default());
+        let mut job = job_json(QuotaEntityId::new());
+        job["env"] = serde_json::json!({ "PAD": "x".repeat(MAX_SUBMISSION_BODY) });
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json(
+                "/api/v1/jobs",
+                &serde_json::json!({ "jobs": [job] }).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "INVALID_ARGUMENT");
+        assert!(
+            body["message"].as_str().unwrap().contains("16 MiB"),
+            "{body}"
+        );
+        assert!(plane.actors().is_empty());
+    }
+
+    /// Larger than axum's 2 MiB default, inside the submission's own limit.
+    #[tokio::test]
+    async fn a_body_over_axums_default_limit_is_accepted() {
+        let plane = stub_plane(coppice_state::StateMachine::default());
+        let jobs: Vec<_> = (0..100)
+            .map(|i| {
+                let mut job = job_json(QuotaEntityId::new());
+                job["metadata"] = serde_json::json!({ "pad": format!("{i}{}", "x".repeat(1000)) });
+                job["image"] = serde_json::json!("x".repeat(30_000));
+                job
+            })
+            .collect();
+        let body = serde_json::json!({ "jobs": jobs }).to_string();
+        assert!(body.len() > 2 * 1024 * 1024 && body.len() < MAX_SUBMISSION_BODY);
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json("/api/v1/jobs", &body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(plane.submission().jobs.len(), 100);
+    }
+
     // ---- Quota entity paths (ADR 0045) -------------------------------------
     //
     // Every surface that names an entity takes a ref — an id or a path. A
@@ -6508,10 +6664,16 @@ mod tests {
             .oneshot(post_json("/api/v1/jobs", &body))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
+        // The job's own outcome, in a 200 (ADR 0048): the 409 an unknown id
+        // earns at apply becomes that job's `REJECTED`.
+        assert_eq!(response.status(), StatusCode::OK);
         let body = body_json(response).await;
-        assert_eq!(body["code"], "REJECTED");
-        assert!(body["message"].as_str().unwrap().contains("org/team-c"));
+        assert_eq!(body["jobs"][0]["status"], "refused");
+        assert_eq!(body["jobs"][0]["code"], "REJECTED");
+        assert!(body["jobs"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("org/team-c"));
         assert_eq!(
             plane.actors().len(),
             1,

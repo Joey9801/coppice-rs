@@ -31,7 +31,7 @@ this crate is that API in Rust.
 
 | Area | Methods |
 | --- | --- |
-| Jobs | `submit_job`, `job`, `list_jobs`, `abort_job`, `job_timeline`, `replace_job_metadata`, `update_job_metadata` |
+| Jobs | `submit_jobs`, `submit_job`, `submit_jobs_in_chunks`, `job`, `list_jobs`, `abort_job`, `job_timeline`, `replace_job_metadata`, `update_job_metadata` |
 | Output and usage | `job_logs`, `follow_job_logs`, `job_usage` |
 | Events | `watch_jobs`, `watch_job_events`, `subscribe_job_events` |
 | Nodes | `list_nodes`, `node`, `node_utilization`, `drain_node`, `undrain_node`, `remove_node` |
@@ -71,7 +71,7 @@ You need a cluster to talk to. The quickest is `coppice dev` from the
 runs a single-node cluster on `http://127.0.0.1:7070` with authentication off.
 
 ```rust,no_run
-use coppice_client::{Client, FollowOptions, JobId, ReadOptions, Resources, SubmitJobRequest};
+use coppice_client::{Client, FollowOptions, JobId, JobSubmission, ReadOptions, Resources};
 
 #[tokio::main]
 async fn main() -> coppice_client::Result<()> {
@@ -81,26 +81,26 @@ async fn main() -> coppice_client::Result<()> {
 
     // Name the quota entity to charge by its path — an id works
     // too, but a path is what a person actually thinks in. The job id is
-    // minted here and is the submission's idempotency identity: resend it
+    // minted here and is the job's idempotency identity: resend it
     // verbatim on a retry.
-    let request = SubmitJobRequest::new(
+    let job = JobSubmission::new(
         JobId::new(),
         "alpine:3",
         ["sh", "-c", "echo hello && sleep 5"],
         Resources::new(1_000, 512 * 1024 * 1024, 0),
         "acme/eng".parse::<coppice_client::QuotaEntityRef>().expect("a valid path"),
     );
-    let submitted = client.submit_job(&request).await?;
+    let submitted = client.submit_job(&job).await?;
 
     // Read your own write: pair the write's log index with the next read.
-    let job = client
+    let detail = client
         .with_read_options(ReadOptions::at_least(submitted.log_index))
-        .job(submitted.job)
+        .job(job.job)
         .await?;
-    println!("{} is {}", job.id, job.state);
+    println!("{} is {}", detail.id, detail.state);
 
     // Follow its output until it finishes.
-    let mut logs = client.follow_job_logs(submitted.job, FollowOptions::new());
+    let mut logs = client.follow_job_logs(job.job, FollowOptions::new());
     while let Some(page) = logs.next_page().await? {
         for entry in &page.entries {
             print!("{}", entry.text);
@@ -109,6 +109,62 @@ async fn main() -> coppice_client::Result<()> {
     Ok(())
 }
 ```
+
+## Many jobs at once
+
+`submit_jobs` sends up to 4,096 jobs (and at most 16 MiB of JSON) in one round
+trip. A submission is **not atomic**: the cluster judges each job on its own,
+and the answer carries one outcome per job, in request order. A refused job is
+an outcome, not an error, so an `Ok` does not mean everything was submitted.
+Each outcome's `status` is one of:
+
+- `submitted` — newly queued;
+- `already_submitted` — an identical earlier submission of this id committed;
+- `refused` — with a `code` and `message`; resending it unchanged is refused
+  again;
+- `unknown` — the server stopped partway (leader change or timeout), so the job
+  may or may not have committed; resend it.
+
+```rust,no_run
+# async fn go(client: &coppice_client::Client, jobs: Vec<coppice_client::JobSubmission>)
+#     -> coppice_client::Result<()> {
+use coppice_client::SubmitJobsRequest;
+
+let response = client.submit_jobs(&SubmitJobsRequest::new(jobs)).await?;
+for refused in response.refused() {
+    eprintln!(
+        "{} refused: {} ({})",
+        refused.job,
+        refused.message.as_deref().unwrap_or(""),
+        refused.code.as_ref().map(|c| c.to_string()).unwrap_or_default(),
+    );
+}
+println!("judged at log index {}", response.log_index);
+
+// Or fail unless every job is submitted:
+// let response = response.ensure_all_submitted()?;
+# Ok(()) }
+```
+
+`SubmitJobsResponse::all_submitted()` says whether every job is submitted (newly
+or already), `unknown()` iterates the unresolved ones, `ids()` the ids, and
+`ensure_all_submitted()` turns any refused or unknown job into an
+`Error::SubmissionIncomplete`. A job id appearing twice in one request is
+rejected locally, before anything is sent.
+
+Whole-request problems (malformed body, an empty list, more than 4,096 jobs or
+16 MiB, not the leader, unavailable) are errors as usual.
+
+For more jobs than one submission may carry, `submit_jobs_in_chunks` splits them
+into consecutive submissions that each fit (see `submission_chunks`). Each chunk
+is its own non-atomic submission, so refusals are outcomes in the per-chunk
+responses it returns. If a chunk fails as a whole, `ChunkedSubmitError` says
+which chunks were answered and which job range was not.
+
+Resending is always safe, since every job's id is its idempotency key: after a
+timeout, a lost connection, a leader change, or any `unknown` outcome, send the
+whole set again. Jobs that already committed come back `already_submitted`, and
+refused ones are refused again.
 
 ## Preemption
 
@@ -121,9 +177,9 @@ early by the platform like this are given a free retry.
 ```rust,no_run
 use std::time::Duration;
 
-use coppice_client::{NoticeSignal, PreemptionRequest, SubmitJobRequest};
+use coppice_client::{JobSubmission, NoticeSignal, PreemptionRequest};
 
-# fn go(request: SubmitJobRequest) -> SubmitJobRequest {
+# fn go(request: JobSubmission) -> JobSubmission {
 request.with_preemption(
     PreemptionRequest::new(true)
         // Whole seconds, within the cluster's notice floor..=cap; absent is
@@ -236,8 +292,8 @@ Every call returns `coppice_client::Result`. An `Error` carries the server's
 - `leader_hint()` gives the address to retry against after `NOT_LEADER`.
 - `is_not_found()` and `is_auth()` cover the other two common branches.
 
-Submission is idempotent on the `JobId` you mint, so retrying a `submit_job`
-that failed with a retryable error is safe as long as you resend the same id.
+Submission is idempotent on each `JobId` you mint, so retrying a submission
+that failed with a retryable error is safe as long as you resend the same ids.
 Mint ids with `JobId::new()`: the server only admits a new submission whose
 id is a UUIDv7 minted at most 24 hours before (or 5 minutes after, by the
 server's clock) the request gets through. Retries of a submission that already

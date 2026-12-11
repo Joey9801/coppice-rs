@@ -316,14 +316,30 @@ async fn await_phase(client: &reqwest::Client, base: &str, phase: &str) {
 
 /// A submission body charging `entity`, with a fresh client-minted id.
 fn submit_body(job: JobId, entity: QuotaEntityId) -> Value {
-    json!({
+    // A one-job submission (ADR 0048).
+    json!({ "jobs": [{
         "job": job.to_string(),
         "image": "busybox",
         "command": ["true"],
         "requests": { "cpu_millis": 100, "memory_bytes": 1_048_576u64, "disk_bytes": 0 },
         "priority": 0,
         "quota_entity": entity.to_string(),
-    })
+    }] })
+}
+
+/// The status a one-job submission's answer amounts to (ADR 0048).
+///
+/// A submission is answered 200 whatever becomes of its job: a job refused for
+/// want of authority is that job's `PERMISSION_DENIED` outcome, not a 403.
+/// Read back as the 403 a whole request refused the same way carries, so the
+/// authorization cases keep one vocabulary across every verb.
+fn submit_status(status: u16, body: &Value) -> u16 {
+    let job = &body["jobs"][0];
+    if status == 200 && job["status"] == "refused" && job["code"] == "PERMISSION_DENIED" {
+        403
+    } else {
+        status
+    }
 }
 
 /// A quota-entity upsert body. `name` may be a case label like
@@ -507,12 +523,13 @@ async fn missing_expired_and_forged_tokens_are_refused_on_reads_and_writes() {
     )
     .await;
     assert_eq!(
-        status, 403,
+        submit_status(status, &body),
+        403,
         "a valid token with no binding is refused for *authorization*, not \
          authentication — which is what makes the 401s above evidence about \
          the credential: {body}"
     );
-    assert_eq!(body["code"], "PERMISSION_DENIED", "{body}");
+    assert_eq!(body["jobs"][0]["code"], "PERMISSION_DENIED", "{body}");
 
     cluster.shutdown().await;
 }
@@ -1052,14 +1069,15 @@ async fn role_and_verb_bindings_are_enforced_for_groups_principals_and_scopes() 
     for case in &cases {
         let (status, body) = match &case.call {
             Call::Submit(job, entity) => {
-                send(
+                let (status, body) = send(
                     cluster
                         .anon
                         .post(cluster.url("/api/v1/jobs"))
                         .bearer_auth(&case.token)
                         .json(&submit_body(*job, *entity)),
                 )
-                .await
+                .await;
+                (submit_status(status, &body), body)
             }
             Call::Abort(job) => {
                 send(
@@ -1634,7 +1652,8 @@ async fn the_documented_sso_example_boots_and_serves_an_authenticated_submit() {
         "the documented example config validates a real token and authorizes \
          a real submission: {body}"
     );
-    assert_eq!(body["job"], job.to_string(), "{body}");
+    assert_eq!(body["jobs"][0]["job"], job.to_string(), "{body}");
+    assert_eq!(body["jobs"][0]["status"], "submitted", "{body}");
 
     // And it is really enforcing, not merely accepting: the same token is
     // refused the admin verb.

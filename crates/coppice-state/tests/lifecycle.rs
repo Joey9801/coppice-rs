@@ -1663,9 +1663,7 @@ fn charges_propagate_to_ancestors() {
     let mut sm = setup();
     apply_ok(&mut sm, configure_entity_cmd(qid(2), Some(ROOT)));
     let mut cmd = submit_cmd(jid(1), cpu(4_000), Some(3_600), RetryPolicy::default());
-    if let Command::SubmitJob(ref mut s) = cmd {
-        s.job.quota_entity = qid(2);
-    }
+    job_mut(&mut cmd).quota_entity = qid(2);
     apply_ok(&mut sm, cmd);
     apply_ok(
         &mut sm,
@@ -1757,13 +1755,9 @@ fn stale_and_duplicate_reports_reject_monotonically() {
 
 /// `submit_cmd` with the command's `submitted_at` moved to `at`.
 fn submit_at(job: JobId, at: coppice_core::time::Timestamp) -> Command {
-    match submit_cmd(job, cpu(1_000), None, RetryPolicy::default()) {
-        Command::SubmitJob(mut c) => {
-            c.submitted_at = at;
-            Command::SubmitJob(c)
-        }
-        other => other,
-    }
+    let mut cmd = submit_cmd(job, cpu(1_000), None, RetryPolicy::default());
+    submit_mut(&mut cmd).submitted_at = at;
+    cmd
 }
 
 /// ADR 0026 as amended: a fresh submission's id must be a UUIDv7 minted
@@ -1781,7 +1775,7 @@ fn a_fresh_submission_requires_a_v7_id_inside_the_window() {
     for raw in [uuid::Uuid::new_v4(), uuid::Uuid::from_u128(7)] {
         let id = JobId(raw);
         assert_eq!(
-            sm.apply(&submit_at(id, now)),
+            apply_job(&mut sm, &submit_at(id, now)),
             Err(RejectionReason::InvalidJobId(JobIdError::NotV7 { id }))
         );
     }
@@ -1789,7 +1783,7 @@ fn a_fresh_submission_requires_a_v7_id_inside_the_window() {
     // Minted too long before the submission reached the leader.
     let old = JobId::v7_at(now.saturating_sub(JOB_ID_MAX_AGE + past_the_edge), 1);
     assert_eq!(
-        sm.apply(&submit_at(old, now)),
+        apply_job(&mut sm, &submit_at(old, now)),
         Err(RejectionReason::InvalidJobId(JobIdError::TooOld {
             id: old,
             age: JOB_ID_MAX_AGE + past_the_edge,
@@ -1799,7 +1793,7 @@ fn a_fresh_submission_requires_a_v7_id_inside_the_window() {
     // Minted too far in the future.
     let ahead = JobId::v7_at(now.saturating_add(JOB_ID_MAX_AHEAD + past_the_edge), 2);
     assert_eq!(
-        sm.apply(&submit_at(ahead, now)),
+        apply_job(&mut sm, &submit_at(ahead, now)),
         Err(RejectionReason::InvalidJobId(JobIdError::TooFarAhead {
             id: ahead,
             ahead: JOB_ID_MAX_AHEAD + past_the_edge,
@@ -1827,7 +1821,7 @@ fn a_retry_of_a_committed_submission_is_exempt_from_the_window() {
     let applied = sm
         .apply(&submit_at(jid(1), much_later))
         .expect("an identical retry is an accepted no-op whatever the id's age");
-    assert_eq!(applied, Applied::default());
+    assert_eq!(applied, already_submitted());
     assert_eq!(
         sm.jobs[&jid(1)].submitted_at,
         base_ts(),
@@ -1844,21 +1838,17 @@ fn submit_validates_identity_and_entity() {
     );
     // Same client-minted id, different spec: a distinct intent, rejected.
     assert_eq!(
-        sm.apply(&submit_cmd(
-            jid(1),
-            cpu(2_000),
-            None,
-            RetryPolicy::default()
-        ))
+        apply_job(
+            &mut sm,
+            &submit_cmd(jid(1), cpu(2_000), None, RetryPolicy::default())
+        )
         .unwrap_err(),
         RejectionReason::SubmitSpecMismatch(jid(1))
     );
     let mut cmd = submit_cmd(jid(2), cpu(1_000), None, RetryPolicy::default());
-    if let Command::SubmitJob(ref mut s) = cmd {
-        s.job.quota_entity = qid(404);
-    }
+    job_mut(&mut cmd).quota_entity = qid(404);
     assert_eq!(
-        sm.apply(&cmd).unwrap_err(),
+        apply_job(&mut sm, &cmd).unwrap_err(),
         RejectionReason::UnknownQuotaEntity(qid(404))
     );
 }
@@ -1883,9 +1873,7 @@ fn identical_resubmission_is_an_accepted_no_op() {
     // A different `submitted_at` (a retry re-stamps it) and multiplier are
     // not identity: the original commit's values stay authoritative.
     let mut restamped = cmd.clone();
-    if let Command::SubmitJob(ref mut s) = restamped {
-        s.submitted_at += Duration::from_secs(1);
-    }
+    submit_mut(&mut restamped).submitted_at += Duration::from_secs(1);
     apply_ok(&mut sm, restamped);
     expected.version += 1;
     assert_eq!(sm, expected);
@@ -2717,9 +2705,7 @@ fn submit_job_rechecks_metadata_limits_and_counts_metadata_in_its_identity() {
     let mut sm = setup();
     let with_metadata = |map: JobMetadata| {
         let mut cmd = submit_cmd(jid(1), cpu(1_000), None, RetryPolicy::default());
-        if let Command::SubmitJob(c) = &mut cmd {
-            c.job.metadata = map;
-        }
+        job_mut(&mut cmd).metadata = map;
         cmd
     };
 
@@ -2728,8 +2714,7 @@ fn submit_job_rechecks_metadata_limits_and_counts_metadata_in_its_identity() {
     // oversized map.
     let mut huge = JobMetadata::new();
     huge.insert("huge".into(), str_val(&"x".repeat(MAX_VALUE_BYTES + 1)));
-    let reason = sm
-        .apply(&with_metadata(huge))
+    let reason = apply_job(&mut sm, &with_metadata(huge))
         .expect_err("submission breaks the per-value size limit");
     assert!(
         matches!(reason, RejectionReason::InvalidJobMetadata(_)),
@@ -2747,8 +2732,7 @@ fn submit_job_rechecks_metadata_limits_and_counts_metadata_in_its_identity() {
     let mut renamed = JobMetadata::new();
     renamed.insert("name".into(), str_val("adhoc"));
     assert_eq!(
-        sm.apply(&with_metadata(renamed))
-            .expect_err("a different map"),
+        apply_job(&mut sm, &with_metadata(renamed)).expect_err("a different map"),
         RejectionReason::SubmitSpecMismatch(jid(1))
     );
     assert_eq!(sm.jobs[&jid(1)].spec.metadata, named);
@@ -2765,9 +2749,8 @@ fn submit_job_rechecks_env_limits_and_counts_env_in_its_identity() {
     // what replicated state can hold, whatever the proposer sent.
     let mut huge = JobEnv::new();
     huge.insert("HUGE".into(), "x".repeat(ENV_MAX_VALUE_BYTES + 1));
-    let reason = sm
-        .apply(&with_env(huge))
-        .expect_err("value breaks the per-value size limit");
+    let reason =
+        apply_job(&mut sm, &with_env(huge)).expect_err("value breaks the per-value size limit");
     assert!(
         matches!(reason, RejectionReason::InvalidJobEnv(_)),
         "{reason:?}"
@@ -2779,8 +2762,7 @@ fn submit_job_rechecks_env_limits_and_counts_env_in_its_identity() {
     bad_name.insert("1BAD".into(), "x".into());
     assert!(
         matches!(
-            sm.apply(&with_env(bad_name))
-                .expect_err("a non-portable name"),
+            apply_job(&mut sm, &with_env(bad_name)).expect_err("a non-portable name"),
             RejectionReason::InvalidJobEnv(_)
         ),
         "a name that is not a portable name must be refused"
@@ -2792,8 +2774,7 @@ fn submit_job_rechecks_env_limits_and_counts_env_in_its_identity() {
         .collect();
     assert!(
         matches!(
-            sm.apply(&with_env(too_many))
-                .expect_err("over the variable count"),
+            apply_job(&mut sm, &with_env(too_many)).expect_err("over the variable count"),
             RejectionReason::InvalidJobEnv(_)
         ),
         "a map over the variable-count limit must be refused"
@@ -2810,8 +2791,7 @@ fn submit_job_rechecks_env_limits_and_counts_env_in_its_identity() {
     let mut changed = JobEnv::new();
     changed.insert("RUST_LOG".into(), "debug".into());
     assert_eq!(
-        sm.apply(&with_env(changed))
-            .expect_err("a different overlay"),
+        apply_job(&mut sm, &with_env(changed)).expect_err("a different overlay"),
         RejectionReason::SubmitSpecMismatch(jid(1))
     );
     assert_eq!(sm.jobs[&jid(1)].spec.env, original);

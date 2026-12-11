@@ -2,7 +2,8 @@
 //!
 //! Every failure leaving the HTTP layer is `application/json`
 //! `{ "code": "...", "message": "..." }` with a fixed code → status
-//! mapping. `code` is a closed vocabulary: clients switch on it, so a new
+//! mapping. A refused job of a submission (ADR 0048) is not an error at all:
+//! it is that job's outcome in a 200, carrying the code this mapping gives. `code` is a closed vocabulary: clients switch on it, so a new
 //! variant is a contract change, not a refactor.
 
 use axum::http::StatusCode;
@@ -10,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
 
-use crate::{ApiError, RejectionKind};
+use crate::{ApiError, ItemFault, RejectionKind};
 
 use super::COPPICE_LEADER;
 
@@ -224,6 +225,15 @@ impl From<ApiError> for HttpError {
                 HttpError::new(rejection_code(RejectionKind::UnknownQuotaEntity), m)
             }
         }
+    }
+}
+
+/// The code one refused job of a submission carries in its outcome
+/// (ADR 0048): the code a whole request refused the same way would carry.
+pub(crate) fn item_code(fault: ItemFault) -> ErrorCode {
+    match fault {
+        ItemFault::Invalid => ErrorCode::InvalidArgument,
+        ItemFault::Rejected(kind) => rejection_code(kind),
     }
 }
 

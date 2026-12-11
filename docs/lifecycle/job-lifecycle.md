@@ -25,7 +25,7 @@ reports safe to ignore.
 
 | From | To | Owner (who commits) | Trigger |
 | --- | --- | --- | --- |
-| — | Submitted | Coordinator apply of `SubmitJob` | API validated, leader proposed |
+| — | Submitted | Coordinator apply of `SubmitJobs` | API validated, leader proposed |
 | Submitted | Accepted | Coordinator apply | Admission checks pass (synchronous in v1) |
 | Accepted | Queued | Coordinator apply | Enqueued under its quota entity |
 | Queued | Attempting(id) | Coordinator apply of `CommitPlacements` | Attempt + allocation(s) committed, possibly accruing |

@@ -1858,11 +1858,11 @@ impl coppice_api::ControlPlane for NoopPlane {
         Err(unattached())
     }
 
-    async fn submit_job(
+    async fn submit_jobs(
         &self,
-        _req: coppice_api::http::dto::SubmitJobRequest,
+        _req: coppice_api::http::dto::SubmitJobsRequest,
         _actor: coppice_state::Actor,
-    ) -> Result<coppice_api::http::dto::SubmitJobResponse, coppice_api::ApiError> {
+    ) -> Result<coppice_api::http::dto::SubmitJobsResponse, coppice_api::ApiError> {
         Err(unattached())
     }
 

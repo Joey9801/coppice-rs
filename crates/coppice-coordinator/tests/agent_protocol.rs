@@ -44,7 +44,9 @@ use coppice_core::time::Timestamp;
 use coppice_discovery::SeedConfig;
 use coppice_net::session::{AgentService, Server as AgentServiceServer};
 use coppice_proto::pb::agent::v1 as pb;
-use coppice_state::command::{AbortJob, ConfigureQuotaEntity, DeclareNodeLost, SubmitJob};
+use coppice_state::command::{
+    AbortJob, ConfigureQuotaEntity, DeclareNodeLost, JobSubmission, SubmitJobs,
+};
 use coppice_state::Command;
 
 use common::{free_port, poll, Ca, RunningCoordinator};
@@ -337,35 +339,37 @@ async fn submit_job(
 ) {
     let applied = coord
         .consensus()
-        .propose(Command::SubmitJob(SubmitJob {
-            job: Job {
-                id: job,
-                image: "registry/img:latest".into(),
-                command: vec!["run".into()],
-                entrypoint: None,
-                env: Default::default(),
-                requests: requested(),
-                priority: PriorityClass(0),
-                max_runtime: None,
-                quota_entity: entity,
-                retry: RetryPolicy {
-                    max_retries,
-                    retry_user_errors: false,
+        .propose(Command::SubmitJobs(SubmitJobs {
+            jobs: vec![JobSubmission {
+                job: Job {
+                    id: job,
+                    image: "registry/img:latest".into(),
+                    command: vec!["run".into()],
+                    entrypoint: None,
+                    env: Default::default(),
+                    requests: requested(),
+                    priority: PriorityClass(0),
+                    max_runtime: None,
+                    quota_entity: entity,
+                    retry: RetryPolicy {
+                        max_retries,
+                        retry_user_errors: false,
+                    },
+                    abort_requested: None,
+                    submitted_by: None,
+                    metadata: Default::default(),
+                    preemption: Default::default(),
                 },
-                abort_requested: None,
-                submitted_by: None,
-                metadata: Default::default(),
-                preemption: Default::default(),
-            },
-            multiplier: PriorityMultiplier::ONE,
+                multiplier: PriorityMultiplier::ONE,
+            }],
             submitted_at: Timestamp::now(),
             actor: None,
         }))
         .await
-        .expect("propose SubmitJob");
+        .expect("propose SubmitJobs");
     assert!(
         applied.outcome.is_ok(),
-        "SubmitJob rejected: {:?}",
+        "SubmitJobs rejected: {:?}",
         applied.outcome
     );
 }
@@ -1856,33 +1860,35 @@ async fn run_bounded_to_running(max_runtime: coppice_core::time::Duration) -> Bo
     let job = JobId::new();
     let applied = coord
         .consensus()
-        .propose(Command::SubmitJob(SubmitJob {
-            job: Job {
-                id: job,
-                image: "registry/img:latest".into(),
-                command: vec!["run".into()],
-                entrypoint: None,
-                env: Default::default(),
-                requests: requested(),
-                priority: PriorityClass(0),
-                max_runtime: Some(max_runtime),
-                quota_entity: entity,
-                retry: RetryPolicy {
-                    max_retries: 0,
-                    retry_user_errors: false,
+        .propose(Command::SubmitJobs(SubmitJobs {
+            jobs: vec![JobSubmission {
+                job: Job {
+                    id: job,
+                    image: "registry/img:latest".into(),
+                    command: vec!["run".into()],
+                    entrypoint: None,
+                    env: Default::default(),
+                    requests: requested(),
+                    priority: PriorityClass(0),
+                    max_runtime: Some(max_runtime),
+                    quota_entity: entity,
+                    retry: RetryPolicy {
+                        max_retries: 0,
+                        retry_user_errors: false,
+                    },
+                    abort_requested: None,
+                    submitted_by: None,
+                    metadata: Default::default(),
+                    preemption: Default::default(),
                 },
-                abort_requested: None,
-                submitted_by: None,
-                metadata: Default::default(),
-                preemption: Default::default(),
-            },
-            multiplier: PriorityMultiplier::ONE,
+                multiplier: PriorityMultiplier::ONE,
+            }],
             submitted_at: Timestamp::now(),
             actor: None,
         }))
         .await
-        .expect("propose SubmitJob");
-    assert!(applied.outcome.is_ok(), "SubmitJob rejected");
+        .expect("propose SubmitJobs");
+    assert!(applied.outcome.is_ok(), "SubmitJobs rejected");
     poll(DEADLINE, "attempt Running", || {
         let views = views.clone();
         async move {
@@ -2174,32 +2180,34 @@ async fn submit_classed(
 ) {
     let applied = coord
         .consensus()
-        .propose(Command::SubmitJob(SubmitJob {
-            job: Job {
-                id: job,
-                image: "registry/img:latest".into(),
-                command: vec!["run".into()],
-                entrypoint: None,
-                env: Default::default(),
-                requests,
-                priority: PriorityClass(priority),
-                max_runtime: None,
-                quota_entity: entity,
-                retry: RetryPolicy::default(),
-                abort_requested: None,
-                submitted_by: None,
-                metadata: Default::default(),
-                preemption,
-            },
-            multiplier,
+        .propose(Command::SubmitJobs(SubmitJobs {
+            jobs: vec![JobSubmission {
+                job: Job {
+                    id: job,
+                    image: "registry/img:latest".into(),
+                    command: vec!["run".into()],
+                    entrypoint: None,
+                    env: Default::default(),
+                    requests,
+                    priority: PriorityClass(priority),
+                    max_runtime: None,
+                    quota_entity: entity,
+                    retry: RetryPolicy::default(),
+                    abort_requested: None,
+                    submitted_by: None,
+                    metadata: Default::default(),
+                    preemption,
+                },
+                multiplier,
+            }],
             submitted_at: Timestamp::now(),
             actor: None,
         }))
         .await
-        .expect("propose SubmitJob");
+        .expect("propose SubmitJobs");
     assert!(
         applied.outcome.is_ok(),
-        "SubmitJob rejected: {:?}",
+        "SubmitJobs rejected: {:?}",
         applied.outcome
     );
 }

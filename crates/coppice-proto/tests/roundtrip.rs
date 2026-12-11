@@ -124,9 +124,11 @@ fn every_command() -> Vec<Command> {
     let alloc = AllocationId(Uuid::from_u128(3));
     let node = NodeId(Uuid::from_u128(4));
     vec![
-        Command::SubmitJob(SubmitJob {
-            job: job(1),
-            multiplier: PriorityMultiplier::from_integer(3),
+        Command::SubmitJobs(SubmitJobs {
+            jobs: vec![JobSubmission {
+                job: job(1),
+                multiplier: PriorityMultiplier::from_integer(3),
+            }],
             submitted_at: ts(),
             actor: Some(grouped_actor()),
         }),
@@ -547,11 +549,29 @@ fn abort_requests_roundtrip_inside_job_specs() {
         reason: None,
         requested_at: ts() + Duration::from_micros(5),
     });
-    let submit = Command::SubmitJob(SubmitJob {
-        job: spec,
-        multiplier: PriorityMultiplier::ONE,
+    let submit = Command::SubmitJobs(SubmitJobs {
+        jobs: vec![JobSubmission {
+            job: spec,
+            multiplier: PriorityMultiplier::ONE,
+        }],
         submitted_at: ts(),
         actor: None,
+    });
+    let (_, back) = command_from_pb(command_to_pb(&submit, 1)).unwrap();
+    assert_eq!(back, submit);
+}
+
+#[test]
+fn multi_job_submissions_roundtrip_in_order() {
+    let submit = Command::SubmitJobs(SubmitJobs {
+        jobs: (1..=3)
+            .map(|n| JobSubmission {
+                job: job(n),
+                multiplier: PriorityMultiplier::from_integer(n as u32),
+            })
+            .collect(),
+        submitted_at: ts(),
+        actor: Some(grouped_actor()),
     });
     let (_, back) = command_from_pb(command_to_pb(&submit, 1)).unwrap();
     assert_eq!(back, submit);
@@ -562,9 +582,11 @@ fn absent_entrypoints_roundtrip_inside_job_specs() {
     // `job()` covers the Some side; None must also survive, distinct from it.
     let mut spec = job(1);
     spec.entrypoint = None;
-    let submit = Command::SubmitJob(SubmitJob {
-        job: spec,
-        multiplier: PriorityMultiplier::ONE,
+    let submit = Command::SubmitJobs(SubmitJobs {
+        jobs: vec![JobSubmission {
+            job: spec,
+            multiplier: PriorityMultiplier::ONE,
+        }],
         submitted_at: ts(),
         actor: None,
     });
@@ -1009,9 +1031,11 @@ fn absent_submitted_by_roundtrips_inside_job_specs() {
     // submitter identity at all.
     let mut spec = job(1);
     spec.submitted_by = None;
-    let submit = Command::SubmitJob(SubmitJob {
-        job: spec,
-        multiplier: PriorityMultiplier::ONE,
+    let submit = Command::SubmitJobs(SubmitJobs {
+        jobs: vec![JobSubmission {
+            job: spec,
+            multiplier: PriorityMultiplier::ONE,
+        }],
         submitted_at: ts(),
         actor: None,
     });

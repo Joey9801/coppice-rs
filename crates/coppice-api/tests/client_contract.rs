@@ -408,8 +408,13 @@ fn job_read_models_round_trip_through_the_client() {
     };
     round_trip::<dto::JobDetail, client::JobDetail>(&detail);
 
-    round_trip::<dto::SubmitJobResponse, client::SubmitJobResponse>(&dto::SubmitJobResponse {
-        job: jid(1),
+    round_trip::<dto::SubmitJobsResponse, client::SubmitJobsResponse>(&dto::SubmitJobsResponse {
+        jobs: vec![
+            dto::JobOutcome::submitted(jid(1)),
+            dto::JobOutcome::already_submitted(jid(2)),
+            dto::JobOutcome::refused(jid(3), coppice_api::ItemFault::Invalid, "missing command"),
+            dto::JobOutcome::unknown(jid(4), "leader lost"),
+        ],
         log_index: 42,
     });
     round_trip::<dto::AbortJobResponse, client::AbortJobResponse>(&dto::AbortJobResponse {});
@@ -1175,7 +1180,7 @@ where
 fn submit_job_request_decodes_into_the_server_type() {
     let job = client::JobId::new();
     let entity = client::QuotaEntityId::new();
-    let full = client::SubmitJobRequest::new(
+    let full = client::JobSubmission::new(
         job,
         "ubuntu:22.04",
         ["sleep", "60"],
@@ -1200,9 +1205,9 @@ fn submit_job_request_decodes_into_the_server_type() {
             .with_notice_signal(client::NoticeSignal::Sigusr2),
     );
     assert!(full.validate().is_ok());
-    request_round_trip::<client::SubmitJobRequest, dto::SubmitJobRequest>(&full);
+    request_round_trip::<client::JobSubmission, dto::JobSubmission>(&full);
 
-    let minimal = client::SubmitJobRequest::new(
+    let minimal = client::JobSubmission::new(
         client::JobId::new(),
         "alpine",
         ["true"],
@@ -1210,12 +1215,12 @@ fn submit_job_request_decodes_into_the_server_type() {
         client::QuotaEntityId::new(),
     );
     assert!(minimal.validate().is_ok());
-    request_round_trip::<client::SubmitJobRequest, dto::SubmitJobRequest>(&minimal);
+    request_round_trip::<client::JobSubmission, dto::JobSubmission>(&minimal);
 
     // The quota entity may be named by path instead of id (ADR 0045); both
     // shapes decode into the same server type and reserialize identically.
     let by_path: client::QuotaEntityPath = "acme/eng/platform".parse().unwrap();
-    let path_addressed = client::SubmitJobRequest::new(
+    let path_addressed = client::JobSubmission::new(
         client::JobId::new(),
         "alpine",
         ["true"],
@@ -1223,11 +1228,11 @@ fn submit_job_request_decodes_into_the_server_type() {
         by_path,
     );
     assert!(path_addressed.validate().is_ok());
-    request_round_trip::<client::SubmitJobRequest, dto::SubmitJobRequest>(&path_addressed);
+    request_round_trip::<client::JobSubmission, dto::JobSubmission>(&path_addressed);
 
     // A table that only sets `preemptible` leaves notice and signal to the
     // server's defaults on both sides.
-    let defaults_table = client::SubmitJobRequest::new(
+    let defaults_table = client::JobSubmission::new(
         client::JobId::new(),
         "alpine",
         ["true"],
@@ -1235,7 +1240,13 @@ fn submit_job_request_decodes_into_the_server_type() {
         client::QuotaEntityId::new(),
     )
     .with_preemption(client::PreemptionRequest::new(true));
-    request_round_trip::<client::SubmitJobRequest, dto::SubmitJobRequest>(&defaults_table);
+    request_round_trip::<client::JobSubmission, dto::JobSubmission>(&defaults_table);
+
+    // And the submission that carries them: a list of jobs, in order.
+    let submission =
+        client::SubmitJobsRequest::new([full, minimal, path_addressed, defaults_table]);
+    assert!(submission.validate().is_ok());
+    request_round_trip::<client::SubmitJobsRequest, dto::SubmitJobsRequest>(&submission);
 }
 
 /// The notice signal is a closed set on the wire: the client's typed enum

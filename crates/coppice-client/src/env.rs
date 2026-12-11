@@ -111,7 +111,7 @@ impl JobEnv {
     ///
     /// The whole-map limits (variable count and total size) are *not* checked
     /// here — that is [`validate`](Self::validate)'s job, which
-    /// [`SubmitJobRequest::validate`](crate::SubmitJobRequest::validate) runs
+    /// [`JobSubmission::validate`](crate::JobSubmission::validate) runs
     /// before a request is sent.
     pub fn insert(
         &mut self,

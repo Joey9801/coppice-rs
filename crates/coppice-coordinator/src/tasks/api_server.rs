@@ -27,14 +27,15 @@ use tokio::sync::watch;
 
 use coppice_api::http::dto::{
     AbortJobRequest, ConfigureQuotaEntityRequest, ConfigureQuotaEntityResponse, EvictNodeRequest,
-    PreemptionRequest, SetNodeDrainRequest, SubmitJobRequest, SubmitJobResponse,
-    UpdateAuthorizationRequest, UpdateAuthorizationResponse, UpdateJobMetadataResponse,
+    JobOutcome, JobSubmission, PreemptionRequest, SetNodeDrainRequest, SubmitJobsRequest,
+    SubmitJobsResponse, UpdateAuthorizationRequest, UpdateAuthorizationResponse,
+    UpdateJobMetadataResponse,
 };
 use coppice_api::{
     ApiError, ClusterUsage, Consistency, ControlPlane, CoordinatorMemberSummary,
-    CoordinatorSummary, JobTimelineWindow, LogFetchError, LogFetchOutcome, LogFetchRequest,
-    MetricsFetchError, MetricsFetchOutcome, MetricsFetchRequest, QueueWindow, ReadOptions,
-    ReadView, StampedEvent, UpdateJobMetadataCall, UsageSnapshot,
+    CoordinatorSummary, ItemFault, JobTimelineWindow, LogFetchError, LogFetchOutcome,
+    LogFetchRequest, MetricsFetchError, MetricsFetchOutcome, MetricsFetchRequest, QueueWindow,
+    ReadOptions, ReadView, RejectionKind, StampedEvent, UpdateJobMetadataCall, UsageSnapshot,
 };
 use coppice_consensus::{
     Applied, Consensus, ConsensusError, CoordinatorId, NodeHandle, Role, StateView, StateViews,
@@ -42,17 +43,20 @@ use coppice_consensus::{
 use coppice_core::entity_ref::QuotaEntityRef;
 use coppice_core::id::{ClusterId, JobId, NodeId, QuotaEntityId};
 
+use crate::limits::MAX_SUBMISSION_COMMAND_BYTES;
 use crate::tasks::node_client::NodeClient;
-use coppice_core::job::Job;
+use coppice_core::job::{Job, MAX_JOBS_PER_COMMAND, MAX_JOBS_PER_SUBMISSION};
 use coppice_core::node::Drain;
 use coppice_core::preemption::{NoticeSignal, PreemptionSpec};
 use coppice_core::quota::{CostUnits, PriorityClass, PriorityMultiplier};
 use coppice_core::time::{Duration, Timestamp};
 use coppice_state::command::{
-    AbortJob, ConfigureQuotaEntity, EvictNodes, JobMetadataUpdate, SetNodeDrain, SubmitJob,
-    UpdateAuthorization, UpdateJobMetadata,
+    AbortJob, ConfigureQuotaEntity, EvictNodes, JobMetadataUpdate,
+    JobSubmission as JobSubmissionCommand, SetNodeDrain, SubmitJobs, UpdateAuthorization,
+    UpdateJobMetadata,
 };
 use coppice_state::{Actor, Command};
+use prost::Message as _;
 
 use crate::tasks::event_fanout::{EventFilter, FanoutHandle};
 
@@ -85,12 +89,12 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// forwards — resolution reads replicated state, which ADR 0038 defers to the
 /// leader outright.
 pub trait LeaderWrites: Send + Sync + 'static {
-    fn submit_job<'a>(
+    fn submit_jobs<'a>(
         &'a self,
         leader: CoordinatorId,
-        req: &'a SubmitJobRequest,
+        req: &'a SubmitJobsRequest,
         actor: &'a Actor,
-    ) -> BoxFuture<'a, Result<SubmitJobResponse, ApiError>>;
+    ) -> BoxFuture<'a, Result<SubmitJobsResponse, ApiError>>;
 
     fn abort_job<'a>(
         &'a self,
@@ -351,214 +355,221 @@ fn preemption_shape(req: Option<&PreemptionRequest>) -> Result<PreemptionSpec, S
     })
 }
 
-/// Validate and propose one submission on this replica (ADR 0031's write
-/// class), with no forwarding of any kind.
-///
-/// The whole write path for a submission lives here, so the leader running a
-/// *forwarded* request runs exactly what it would have run for a direct one:
-/// the shape checks, the multiplier lookup against **this** replica's view,
-/// this replica's `submitted_at` stamp, and the propose. That is why
-/// forwarding carries the request and never a pre-built [`Command`]
-/// (ADR 0038).
-///
-/// The half of that which reads replicated state runs only on the leader: a
-/// replica that is not the leader stops at the shape checks and reports
-/// [`LocalWriteError::NotLeader`], so its own lagging view can never refuse a
-/// submission the leader would have accepted. The status watch screens for
-/// that cheaply, but it is a cached fact and cannot be trusted when it says
-/// "leader"; the terminal `Invalid` verdict is therefore only rendered behind
-/// a [`Consensus::read_index`] barrier, which is leader-only and so turns a
-/// stale "leader" into the forward it should have been.
-pub(crate) async fn submit_job_here<C: Consensus>(
-    consensus: &C,
-    views: &StateViews,
-    req: &SubmitJobRequest,
-    actor: &Actor,
-) -> Result<SubmitJobResponse, LocalWriteError> {
-    // The client-minted job id is the submission's idempotency identity
-    // (ADR 0026): a retry re-sends the same id, and apply resolves a
-    // repeat of an already-committed submission as an accepted no-op, so
-    // the retrying caller still lands in the `Ok` arm below with the
-    // original id.
-    //
-    // The DTO already carries typed ids and required fields; what's
-    // left to validate here are the rules serde can't express — the
-    // same ones the conversion boundary enforces on core.v1.Job: a
-    // command is required non-empty, and an entrypoint override, when
-    // present, is non-empty.
-    let invalid = |m: String| LocalWriteError::Api(ApiError::Invalid(m));
-    let job = req.job;
+/// One job of a submission after its shape checks: everything the command
+/// needs except what the leader's view resolves.
+struct ShapedJob<'a> {
+    req: &'a JobSubmission,
+    entrypoint: Option<Vec<String>>,
+    max_runtime: Option<Duration>,
+    preemption: PreemptionSpec,
+}
+
+/// The rules serde cannot express, checked on one job of a submission — the
+/// same ones the conversion boundary enforces on `core.v1.Job`, plus the
+/// ADR 0042 metadata and environment limits and the `[preemption]` table's
+/// shape. Reads only the request, so its verdict is the same on every
+/// replica, and a follower is entitled to reach it.
+fn shape_job(req: &JobSubmission) -> Result<ShapedJob<'_>, String> {
     // ADR 0026 as amended: the id must be a UUIDv7. A pure shape check — a
     // retry of a committed submission carries the same (v7) id, so it is
     // never refused here. Its *timestamp* is judged later, and only for an
     // id the state does not already hold.
-    job.check_version().map_err(|e| invalid(e.to_string()))?;
+    req.job.check_version().map_err(|e| e.to_string())?;
     if req.command.is_empty() {
-        return Err(invalid("missing command".into()));
+        return Err("missing command".into());
     }
     let entrypoint = match &req.entrypoint {
         None => None,
         Some(argv) if argv.is_empty() => {
-            return Err(invalid(
-                "entrypoint override must have at least one token".into(),
-            ));
+            return Err("entrypoint override must have at least one token".into());
         }
         Some(argv) => Some(argv.clone()),
     };
     let max_runtime = match req.max_runtime_seconds {
         None => None,
         Some(seconds) if seconds <= 0 => {
-            return Err(invalid("max_runtime_seconds must be positive".into()));
+            return Err("max_runtime_seconds must be positive".into());
         }
         Some(seconds) => match Duration::checked_from_secs(seconds) {
             Some(duration) => Some(duration),
             // Saturating here would accept the request and then run the
             // job to a wildly shorter limit than the one asked for.
             None => {
-                return Err(invalid(format!(
+                return Err(format!(
                     "max_runtime_seconds {seconds} is out of range (at most {})",
                     Duration::MAX.as_secs()
-                )));
+                ));
             }
         },
     };
     // ADR 0042's admission-side check: turns an oversized or malformed
     // metadata object into `Invalid` here rather than letting it reach
     // consensus and come back as the apply-side rejection. Apply re-checks
-    // the same limits regardless (see the comment on the `metadata` field
-    // below), so replicated state can never hold an oversized map whatever
-    // the proposer did — this is purely for the client's sake.
-    coppice_core::metadata::validate(&req.metadata).map_err(|e| invalid(e.to_string()))?;
-    let metadata = req.metadata.clone();
-    // Same admission-side shape check for the environment overlay
-    // (`coppice_core::env`): re-checked at apply regardless, so replicated
-    // state can never hold an oversized or malformed map whatever the
-    // proposer did.
-    coppice_core::env::validate(&req.env).map_err(|e| invalid(e.to_string()))?;
-    let env = req.env.clone();
+    // the same limits regardless, so replicated state can never hold an
+    // oversized map whatever the proposer did — this is purely for the
+    // client's sake. The same goes for the environment overlay.
+    coppice_core::metadata::validate(&req.metadata).map_err(|e| e.to_string())?;
+    coppice_core::env::validate(&req.env).map_err(|e| e.to_string())?;
     // ADR 0044 §1: the shape of the `[preemption]` table here; its notice
     // against the policy bounds below, on the leader's view.
-    let preemption = preemption_shape(req.preemption.as_ref()).map_err(invalid)?;
-
-    // Everything above this line is shape validation: it reads only the
-    // request, so its verdict is the same on every replica and a follower is
-    // entitled to reach it. Everything below reads *this replica's* applied
-    // state, and a follower's copy of that is by definition behind the
-    // leader's — so a follower must not render a verdict from it (ADR 0038).
-    //
-    // Concretely: a policy update that adds a priority class is committed on
-    // the leader before it applies here. A submission at that priority
-    // arriving in the gap would find no multiplier in this view and be
-    // refused as invalid — a lagging follower vetoing a write the leader
-    // would accept. So leadership is consulted first, and a replica that is
-    // not the leader hands the whole request over instead of judging it.
-    //
-    // The watch is the *cheap* half of that gate, and it is trustworthy in
-    // exactly one direction. "Follower"/"Unknown" is conclusive enough to act
-    // on: this replica is not going to be able to propose, so there is no
-    // point doing the work. "Leader" is not conclusive at all — a watch
-    // publishes a fact that was true when it was sampled, and leadership may
-    // already have moved. That is why the barrier below exists.
-    //
-    // The quota-entity path (ADR 0045) is the same kind of read: a follower
-    // that has not applied the create of `acme/eng` yet would refuse a
-    // submission naming it, so it forwards the path unresolved rather than
-    // resolving it here.
-    //
-    // `abort_job_here`, `update_job_metadata_here`, and a root
-    // `configure_quota_entity_here` validate nothing against the view — they
-    // build a command from the request and propose it — so their `NotLeader`
-    // already comes from the propose, which cannot be stale.
-    screen_leadership(consensus)?;
-
-    // The entity reference and the priority multiplier, both off the latest
-    // view (ADR 0019: apply never sees the raw `PriorityClass` in arithmetic,
-    // and ADR 0045: the command carries the id a path names). A hit is final
-    // and costs no round trip — the propose below is itself the leadership
-    // check, so a replica that has lost leadership fails there with
-    // `NotLeader` and the caller forwards. A *miss* is the one verdict that
-    // cannot be taken from a possibly-stale view, because both of its answers
-    // are terminal ("change your request"), so it is only rendered behind a
-    // read barrier: a path created, or a class added, just before this
-    // request is found there rather than refused.
-    //
-    // The preemption notice's bounds are policy too, and ride the same
-    // lookup: a refusal is terminal, so it waits for the barrier like the
-    // other two misses. It is enforced only for an id the view does not
-    // already hold: a retry of a committed submission (ADR 0026) was
-    // admitted under the bounds of its day, and must reach apply — which
-    // judges identity and re-checks authority — even if the policy has
-    // since moved its notice out of range. (A view that has not yet seen the
-    // original commit falls through to the barrier like any other miss.)
-    //
-    // The job id's admission window (ADR 0026 as amended) is the same kind
-    // of rule: it binds only a fresh submission, so it is judged only for an
-    // id the view does not hold, against the very `submitted_at` the command
-    // will carry — apply re-checks it against that stamp. A retry whose
-    // original commit this view has not applied yet falls through to the
-    // barrier and is found there.
-    let submitted_at = Timestamp::now();
-    let found = lookup_linearized(consensus, views, |view| {
-        let found = (
-            resolve_ref(view, &req.quota_entity)?,
-            multiplier_for(view, req.priority)?,
-        );
-        (view.state().jobs.contains_key(&job)
-            || (notice_fits(view, preemption.notice) && job.check_fresh(submitted_at).is_ok()))
-        .then_some(found)
+    let preemption = preemption_shape(req.preemption.as_ref())?;
+    Ok(ShapedJob {
+        req,
+        entrypoint,
+        max_runtime,
+        preemption,
     })
-    .await?;
-    let (quota_entity, multiplier) = match found {
-        Ok(found) => found,
-        // Authoritative now: at the linearized barrier this replica led, and
-        // the state held no such entity, or no such class. Either is a
-        // genuinely bad request — the entity first, as the 409 an unknown id
-        // earns at apply, then the class, as the 400 it always was, then a
-        // fresh job id outside its admission window (ADR 0026 as amended).
-        Err(view) => {
-            let id_error = job.check_fresh(submitted_at).err();
-            return Err(match resolve_ref(&view, &req.quota_entity) {
-                None => LocalWriteError::Api(ApiError::unknown_quota_entity(&req.quota_entity)),
-                Some(_) if multiplier_for(&view, req.priority).is_none() => invalid(format!(
-                    "no multiplier configured for priority {}",
-                    req.priority
-                )),
-                Some(_) if id_error.is_some() => {
-                    invalid(id_error.map(|e| e.to_string()).unwrap_or_default())
-                }
-                Some(_) => {
-                    let policy = &view.state().policy;
-                    let notice = preemption.notice.unwrap_or_default();
-                    invalid(
-                        coppice_core::preemption::validate_notice(
-                            notice,
-                            policy.preemption_notice_floor,
-                            policy.preemption_notice_cap,
-                        )
-                        .err()
-                        .map_or_else(
-                            || "preemption notice is out of bounds".into(),
-                            |e| e.to_string(),
-                        ),
-                    )
-                }
-            });
-        }
-    };
+}
 
-    let command = Command::SubmitJob(SubmitJob {
+/// Why admission refused one job of a submission (ADR 0048): the class that
+/// picks the code its outcome carries, and the reason.
+type Refusal = (ItemFault, String);
+
+/// The whole-request shape checks on a submission (ADR 0048): the only
+/// admission refusals that are not about any one job.
+fn check_submission_size(req: &SubmitJobsRequest) -> Result<(), ApiError> {
+    if req.jobs.is_empty() {
+        return Err(ApiError::Invalid(
+            "a submission must carry at least one job".into(),
+        ));
+    }
+    if req.jobs.len() > MAX_JOBS_PER_SUBMISSION {
+        return Err(ApiError::Invalid(format!(
+            "a submission carries {} jobs, more than the {MAX_JOBS_PER_SUBMISSION} allowed; \
+             split the jobs into several submissions",
+            req.jobs.len()
+        )));
+    }
+    Ok(())
+}
+
+/// [`shape_job`] on every job of a submission, plus no id twice: a job
+/// whose id already appeared earlier in the list is refused, the first
+/// occurrence judged as usual. One verdict per job, in request order.
+fn shape_jobs(req: &SubmitJobsRequest) -> Vec<Result<ShapedJob<'_>, Refusal>> {
+    let mut seen = std::collections::HashSet::with_capacity(req.jobs.len());
+    req.jobs
+        .iter()
+        .map(|job| {
+            if seen.insert(job.job) {
+                shape_job(job).map_err(|message| (ItemFault::Invalid, message))
+            } else {
+                Err((
+                    ItemFault::Invalid,
+                    format!("job {} appears more than once in this submission", job.job),
+                ))
+            }
+        })
+        .collect()
+}
+
+/// Whether `actor` may charge `entity` on one published view (ADR 0023) —
+/// the same decision apply re-checks at the command's log position.
+fn may_submit(view: &StateView, actor: &Actor, entity: &QuotaEntityId) -> Result<(), String> {
+    let state = view.state();
+    coppice_state::authz::evaluate(
+        &state.bindings,
+        &state.quota_entities,
+        actor,
+        coppice_state::Verb::Submit { entity },
+    )
+    .map_err(|denial| {
+        coppice_state::RejectionReason::PermissionDenied(denial.to_string()).to_string()
+    })
+}
+
+/// What one job of a submission resolves to on one published view: the id
+/// its entity reference names and its priority's multiplier — or, when the
+/// view cannot vouch for it, nothing.
+///
+/// The actor must hold submit authority over the entity. A fresh job (an id
+/// the view does not hold) must also have a notice that fits the policy
+/// bounds and an id inside its admission window around `submitted_at`. A job
+/// the view already holds is a retry of a committed submission (ADR 0026):
+/// it was admitted under the rules of its day, and must reach apply — which
+/// judges identity and re-checks authority — even if the policy has since
+/// moved or its id has aged.
+fn resolve_job(
+    view: &StateView,
+    job: &ShapedJob<'_>,
+    actor: &Actor,
+    submitted_at: Timestamp,
+) -> Option<(QuotaEntityId, PriorityMultiplier)> {
+    let entity = resolve_ref(view, &job.req.quota_entity)?;
+    may_submit(view, actor, &entity).ok()?;
+    let multiplier = multiplier_for(view, job.req.priority)?;
+    let id = job.req.job;
+    (view.state().jobs.contains_key(&id)
+        || (notice_fits(view, job.preemption.notice) && id.check_fresh(submitted_at).is_ok()))
+    .then_some((entity, multiplier))
+}
+
+/// Why [`resolve_job`] found nothing for `job` on a view caught up to a read
+/// barrier — a terminal verdict for that job, since the leader's own state
+/// stands behind it. The entity first, as the 409 an unknown id earns at
+/// apply; then submit authority, as the 403 apply's re-check gives; then the
+/// class, as the 400 it always was; then a fresh job id outside its admission
+/// window (ADR 0026 as amended); then the notice.
+fn unresolved_job(
+    view: &StateView,
+    job: &ShapedJob<'_>,
+    actor: &Actor,
+    submitted_at: Timestamp,
+) -> Refusal {
+    let req = job.req;
+    let Some(entity) = resolve_ref(view, &req.quota_entity) else {
+        return (
+            ItemFault::Rejected(RejectionKind::UnknownQuotaEntity),
+            ApiError::unknown_quota_entity(&req.quota_entity).to_string(),
+        );
+    };
+    if let Err(denial) = may_submit(view, actor, &entity) {
+        return (ItemFault::Rejected(RejectionKind::PermissionDenied), denial);
+    }
+    if multiplier_for(view, req.priority).is_none() {
+        return (
+            ItemFault::Invalid,
+            format!("no multiplier configured for priority {}", req.priority),
+        );
+    }
+    if let Err(e) = req.job.check_fresh(submitted_at) {
+        return (ItemFault::Invalid, e.to_string());
+    }
+    let policy = &view.state().policy;
+    let notice = job.preemption.notice.unwrap_or_default();
+    let message = coppice_core::preemption::validate_notice(
+        notice,
+        policy.preemption_notice_floor,
+        policy.preemption_notice_cap,
+    )
+    .err()
+    .map_or_else(
+        || "preemption notice is out of bounds".into(),
+        |e| e.to_string(),
+    );
+    (ItemFault::Invalid, message)
+}
+
+/// The command form of one admitted job.
+fn job_command(
+    job: ShapedJob<'_>,
+    quota_entity: QuotaEntityId,
+    multiplier: PriorityMultiplier,
+) -> JobSubmissionCommand {
+    let req = job.req;
+    JobSubmissionCommand {
         job: Job {
-            id: job,
+            id: req.job,
             image: req.image.clone(),
             command: req.command.clone(),
-            entrypoint,
+            entrypoint: job.entrypoint,
             // Re-checked at apply against the same limits, so a proposer
             // that skipped this admission check still cannot land an
             // oversized or malformed map in replicated state.
-            env,
+            env: req.env.clone(),
             requests: req.requests.into(),
             priority: req.priority,
-            max_runtime,
+            max_runtime: job.max_runtime,
             quota_entity,
             retry: req.retry.map(Into::into).unwrap_or_default(),
             abort_requested: None,
@@ -566,36 +577,278 @@ pub(crate) async fn submit_job_here<C: Consensus>(
             // command's actor (ADR 0023), so a client cannot submit a job as
             // somebody else and inherit their ownership grant.
             submitted_by: None,
-            // Re-checked at apply against the same limits (ADR 0042), so a
-            // proposer that skipped this admission check — or whose limits
-            // drifted from a lagging binary — still cannot land an oversized
-            // map in replicated state.
-            metadata,
+            // Re-checked at apply against the same limits (ADR 0042).
+            metadata: req.metadata.clone(),
             // A notice left unset stays unset: apply resolves it to the
             // policy floor at the command's own log position, and re-checks
             // a declared one against the bounds there.
-            preemption,
+            preemption: job.preemption,
         },
         multiplier,
+    }
+}
+
+/// The encoded size one job adds to a `SubmitJobs` command: its message plus
+/// the field's key and length prefix.
+fn encoded_job_bytes(job: &JobSubmissionCommand) -> usize {
+    let pb = coppice_proto::pb::command::v1::JobSubmission {
+        job: Some((&job.job).into()),
+        multiplier_q32_32: job.multiplier.0,
+    };
+    let len = pb.encoded_len();
+    len + prost::length_delimiter_len(len) + 1
+}
+
+/// Slack on top of a command's measured envelope, for the version field and
+/// any varint that grows with the payload.
+const SUBMISSION_ENVELOPE_SLACK: usize = 64;
+
+/// Room left in [`MAX_SUBMISSION_COMMAND_BYTES`] for one command's jobs,
+/// after its envelope — the command version, the stamp, and the actor. The
+/// actor is measured, not assumed: its groups come from an OIDC claim with no
+/// fixed bound, and every command of the submission carries it.
+fn job_byte_budget(actor: &Actor, submitted_at: Timestamp, cluster_version: u32) -> usize {
+    let envelope = Command::SubmitJobs(SubmitJobs {
+        jobs: Vec::new(),
         submitted_at,
         actor: Some(actor.clone()),
     });
+    let envelope = coppice_proto::convert::command_to_pb(&envelope, cluster_version).encoded_len();
+    MAX_SUBMISSION_COMMAND_BYTES.saturating_sub(envelope + SUBMISSION_ENVELOPE_SLACK)
+}
 
-    match consensus.propose(command).await {
-        // `log_index` lets the caller pair this write with a strong read
-        // (ADR 0007 read-your-writes). On an idempotent repeat it is the
-        // repeat's own apply index — ≥ the original commit, so still a
-        // valid cursor for the job.
-        Ok(Applied {
-            outcome: Ok(_),
-            log_index,
-        }) => Ok(SubmitJobResponse { job, log_index }),
-        Ok(Applied {
-            outcome: Err(rejection),
-            ..
-        }) => Err(LocalWriteError::Api(ApiError::Rejected(rejection))),
-        Err(e) => Err(e.into()),
+/// Split the admitted jobs, in order, into commands of at most
+/// [`MAX_JOBS_PER_COMMAND`] jobs and `budget` encoded bytes of jobs (from
+/// [`job_byte_budget`], so each command is within
+/// [`MAX_SUBMISSION_COMMAND_BYTES`]; ADR 0048). Each item carries its request
+/// index along.
+fn chunk_jobs(
+    jobs: Vec<(usize, JobSubmissionCommand, usize)>,
+    budget: usize,
+) -> Vec<Vec<(usize, JobSubmissionCommand)>> {
+    let mut chunks: Vec<Vec<(usize, JobSubmissionCommand)>> = Vec::new();
+    let mut bytes = 0;
+    for (index, job, size) in jobs {
+        let fits = chunks
+            .last()
+            .is_some_and(|chunk| chunk.len() < MAX_JOBS_PER_COMMAND && bytes + size <= budget);
+        if !fits {
+            chunks.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += size;
+        chunks.last_mut().expect("just pushed").push((index, job));
     }
+    chunks
+}
+
+/// Validate and propose one submission of jobs on this replica (ADR 0031's
+/// write class, ADR 0048), with no forwarding of any kind.
+///
+/// The whole write path for a submission lives here, so the leader running a
+/// *forwarded* request runs exactly what it would have run for a direct one:
+/// the shape checks, the entity, authority and multiplier lookups against
+/// **this** replica's view, this replica's `submitted_at` stamp, and the
+/// proposals. That is why forwarding carries the request and never a
+/// pre-built [`Command`] (ADR 0038).
+///
+/// The half of that which reads replicated state runs only on the leader: a
+/// replica that is not the leader stops at the whole-request checks and
+/// reports [`LocalWriteError::NotLeader`], so its own lagging view can never
+/// refuse a job the leader would have accepted. The status watch screens for
+/// that cheaply, but it is a cached fact and cannot be trusted when it says
+/// "leader"; a job is therefore only refused on a view behind a
+/// [`Consensus::read_index`] barrier, which is leader-only and so turns a
+/// stale "leader" into the forward it should have been.
+///
+/// **Each job is judged on its own.** A malformed job, one charging an
+/// entity the actor may not submit to, or one naming an entity that does not
+/// exist is that job's refused outcome; the rest go ahead. The accepted jobs
+/// are proposed as a sequence of small `SubmitJobs` commands — at most
+/// [`MAX_JOBS_PER_COMMAND`] jobs and [`MAX_SUBMISSION_COMMAND_BYTES`] each —
+/// so no submission ever makes a Raft entry large enough to outlast an
+/// AppendEntries timeout. If a later command fails, the jobs already
+/// committed are reported as such and the rest as `unknown`; resending the
+/// whole submission is safe, since every job's id is its idempotency key.
+pub(crate) async fn submit_jobs_here<C: Consensus>(
+    consensus: &C,
+    views: &StateViews,
+    req: &SubmitJobsRequest,
+    actor: &Actor,
+) -> Result<SubmitJobsResponse, LocalWriteError> {
+    check_submission_size(req).map_err(LocalWriteError::Api)?;
+    let shaped = shape_jobs(req);
+
+    // Everything above this line reads only the request, so its verdict is
+    // the same on every replica. Everything below reads *this replica's*
+    // applied state, and a follower's copy of that is by definition behind
+    // the leader's — so a follower must not render a verdict from it
+    // (ADR 0038). A policy update adding a priority class, a new quota entity
+    // path, or a new binding granting submit authority are all committed on
+    // the leader before they apply here; a follower judging against its own
+    // view would refuse jobs the leader would accept. So leadership is
+    // consulted first, and a replica that is not the leader hands the whole
+    // request over.
+    screen_leadership(consensus)?;
+
+    // The entity reference, submit authority and the priority multiplier,
+    // off the latest view (ADR 0019: apply never sees the raw class in
+    // arithmetic; ADR 0045: the command carries the id a path names). A hit
+    // is final and costs no round trip — the proposals below are themselves
+    // the leadership check. A *miss* is the one verdict that cannot be taken
+    // from a possibly-stale view, because refusing a job is terminal, so it
+    // is only rendered behind a read barrier — one barrier for the whole
+    // submission, however many jobs missed.
+    //
+    // The preemption notice's bounds and the job id's admission window
+    // (ADR 0026 as amended) ride the same lookup and bind only a fresh job;
+    // the window is judged against the very `submitted_at` the commands will
+    // carry, and apply re-checks it there.
+    let submitted_at = Timestamp::now();
+    let candidates: Vec<&ShapedJob<'_>> = shaped.iter().filter_map(|j| j.as_ref().ok()).collect();
+    let judged_at = views.latest().applied_index();
+    let found = lookup_linearized(consensus, views, |view| {
+        candidates
+            .iter()
+            .map(|job| resolve_job(view, job, actor, submitted_at))
+            .collect::<Option<Vec<_>>>()
+            .map(|resolved| (resolved, view.applied_index()))
+    })
+    .await?;
+    let (resolutions, judged_at): (Vec<Result<_, Refusal>>, u64) = match found {
+        Ok((resolved, at)) => (resolved.into_iter().map(Ok).collect(), at.max(judged_at)),
+        // Authoritative now: at the linearized barrier this replica led. Each
+        // job that still does not resolve is refused, the rest go ahead.
+        Err(view) => (
+            candidates
+                .iter()
+                .map(|job| {
+                    resolve_job(&view, job, actor, submitted_at)
+                        .ok_or_else(|| unresolved_job(&view, job, actor, submitted_at))
+                })
+                .collect(),
+            view.applied_index(),
+        ),
+    };
+
+    // One outcome slot per job; refusals fill theirs now, the commands below
+    // fill the rest.
+    let mut outcomes: Vec<Option<JobOutcome>> = vec![None; req.jobs.len()];
+    let budget = job_byte_budget(actor, submitted_at, views.latest().state().cluster_version);
+    let mut resolutions = resolutions.into_iter();
+    let mut admitted = Vec::new();
+    for (index, verdict) in shaped.into_iter().enumerate() {
+        let job_id = req.jobs[index].job;
+        let refusal = match verdict {
+            Err(refusal) => Some(refusal),
+            Ok(job) => match resolutions.next().expect("one resolution per shaped job") {
+                Err(refusal) => Some(refusal),
+                Ok((entity, multiplier)) => {
+                    let command = job_command(job, entity, multiplier);
+                    let size = encoded_job_bytes(&command);
+                    if size > budget {
+                        Some((
+                            ItemFault::Invalid,
+                            format!(
+                                "the job encodes to {size} bytes, more than one log entry has \
+                                 room for ({budget} bytes of a {MAX_SUBMISSION_COMMAND_BYTES}-byte \
+                                 entry)"
+                            ),
+                        ))
+                    } else {
+                        admitted.push((index, command, size));
+                        None
+                    }
+                }
+            },
+        };
+        if let Some((fault, message)) = refusal {
+            outcomes[index] = Some(JobOutcome::refused(job_id, fault, message));
+        }
+    }
+
+    let mut log_index = judged_at;
+    let mut committed_any = false;
+    let mut chunks = chunk_jobs(admitted, budget).into_iter();
+    while let Some(chunk) = chunks.next() {
+        let (indexes, jobs): (Vec<usize>, Vec<JobSubmissionCommand>) = chunk.into_iter().unzip();
+        let command = Command::SubmitJobs(SubmitJobs {
+            jobs,
+            submitted_at,
+            actor: Some(actor.clone()),
+        });
+        match consensus.propose(command).await {
+            // `log_index` lets the caller pair this write with a strong read
+            // (ADR 0007 read-your-writes). Commands commit in order, so the
+            // last one's index covers every job before it; for a job that was
+            // an idempotent repeat it is ≥ the original commit, so still a
+            // valid cursor for that job.
+            Ok(Applied {
+                outcome: Ok(applied),
+                log_index: at,
+            }) => {
+                committed_any = true;
+                log_index = log_index.max(at);
+                for (index, outcome) in indexes.into_iter().zip(applied.jobs) {
+                    let job = req.jobs[index].job;
+                    outcomes[index] = Some(match outcome {
+                        coppice_state::JobOutcome::Submitted => JobOutcome::submitted(job),
+                        coppice_state::JobOutcome::AlreadySubmitted => {
+                            JobOutcome::already_submitted(job)
+                        }
+                        coppice_state::JobOutcome::Refused(reason) => JobOutcome::refused(
+                            job,
+                            ItemFault::Rejected(RejectionKind::of(&reason)),
+                            reason.to_string(),
+                        ),
+                    });
+                }
+            }
+            // A whole command refused: only its shape can do that, which this
+            // path never gets wrong — but if it did, every job in it is
+            // refused with the reason, and nothing about it committed.
+            Ok(Applied {
+                outcome: Err(rejection),
+                log_index: at,
+            }) => {
+                log_index = log_index.max(at);
+                for index in indexes {
+                    outcomes[index] = Some(JobOutcome::refused(
+                        req.jobs[index].job,
+                        ItemFault::Rejected(RejectionKind::of(&rejection)),
+                        rejection.to_string(),
+                    ));
+                }
+            }
+            // Nothing committed yet: the whole request failed, and the
+            // caller retries or forwards it exactly as for any other write.
+            Err(e) if !committed_any => return Err(e.into()),
+            // Partway: what committed stands and is reported; this command's
+            // outcome, and every later one's, is unknown. Resending the whole
+            // submission resolves them (ADR 0026).
+            Err(e) => {
+                let message = format!(
+                    "the submission stopped before this job's outcome was known ({e}); \
+                     resend it"
+                );
+                for index in indexes
+                    .into_iter()
+                    .chain(chunks.by_ref().flatten().map(|(index, _)| index))
+                {
+                    outcomes[index] = Some(JobOutcome::unknown(req.jobs[index].job, &message));
+                }
+                break;
+            }
+        }
+    }
+
+    Ok(SubmitJobsResponse {
+        log_index,
+        jobs: outcomes
+            .into_iter()
+            .map(|outcome| outcome.expect("every job has an outcome"))
+            .collect(),
+    })
 }
 
 /// Propose one abort on this replica, with no forwarding. The twin of
@@ -1130,20 +1383,20 @@ impl<C: Consensus> ControlPlane for CoordinatorControlPlane<C> {
         self.cluster_id
     }
 
-    async fn submit_job(
+    async fn submit_jobs(
         &self,
-        req: SubmitJobRequest,
+        req: SubmitJobsRequest,
         actor: Actor,
-    ) -> Result<SubmitJobResponse, ApiError> {
-        // ADR 0023's revocation race, staged: the HTTP layer's authorization
-        // pre-check has already run and passed by the time control reaches
-        // here, and nothing has been proposed yet, so this is exactly the
-        // window a test needs to hold open while it commits the revocation.
-        // Disarmed — and unarmable — in every real deployment.
+    ) -> Result<SubmitJobsResponse, ApiError> {
+        // ADR 0023's revocation race, staged: the request has reached the
+        // write path under whatever bindings held when it arrived, and
+        // nothing has been judged or proposed yet, so this is the window a
+        // test holds open while it commits a revocation. Disarmed — and
+        // unarmable — in every real deployment.
         self.failpoints
             .gate_if_armed(crate::failpoints::API_SUBMIT_BEFORE_PROPOSE)
             .await;
-        match submit_job_here(&*self.consensus, &self.views, &req, &actor).await {
+        match submit_jobs_here(&*self.consensus, &self.views, &req, &actor).await {
             Ok(response) => Ok(response),
             Err(LocalWriteError::Api(e)) => Err(e),
             // A follower forwards rather than redirecting (ADR 0038): the
@@ -1153,7 +1406,7 @@ impl<C: Consensus> ControlPlane for CoordinatorControlPlane<C> {
             // forwarding failure is reported as itself — never as a success
             // this replica cannot vouch for.
             Err(LocalWriteError::NotLeader { leader }) => match self.forward_to(leader) {
-                Some((forwarder, leader)) => forwarder.submit_job(leader, &req, &actor).await,
+                Some((forwarder, leader)) => forwarder.submit_jobs(leader, &req, &actor).await,
                 None => Err(no_leader_here(leader)),
             },
         }
@@ -1594,6 +1847,79 @@ mod tests {
     use coppice_api::http::dto;
     use coppice_core::id::JobId;
 
+    /// What a one-job submission answered, for the tests below that are
+    /// about one job's path through admission and forwarding.
+    #[derive(Debug)]
+    struct OneSubmitted {
+        job: JobId,
+        log_index: u64,
+    }
+
+    /// Submit one job as a one-job submission (ADR 0048), and read the
+    /// answer back as one job's.
+    ///
+    /// A refusal of that job arrives as its `refused` outcome in an `Ok`; it
+    /// is read back as the error a whole-request refusal of the same kind
+    /// would be — `Invalid` for `INVALID_ARGUMENT`, `ForwardedRejection` (the
+    /// variant that carries a classification and rendered text, as an
+    /// outcome does) for `PERMISSION_DENIED` and `REJECTED`, `Unavailable` for
+    /// an `unknown` outcome — so these tests keep asserting what they did
+    /// before. The outcome shape itself is tested by the submission tests.
+    trait SubmitOne {
+        async fn submit_one(
+            &self,
+            job: dto::JobSubmission,
+            actor: Actor,
+        ) -> Result<OneSubmitted, ApiError>;
+    }
+
+    impl<C: Consensus> SubmitOne for CoordinatorControlPlane<C> {
+        async fn submit_one(
+            &self,
+            job: dto::JobSubmission,
+            actor: Actor,
+        ) -> Result<OneSubmitted, ApiError> {
+            let request = SubmitJobsRequest { jobs: vec![job] };
+            let response = self.submit_jobs(request, actor).await?;
+            assert_eq!(response.jobs.len(), 1, "one job in, one outcome out");
+            let outcome = response.jobs.into_iter().next().expect("one outcome");
+            let message = outcome.message.unwrap_or_default();
+            match (outcome.status, outcome.code.as_deref()) {
+                (dto::JobStatus::Submitted | dto::JobStatus::AlreadySubmitted, _) => {
+                    Ok(OneSubmitted {
+                        job: outcome.job,
+                        log_index: response.log_index,
+                    })
+                }
+                (dto::JobStatus::Refused, Some("INVALID_ARGUMENT")) => {
+                    Err(ApiError::Invalid(message))
+                }
+                (dto::JobStatus::Refused, Some("PERMISSION_DENIED")) => {
+                    Err(ApiError::ForwardedRejection {
+                        kind: RejectionKind::PermissionDenied,
+                        reason: message,
+                    })
+                }
+                (dto::JobStatus::Refused, _) => Err(ApiError::ForwardedRejection {
+                    kind: RejectionKind::Other,
+                    reason: message,
+                }),
+                (dto::JobStatus::Unknown, _) => Err(ApiError::Unavailable(message)),
+            }
+        }
+    }
+
+    /// The single job of the one submission a test proposed.
+    fn only_proposed_job(consensus: &FakeConsensus) -> (coppice_state::command::SubmitJobs, Job) {
+        match consensus.proposed().as_slice() {
+            [Command::SubmitJobs(submit)] => {
+                assert_eq!(submit.jobs.len(), 1, "a one-job submission");
+                (submit.clone(), submit.jobs[0].job.clone())
+            }
+            other => panic!("expected exactly one submission, got {other:?}"),
+        }
+    }
+
     /// A state machine whose policy configures multipliers for exactly the
     /// listed priorities.
     fn state_with_priorities(priorities: &[i32]) -> coppice_state::StateMachine {
@@ -1606,6 +1932,14 @@ mod tests {
         }
         coppice_state::StateMachine {
             policy,
+            // The test actor's group may submit anywhere: submit authority is
+            // judged per job on the leader (ADR 0048), and a test about
+            // anything else must not be refused on it.
+            bindings: vec![coppice_state::Binding {
+                subject: coppice_state::Subject::Group("batch-users".to_string()),
+                role: coppice_state::Role::Submitter,
+                scope: None,
+            }],
             ..coppice_state::StateMachine::default()
         }
     }
@@ -1986,17 +2320,26 @@ mod tests {
     }
 
     impl LeaderWrites for FakeForwarder {
-        fn submit_job<'a>(
+        fn submit_jobs<'a>(
             &'a self,
             leader: CoordinatorId,
-            req: &'a SubmitJobRequest,
+            req: &'a SubmitJobsRequest,
             actor: &'a Actor,
-        ) -> BoxFuture<'a, Result<SubmitJobResponse, ApiError>> {
+        ) -> BoxFuture<'a, Result<SubmitJobsResponse, ApiError>> {
             Box::pin(async move {
-                self.record_refs(vec![Some(req.quota_entity.clone())]);
-                let log_index = self.record(leader, Some(req.job), actor)?;
-                Ok(SubmitJobResponse {
-                    job: req.job,
+                self.record_refs(
+                    req.jobs
+                        .iter()
+                        .map(|job| Some(job.quota_entity.clone()))
+                        .collect(),
+                );
+                let log_index = self.record(leader, req.jobs.first().map(|job| job.job), actor)?;
+                Ok(SubmitJobsResponse {
+                    jobs: req
+                        .jobs
+                        .iter()
+                        .map(|job| JobOutcome::submitted(job.job))
+                        .collect(),
                     log_index,
                 })
             })
@@ -2099,8 +2442,8 @@ mod tests {
         }
     }
 
-    fn submit_request(job: JobId) -> SubmitJobRequest {
-        SubmitJobRequest {
+    fn submit_request(job: JobId) -> dto::JobSubmission {
+        dto::JobSubmission {
             image: "busybox".to_string(),
             requests: dto::Resources {
                 cpu_millis: 1000,
@@ -2125,11 +2468,481 @@ mod tests {
         let cp = control_plane(ProposeOutcome::Accepted);
         let job = JobId::new();
         let response = cp
-            .submit_job(submit_request(job), test_actor())
+            .submit_one(submit_request(job), test_actor())
             .await
             .expect("accepted");
         assert_eq!(response.job, job);
         assert!(response.log_index > 0);
+    }
+
+    // ---- Submissions of many jobs (ADR 0048) ------------------------------
+
+    fn submission(jobs: Vec<dto::JobSubmission>) -> SubmitJobsRequest {
+        SubmitJobsRequest { jobs }
+    }
+
+    /// `(job, status, code)` per outcome, for compact assertions.
+    fn statuses(response: &SubmitJobsResponse) -> Vec<(JobId, dto::JobStatus, Option<String>)> {
+        response
+            .jobs
+            .iter()
+            .map(|o| (o.job, o.status, o.code.clone()))
+            .collect()
+    }
+
+    fn code(c: &str) -> Option<String> {
+        Some(c.to_string())
+    }
+
+    /// Every proposed `SubmitJobs`, as the job ids it carried.
+    fn proposed_chunks(consensus: &FakeConsensus) -> Vec<Vec<JobId>> {
+        consensus
+            .proposed()
+            .iter()
+            .map(|c| match c {
+                Command::SubmitJobs(s) => s.jobs.iter().map(|j| j.job.id).collect(),
+                other => panic!("expected only submissions, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_small_submission_is_one_command_with_every_job_in_order() {
+        let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let ids: Vec<JobId> = (0..3).map(|_| JobId::new()).collect();
+        let response = cp
+            .submit_jobs(
+                submission(ids.iter().map(|&id| submit_request(id)).collect()),
+                test_actor(),
+            )
+            .await
+            .expect("understood");
+        assert_eq!(
+            statuses(&response),
+            ids.iter()
+                .map(|&id| (id, dto::JobStatus::Submitted, None))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(proposed_chunks(&consensus), vec![ids]);
+        match &consensus.proposed()[0] {
+            Command::SubmitJobs(s) => assert_eq!(s.actor, Some(test_actor())),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The leader splits a submission into commands of at most
+    /// `MAX_JOBS_PER_COMMAND` jobs, in order (ADR 0048), and the response
+    /// merges their outcomes with the last command's index.
+    #[tokio::test]
+    async fn a_large_submission_is_split_into_capped_commands_in_order() {
+        let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let total = 2 * MAX_JOBS_PER_COMMAND + 5;
+        let ids: Vec<JobId> = (0..total).map(|_| JobId::new()).collect();
+        let response = cp
+            .submit_jobs(
+                submission(ids.iter().map(|&id| submit_request(id)).collect()),
+                test_actor(),
+            )
+            .await
+            .expect("understood");
+        let chunks = proposed_chunks(&consensus);
+        assert_eq!(
+            chunks.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![MAX_JOBS_PER_COMMAND, MAX_JOBS_PER_COMMAND, 5]
+        );
+        assert_eq!(chunks.concat(), ids, "every job, once, in request order");
+        assert!(response
+            .jobs
+            .iter()
+            .all(|o| o.status == dto::JobStatus::Submitted));
+        // FakeConsensus numbers proposals from 1: the third is the last.
+        assert_eq!(response.log_index, 3);
+    }
+
+    /// The byte cap splits too: jobs that fit the count cap but not the
+    /// per-entry byte cap go in more commands, each within it.
+    #[tokio::test]
+    async fn bulky_jobs_are_split_by_encoded_size() {
+        let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let jobs: Vec<_> = (0..8)
+            .map(|_| {
+                let mut job = submit_request(JobId::new());
+                job.image = "x".repeat(MAX_SUBMISSION_COMMAND_BYTES / 3);
+                job
+            })
+            .collect();
+        cp.submit_jobs(submission(jobs), test_actor())
+            .await
+            .expect("understood");
+        let proposed = consensus.proposed();
+        assert!(proposed.len() >= 3, "{} commands", proposed.len());
+        for command in proposed {
+            let encoded = coppice_proto::convert::command_to_pb(&command, 0).encoded_len();
+            assert!(encoded <= MAX_SUBMISSION_COMMAND_BYTES, "{encoded} bytes");
+        }
+    }
+
+    /// The actor rides every command, and its groups come from an OIDC
+    /// claim with no fixed bound: the byte budget is measured from it, so a
+    /// heavily grouped actor still never makes a command over the cap.
+    #[tokio::test]
+    async fn a_heavily_grouped_actor_still_keeps_every_command_under_the_cap() {
+        let (cp, consensus, mut publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let mut actor = test_actor();
+        actor
+            .groups
+            .extend((0..4_000).map(|i| format!("group-with-a-longish-name-{i}")));
+        // Bind a submitter to one of them so the jobs are admitted.
+        let mut state = state_with_priorities(&[0]);
+        state.bindings.push(coppice_state::Binding {
+            subject: coppice_state::Subject::Group("group-with-a-longish-name-0".into()),
+            role: coppice_state::Role::Submitter,
+            scope: None,
+        });
+        publisher.publish_now(&state, 1);
+        let jobs: Vec<_> = (0..12)
+            .map(|_| {
+                let mut job = submit_request(JobId::new());
+                job.image = "x".repeat(MAX_SUBMISSION_COMMAND_BYTES / 10);
+                job
+            })
+            .collect();
+        let response = cp
+            .submit_jobs(submission(jobs), actor)
+            .await
+            .expect("understood");
+        assert!(response
+            .jobs
+            .iter()
+            .all(|o| o.status == dto::JobStatus::Submitted));
+        for command in consensus.proposed() {
+            let encoded = coppice_proto::convert::command_to_pb(&command, 0).encoded_len();
+            assert!(
+                encoded <= MAX_SUBMISSION_COMMAND_BYTES,
+                "{encoded} bytes, over the {MAX_SUBMISSION_COMMAND_BYTES}-byte cap"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_too_large_for_one_entry_is_refused_and_the_rest_go_ahead() {
+        let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let small = submit_request(JobId::new());
+        let mut huge = submit_request(JobId::new());
+        huge.image = "x".repeat(MAX_SUBMISSION_COMMAND_BYTES);
+        let (small_id, huge_id) = (small.job, huge.job);
+        let response = cp
+            .submit_jobs(submission(vec![huge, small]), test_actor())
+            .await
+            .expect("understood");
+        assert_eq!(
+            statuses(&response),
+            vec![
+                (huge_id, dto::JobStatus::Refused, code("INVALID_ARGUMENT")),
+                (small_id, dto::JobStatus::Submitted, None),
+            ]
+        );
+        assert_eq!(proposed_chunks(&consensus), vec![vec![small_id]]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_oversized_submission_is_invalid_as_a_whole() {
+        let cp = control_plane(ProposeOutcome::Accepted);
+        assert!(matches!(
+            cp.submit_jobs(submission(Vec::new()), test_actor()).await,
+            Err(ApiError::Invalid(_))
+        ));
+        let too_many = (0..=MAX_JOBS_PER_SUBMISSION)
+            .map(|_| submit_request(JobId::new()))
+            .collect();
+        match cp.submit_jobs(submission(too_many), test_actor()).await {
+            Err(ApiError::Invalid(m)) => assert!(m.contains("4096"), "{m}"),
+            other => panic!("expected the count refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_jobs_and_repeated_ids_are_refused_and_the_rest_go_ahead() {
+        let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let ids: Vec<JobId> = (0..4).map(|_| JobId::new()).collect();
+        let mut jobs: Vec<_> = ids.iter().map(|&id| submit_request(id)).collect();
+        jobs[1].command.clear();
+        jobs[3].max_runtime_seconds = Some(0);
+        jobs.push(submit_request(ids[0]));
+        let response = cp
+            .submit_jobs(submission(jobs), test_actor())
+            .await
+            .expect("understood");
+        let invalid = code("INVALID_ARGUMENT");
+        assert_eq!(
+            statuses(&response),
+            vec![
+                (ids[0], dto::JobStatus::Submitted, None),
+                (ids[1], dto::JobStatus::Refused, invalid.clone()),
+                (ids[2], dto::JobStatus::Submitted, None),
+                (ids[3], dto::JobStatus::Refused, invalid.clone()),
+                (ids[0], dto::JobStatus::Refused, invalid),
+            ]
+        );
+        assert_eq!(proposed_chunks(&consensus), vec![vec![ids[0], ids[2]]]);
+    }
+
+    #[tokio::test]
+    async fn jobs_naming_missing_paths_are_refused_behind_one_barrier() {
+        let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        consensus.set_read_index(1); // the index the publisher seeded
+        let jobs = vec![
+            submit_request(JobId::new()),
+            submit_by_path("acme/eng"),
+            submit_request(JobId::new()),
+            submit_by_path("acme/ops"),
+        ];
+        let ids: Vec<JobId> = jobs.iter().map(|j| j.job).collect();
+        let response = cp
+            .submit_jobs(submission(jobs), test_actor())
+            .await
+            .expect("understood");
+        let rejected = code("REJECTED");
+        assert_eq!(
+            statuses(&response),
+            vec![
+                (ids[0], dto::JobStatus::Submitted, None),
+                (ids[1], dto::JobStatus::Refused, rejected.clone()),
+                (ids[2], dto::JobStatus::Submitted, None),
+                (ids[3], dto::JobStatus::Refused, rejected),
+            ]
+        );
+        assert!(response.jobs[1]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("acme/eng"));
+        assert_eq!(proposed_chunks(&consensus), vec![vec![ids[0], ids[2]]]);
+    }
+
+    /// Submit authority is judged per job on the leader (ADR 0048): a job
+    /// charging an entity the actor may not submit to is refused as that
+    /// job's outcome, and the jobs it may charge still go ahead.
+    #[tokio::test]
+    async fn a_job_the_actor_may_not_charge_is_refused_on_its_own() {
+        let (cp, consensus, mut publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        // The grant covers the child `acme/eng` and nothing above it, so the
+        // actor may charge the child but not the root `acme`.
+        let (denied, allowed) = (QuotaEntityId::new(), QuotaEntityId::new());
+        let mut state = state_with_tree(denied, Some(allowed));
+        state.bindings = vec![coppice_state::Binding {
+            subject: coppice_state::Subject::Group("batch-users".into()),
+            role: coppice_state::Role::Submitter,
+            scope: Some(allowed),
+        }];
+        publisher.publish_now(&state, 1);
+        consensus.set_read_index(1);
+        let mut ok = submit_request(JobId::new());
+        ok.quota_entity = QuotaEntityRef::Id(allowed);
+        let mut refused = submit_request(JobId::new());
+        refused.quota_entity = QuotaEntityRef::Id(denied);
+        let (ok_id, refused_id) = (ok.job, refused.job);
+        let response = cp
+            .submit_jobs(submission(vec![ok, refused]), test_actor())
+            .await
+            .expect("understood");
+        assert_eq!(
+            statuses(&response),
+            vec![
+                (ok_id, dto::JobStatus::Submitted, None),
+                (
+                    refused_id,
+                    dto::JobStatus::Refused,
+                    code("PERMISSION_DENIED")
+                ),
+            ]
+        );
+        assert_eq!(proposed_chunks(&consensus), vec![vec![ok_id]]);
+    }
+
+    /// Apply's own per-job refusals come back as those jobs' outcomes.
+    #[tokio::test]
+    async fn an_apply_side_refusal_is_that_jobs_outcome() {
+        let ids: Vec<JobId> = (0..2).map(|_| JobId::new()).collect();
+        let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let response = cp
+            .submit_jobs(
+                submission(ids.iter().map(|&id| submit_request(id)).collect()),
+                test_actor(),
+            )
+            .await
+            .expect("understood");
+        // The fake reports every job submitted; the mapping of apply's own
+        // outcomes is what this pins, via the real enum.
+        assert_eq!(response.jobs.len(), 2);
+        let _ = consensus;
+        let reason = coppice_state::RejectionReason::SubmitSpecMismatch(ids[1]);
+        let mapped = JobOutcome::refused(
+            ids[1],
+            ItemFault::Rejected(RejectionKind::of(&reason)),
+            reason.to_string(),
+        );
+        assert_eq!(mapped.code.as_deref(), Some("REJECTED"));
+        let denied = coppice_state::RejectionReason::PermissionDenied("no".into());
+        assert_eq!(
+            JobOutcome::refused(ids[0], ItemFault::Rejected(RejectionKind::of(&denied)), "")
+                .code
+                .as_deref(),
+            Some("PERMISSION_DENIED")
+        );
+    }
+
+    /// Apply's own per-job outcomes — refusals and idempotent repeats — are
+    /// merged back onto the right request indexes across several commands,
+    /// and a resend of the whole submission resolves every job again
+    /// (ADR 0048).
+    #[tokio::test]
+    async fn real_apply_outcomes_merge_back_across_commands_and_a_resend_is_safe() {
+        let (cp, consensus, mut publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let acme = QuotaEntityId::new();
+        let state = state_with_tree(acme, None);
+        publisher.publish_now(&state, 1);
+        consensus.apply_for_real(state);
+
+        // Jobs charging an id the state does not hold pass admission (an id
+        // is taken as given there) and are refused by apply — one in each of
+        // the three commands this submission becomes.
+        let missing = [5, MAX_JOBS_PER_COMMAND + 2, 2 * MAX_JOBS_PER_COMMAND + 1];
+        let total = 2 * MAX_JOBS_PER_COMMAND + 10;
+        let jobs: Vec<_> = (0..total)
+            .map(|i| {
+                let mut job = submit_request(JobId::new());
+                job.quota_entity = QuotaEntityRef::Id(if missing.contains(&i) {
+                    QuotaEntityId::new()
+                } else {
+                    acme
+                });
+                job
+            })
+            .collect();
+
+        let expect = |fresh: dto::JobStatus| -> Vec<(dto::JobStatus, Option<String>)> {
+            (0..total)
+                .map(|i| {
+                    if missing.contains(&i) {
+                        (dto::JobStatus::Refused, code("REJECTED"))
+                    } else {
+                        (fresh, None)
+                    }
+                })
+                .collect()
+        };
+        let summary = |r: &SubmitJobsResponse| -> Vec<(dto::JobStatus, Option<String>)> {
+            r.jobs.iter().map(|o| (o.status, o.code.clone())).collect()
+        };
+
+        let first = cp
+            .submit_jobs(submission(jobs.clone()), test_actor())
+            .await
+            .expect("understood");
+        assert_eq!(consensus.proposed().len(), 3, "three commands");
+        assert_eq!(summary(&first), expect(dto::JobStatus::Submitted));
+        assert_eq!(
+            first.jobs.iter().map(|o| o.job).collect::<Vec<_>>(),
+            jobs.iter().map(|j| j.job).collect::<Vec<_>>(),
+            "outcomes in request order"
+        );
+
+        let again = cp
+            .submit_jobs(submission(jobs), test_actor())
+            .await
+            .expect("understood");
+        assert_eq!(summary(&again), expect(dto::JobStatus::AlreadySubmitted));
+        assert!(again.log_index > first.log_index);
+    }
+
+    /// One command rejected whole refuses only its own jobs; the commands
+    /// before and after it still commit.
+    #[tokio::test]
+    async fn a_whole_command_rejection_refuses_only_that_commands_jobs() {
+        let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        consensus.reject_proposal(
+            1,
+            coppice_state::RejectionReason::InvalidCommand("bad shape".into()),
+        );
+        let total = 2 * MAX_JOBS_PER_COMMAND + 3;
+        let response = cp
+            .submit_jobs(
+                submission((0..total).map(|_| submit_request(JobId::new())).collect()),
+                test_actor(),
+            )
+            .await
+            .expect("understood");
+        for (i, outcome) in response.jobs.iter().enumerate() {
+            let in_rejected = (MAX_JOBS_PER_COMMAND..2 * MAX_JOBS_PER_COMMAND).contains(&i);
+            if in_rejected {
+                assert_eq!(outcome.status, dto::JobStatus::Refused, "job {i}");
+                assert_eq!(outcome.code.as_deref(), Some("REJECTED"), "job {i}");
+            } else {
+                assert_eq!(outcome.status, dto::JobStatus::Submitted, "job {i}");
+            }
+        }
+        assert_eq!(consensus.proposed().len(), 3);
+    }
+
+    /// A failure before anything committed fails the request as a whole, so
+    /// the caller retries (or forwards) it like any other write.
+    #[tokio::test]
+    async fn a_failure_before_any_commit_fails_the_whole_request() {
+        let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        consensus.time_out_after(0);
+        let result = cp
+            .submit_jobs(submission(vec![submit_request(JobId::new())]), test_actor())
+            .await;
+        assert!(
+            matches!(result, Err(ApiError::Unavailable(_))),
+            "{result:?}"
+        );
+    }
+
+    /// A failure partway reports what committed and marks the rest unknown;
+    /// resending the whole submission is the remedy (ADR 0048).
+    #[tokio::test]
+    async fn a_failure_partway_reports_the_committed_jobs_and_the_rest_unknown() {
+        let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        consensus.time_out_after(1);
+        let total = 2 * MAX_JOBS_PER_COMMAND + 1;
+        let ids: Vec<JobId> = (0..total).map(|_| JobId::new()).collect();
+        let response = cp
+            .submit_jobs(
+                submission(ids.iter().map(|&id| submit_request(id)).collect()),
+                test_actor(),
+            )
+            .await
+            .expect("partly committed is still an answer");
+        let (committed, rest) = response.jobs.split_at(MAX_JOBS_PER_COMMAND);
+        assert!(committed
+            .iter()
+            .all(|o| o.status == dto::JobStatus::Submitted));
+        assert!(rest.iter().all(
+            |o| o.status == dto::JobStatus::Unknown && o.code.as_deref() == Some("UNAVAILABLE")
+        ));
+        assert_eq!(response.log_index, 1, "the committed command's index");
+        // The third command was never even proposed.
+        assert_eq!(consensus.proposed().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_follower_forwards_the_whole_submission_in_one_hop() {
+        let forwarder = FakeForwarder::answering(ForwardAnswer::Applied(42));
+        let cp = control_plane(ProposeOutcome::NotLeader(Some(7)))
+            .with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
+        let ids: Vec<JobId> = (0..3).map(|_| JobId::new()).collect();
+        let response = cp
+            .submit_jobs(
+                submission(ids.iter().map(|&id| submit_request(id)).collect()),
+                test_actor(),
+            )
+            .await
+            .expect("forwarded");
+        assert_eq!(response.jobs.iter().map(|o| o.job).collect::<Vec<_>>(), ids);
+        assert_eq!(response.log_index, 42);
+        assert_eq!(forwarder.calls(), 1, "one hop for the whole submission");
     }
 
     #[tokio::test]
@@ -2137,7 +2950,7 @@ mod tests {
         let cp = control_plane(ProposeOutcome::Accepted);
         let mut req = submit_request(JobId::new());
         req.command.clear();
-        let result = cp.submit_job(req, test_actor()).await;
+        let result = cp.submit_one(req, test_actor()).await;
         assert!(matches!(result, Err(ApiError::Invalid(_))));
     }
 
@@ -2151,7 +2964,7 @@ mod tests {
         let mut req = submit_request(JobId::new());
         req.env.insert("1BAD".to_string(), "v".to_string());
         assert!(matches!(
-            cp.submit_job(req, test_actor()).await,
+            cp.submit_one(req, test_actor()).await,
             Err(ApiError::Invalid(_))
         ));
 
@@ -2159,7 +2972,7 @@ mod tests {
         let mut req = submit_request(JobId::new());
         req.env.insert("BIG".to_string(), "x".repeat(4097));
         assert!(matches!(
-            cp.submit_job(req, test_actor()).await,
+            cp.submit_one(req, test_actor()).await,
             Err(ApiError::Invalid(_))
         ));
     }
@@ -2172,7 +2985,7 @@ mod tests {
         let cp = control_plane(ProposeOutcome::Accepted);
         let mut req = submit_request(JobId::new());
         req.max_runtime_seconds = Some(i64::MAX);
-        let result = cp.submit_job(req, test_actor()).await;
+        let result = cp.submit_one(req, test_actor()).await;
         assert!(matches!(result, Err(ApiError::Invalid(_))));
     }
 
@@ -2193,7 +3006,7 @@ mod tests {
             let cp = control_plane(ProposeOutcome::Accepted);
             let mut req = submit_request(JobId::new());
             req.preemption = Some(preemption);
-            let result = cp.submit_job(req, test_actor()).await;
+            let result = cp.submit_one(req, test_actor()).await;
             assert!(matches!(result, Err(ApiError::Invalid(_))), "{result:?}");
         }
     }
@@ -2211,7 +3024,7 @@ mod tests {
             notice_seconds: Some(301),
             notice_signal: None,
         });
-        match cp.submit_job(req, test_actor()).await {
+        match cp.submit_one(req, test_actor()).await {
             Err(ApiError::Invalid(m)) => assert!(m.contains("cap"), "{m}"),
             other => panic!("expected Invalid, got {other:?}"),
         }
@@ -2227,20 +3040,16 @@ mod tests {
                 notice_seconds,
                 notice_signal: Some("SIGTERM".to_string()),
             });
-            cp.submit_job(req, test_actor()).await.expect("accepted");
-            match consensus.proposed().as_slice() {
-                [Command::SubmitJob(submit)] => {
-                    assert_eq!(
-                        submit.job.preemption,
-                        PreemptionSpec {
-                            preemptible: true,
-                            notice: expected,
-                            notice_signal: NoticeSignal::Sigterm,
-                        }
-                    );
+            cp.submit_one(req, test_actor()).await.expect("accepted");
+            let (_, job) = only_proposed_job(&consensus);
+            assert_eq!(
+                job.preemption,
+                PreemptionSpec {
+                    preemptible: true,
+                    notice: expected,
+                    notice_signal: NoticeSignal::Sigterm,
                 }
-                other => panic!("expected one submission, got {other:?}"),
-            }
+            );
         }
     }
 
@@ -2272,13 +3081,13 @@ mod tests {
         });
         let mut retry = submit_request(job);
         retry.preemption = preemption.clone();
-        cp.submit_job(retry, test_actor()).await.expect("proposed");
+        cp.submit_one(retry, test_actor()).await.expect("proposed");
         assert_eq!(consensus.proposed().len(), 1, "reached apply");
 
         // The same notice on a fresh id is still refused.
         let mut fresh = submit_request(JobId::new());
         fresh.preemption = preemption;
-        let result = cp.submit_job(fresh, test_actor()).await;
+        let result = cp.submit_one(fresh, test_actor()).await;
         assert!(matches!(result, Err(ApiError::Invalid(_))), "{result:?}");
         assert_eq!(consensus.proposed().len(), 1, "nothing more proposed");
     }
@@ -2290,7 +3099,7 @@ mod tests {
         for raw in [uuid::Uuid::new_v4(), uuid::Uuid::from_u128(1)] {
             let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
             let result = cp
-                .submit_job(submit_request(JobId(raw)), test_actor())
+                .submit_one(submit_request(JobId(raw)), test_actor())
                 .await;
             match result {
                 Err(ApiError::Invalid(m)) => assert!(m.contains("UUIDv7"), "{m}"),
@@ -2318,7 +3127,7 @@ mod tests {
         for (job, needle) in [(stale, "ago"), (ahead, "future")] {
             let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
             consensus.set_read_index(1);
-            match cp.submit_job(submit_request(job), test_actor()).await {
+            match cp.submit_one(submit_request(job), test_actor()).await {
                 Err(ApiError::Invalid(m)) => assert!(m.contains(needle), "{m}"),
                 other => panic!("expected Invalid, got {other:?}"),
             }
@@ -2328,15 +3137,11 @@ mod tests {
         // Hours old but inside the window: a long retry loop still lands.
         let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
         let job = JobId::v7_at(now.saturating_sub(Duration::from_hours(6)), 3);
-        cp.submit_job(submit_request(job), test_actor())
+        cp.submit_one(submit_request(job), test_actor())
             .await
             .expect("accepted");
-        match consensus.proposed().as_slice() {
-            [Command::SubmitJob(submit)] => {
-                assert_eq!(submit.job.id.check_fresh(submit.submitted_at), Ok(()));
-            }
-            other => panic!("expected one submission, got {other:?}"),
-        }
+        let (submit, job) = only_proposed_job(&consensus);
+        assert_eq!(job.id.check_fresh(submit.submitted_at), Ok(()));
     }
 
     /// A retry of an already-committed submission is never refused on its
@@ -2361,20 +3166,32 @@ mod tests {
         let cp = CoordinatorControlPlane::new(Arc::clone(&consensus), views, ClusterId::new());
         consensus.set_read_index(1);
 
-        cp.submit_job(submit_request(job), test_actor())
+        cp.submit_one(submit_request(job), test_actor())
             .await
             .expect("proposed");
         assert_eq!(consensus.proposed().len(), 1, "reached apply");
     }
 
+    /// A command apply refused as a whole (only its shape can do that) is
+    /// reported as each of its jobs refused, with the reason — never as a
+    /// request-level error, since the request itself was understood.
     #[tokio::test]
-    async fn rejected_submit_maps_to_rejected() {
-        let reason = coppice_state::RejectionReason::SubmitSpecMismatch(JobId::new());
+    async fn a_whole_command_rejection_refuses_each_of_its_jobs() {
+        let reason = coppice_state::RejectionReason::InvalidCommand("bad shape".into());
         let cp = control_plane(ProposeOutcome::Rejected(reason));
         let result = cp
-            .submit_job(submit_request(JobId::new()), test_actor())
+            .submit_one(submit_request(JobId::new()), test_actor())
             .await;
-        assert!(matches!(result, Err(ApiError::Rejected(_))));
+        assert!(
+            matches!(
+                result,
+                Err(ApiError::ForwardedRejection {
+                    kind: RejectionKind::Other,
+                    ref reason,
+                }) if reason.contains("bad shape")
+            ),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -2386,7 +3203,7 @@ mod tests {
         // the HTTP layer would render as a retry target).
         let cp = control_plane(ProposeOutcome::NotLeader(Some(7)));
         let result = cp
-            .submit_job(submit_request(JobId::new()), test_actor())
+            .submit_one(submit_request(JobId::new()), test_actor())
             .await;
         assert!(matches!(
             result,
@@ -2404,7 +3221,7 @@ mod tests {
         let cp = control_plane(ProposeOutcome::NotLeader(None))
             .with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
         let result = cp
-            .submit_job(submit_request(JobId::new()), test_actor())
+            .submit_one(submit_request(JobId::new()), test_actor())
             .await;
         assert!(matches!(
             result,
@@ -2421,7 +3238,7 @@ mod tests {
 
         let job = JobId::new();
         let response = cp
-            .submit_job(submit_request(job), test_actor())
+            .submit_one(submit_request(job), test_actor())
             .await
             .expect("forwarded");
         // The leader's apply index, not one this replica made up, and the
@@ -2442,7 +3259,7 @@ mod tests {
         let cp = control_plane(ProposeOutcome::NotLeader(Some(7)))
             .with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
         let result = cp
-            .submit_job(submit_request(JobId::new()), test_actor())
+            .submit_one(submit_request(JobId::new()), test_actor())
             .await;
         assert!(matches!(
             result,
@@ -2461,7 +3278,7 @@ mod tests {
         let cp = control_plane(ProposeOutcome::NotLeader(Some(7)))
             .with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
         let result = cp
-            .submit_job(submit_request(JobId::new()), test_actor())
+            .submit_one(submit_request(JobId::new()), test_actor())
             .await;
         match result {
             Err(ApiError::Unavailable(message)) => {
@@ -2485,13 +3302,13 @@ mod tests {
 
         let job = JobId::new();
         let request = submit_request(job);
-        let first = cp.submit_job(request.clone(), test_actor()).await;
+        let first = cp.submit_one(request.clone(), test_actor()).await;
         assert!(matches!(first, Err(ApiError::Unavailable(_))));
 
         // The retry: same request, same id. The leader has it now.
         forwarder.answer(ForwardAnswer::Applied(7));
         let second = cp
-            .submit_job(request, test_actor())
+            .submit_one(request, test_actor())
             .await
             .expect("the retry resolves");
         assert_eq!(second.job, job);
@@ -2511,7 +3328,7 @@ mod tests {
         let cp = control_plane(ProposeOutcome::NotLeader(Some(7)))
             .with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
         let result = cp
-            .submit_job(submit_request(JobId::new()), test_actor())
+            .submit_one(submit_request(JobId::new()), test_actor())
             .await;
         match result {
             Err(ApiError::ForwardedRejection { reason, .. }) => {
@@ -2614,14 +3431,15 @@ mod tests {
     #[tokio::test]
     async fn validation_is_refused_locally_and_never_forwarded() {
         // A follower is not a proxy: a request that cannot be valid anywhere
-        // is refused here, before a hop is spent on it.
+        // is refused here, before a hop is spent on it. Only whole-request
+        // shape qualifies (ADR 0048): a malformed *job* is one outcome of a
+        // request the leader answers in full, so it is forwarded with it.
         let forwarder = FakeForwarder::answering(ForwardAnswer::Applied(1));
         let cp = control_plane(ProposeOutcome::NotLeader(Some(7)))
             .with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
-        let mut req = submit_request(JobId::new());
-        req.command.clear();
         assert!(matches!(
-            cp.submit_job(req, test_actor()).await,
+            cp.submit_jobs(SubmitJobsRequest { jobs: Vec::new() }, test_actor())
+                .await,
             Err(ApiError::Invalid(_))
         ));
         assert_eq!(forwarder.calls(), 0);
@@ -2630,7 +3448,7 @@ mod tests {
     /// A submission at a priority the seeded policy has no multiplier for —
     /// the shape of a request a *lagging* replica cannot judge, because the
     /// class may have been added by a policy update it has not applied yet.
-    fn submit_at_an_unconfigured_priority() -> SubmitJobRequest {
+    fn submit_at_an_unconfigured_priority() -> dto::JobSubmission {
         let mut req = submit_request(JobId::new());
         req.priority = PriorityClass(5);
         req
@@ -2649,7 +3467,7 @@ mod tests {
             .with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
 
         let response = cp
-            .submit_job(submit_at_an_unconfigured_priority(), test_actor())
+            .submit_one(submit_at_an_unconfigured_priority(), test_actor())
             .await
             .expect("forwarded, not refused");
         assert_eq!(response.log_index, 42);
@@ -2672,7 +3490,7 @@ mod tests {
         let cp = cp.with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
 
         let result = cp
-            .submit_job(submit_at_an_unconfigured_priority(), test_actor())
+            .submit_one(submit_at_an_unconfigured_priority(), test_actor())
             .await;
         assert!(matches!(result, Err(ApiError::Invalid(_))), "{result:?}");
         assert_eq!(forwarder.calls(), 0, "the leader forwards nothing");
@@ -2694,7 +3512,7 @@ mod tests {
         let cp = cp.with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
 
         let response = cp
-            .submit_job(submit_at_an_unconfigured_priority(), test_actor())
+            .submit_one(submit_at_an_unconfigured_priority(), test_actor())
             .await
             .expect("forwarded, not refused");
         assert_eq!(response.log_index, 42);
@@ -2712,7 +3530,7 @@ mod tests {
         consensus.set_read_index(5);
 
         let (result, ()) = tokio::join!(
-            cp.submit_job(submit_at_an_unconfigured_priority(), test_actor()),
+            cp.submit_one(submit_at_an_unconfigured_priority(), test_actor()),
             {
                 // `join!` polls the submission first, so by the time this runs it
                 // is parked in `at_least(5)`. This is the apply catching up under
@@ -2740,7 +3558,7 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         match cp
-            .submit_job(submit_at_an_unconfigured_priority(), test_actor())
+            .submit_one(submit_at_an_unconfigured_priority(), test_actor())
             .await
         {
             Err(ApiError::Unavailable(message)) => {
@@ -2762,7 +3580,7 @@ mod tests {
         let cp = cp.with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
 
         let result = cp
-            .submit_job(submit_at_an_unconfigured_priority(), test_actor())
+            .submit_one(submit_at_an_unconfigured_priority(), test_actor())
             .await;
         assert!(
             matches!(result, Err(ApiError::Unavailable(_))),
@@ -2781,7 +3599,7 @@ mod tests {
             .with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
 
         let result = cp
-            .submit_job(submit_at_an_unconfigured_priority(), test_actor())
+            .submit_one(submit_at_an_unconfigured_priority(), test_actor())
             .await;
         assert!(
             matches!(result, Err(ApiError::NotLeader { leader_hint: None })),
@@ -3084,7 +3902,7 @@ mod tests {
     async fn api_originated_commands_carry_the_actor() {
         let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
 
-        cp.submit_job(submit_request(JobId::new()), test_actor())
+        cp.submit_one(submit_request(JobId::new()), test_actor())
             .await
             .expect("accepted");
         cp.abort_job(
@@ -3127,7 +3945,7 @@ mod tests {
             .proposed()
             .iter()
             .map(|c| match c {
-                Command::SubmitJob(c) => c.actor.clone(),
+                Command::SubmitJobs(c) => c.actor.clone(),
                 Command::AbortJob(c) => c.actor.clone(),
                 Command::ConfigureQuotaEntity(c) => c.actor.clone(),
                 Command::UpdateAuthorization(c) => c.actor.clone(),
@@ -3149,13 +3967,11 @@ mod tests {
     #[tokio::test]
     async fn a_submission_leaves_submitted_by_for_apply_to_stamp() {
         let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
-        cp.submit_job(submit_request(JobId::new()), test_actor())
+        cp.submit_one(submit_request(JobId::new()), test_actor())
             .await
             .expect("accepted");
-        match &consensus.proposed()[0] {
-            Command::SubmitJob(c) => assert_eq!(c.job.submitted_by, None),
-            other => panic!("expected a submission, got {other:?}"),
-        }
+        let (_, job) = only_proposed_job(&consensus);
+        assert_eq!(job.submitted_by, None);
     }
 
     // ---- UpdateAuthorization is one command (ADR 0023) -------------------
@@ -3267,7 +4083,7 @@ mod tests {
         let cp = control_plane(ProposeOutcome::NotLeader(Some(7)))
             .with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
 
-        cp.submit_job(submit_request(JobId::new()), test_actor())
+        cp.submit_one(submit_request(JobId::new()), test_actor())
             .await
             .expect("forwarded");
         cp.abort_job(
@@ -3316,7 +4132,7 @@ mod tests {
             .with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
 
         match cp
-            .submit_job(submit_request(JobId::new()), test_actor())
+            .submit_one(submit_request(JobId::new()), test_actor())
             .await
         {
             Err(ApiError::ForwardedRejection { kind, reason }) => {
@@ -3398,7 +4214,7 @@ mod tests {
         QuotaEntityRef::Path(path.parse().expect("fixture path"))
     }
 
-    fn submit_by_path(path: &str) -> SubmitJobRequest {
+    fn submit_by_path(path: &str) -> dto::JobSubmission {
         let mut req = submit_request(JobId::new());
         req.quota_entity = path_ref(path);
         req
@@ -3406,10 +4222,7 @@ mod tests {
 
     /// The quota entity the single proposed submission charged.
     fn proposed_entity(consensus: &FakeConsensus) -> QuotaEntityId {
-        match consensus.proposed().as_slice() {
-            [Command::SubmitJob(submit)] => submit.job.quota_entity,
-            other => panic!("expected exactly one submission, got {other:?}"),
-        }
+        only_proposed_job(consensus).1.quota_entity
     }
 
     /// The parent the single proposed upsert carried.
@@ -3429,7 +4242,7 @@ mod tests {
         publisher.publish_now(&state_with_tree(acme, None), 2);
         consensus.set_read_index_outcome(ReadIndexOutcome::Timeout);
 
-        cp.submit_job(submit_by_path("acme"), test_actor())
+        cp.submit_one(submit_by_path("acme"), test_actor())
             .await
             .expect("resolved on the latest view");
         assert_eq!(proposed_entity(&consensus), acme);
@@ -3446,7 +4259,7 @@ mod tests {
         let (cp, consensus, mut publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
         consensus.set_read_index(5);
 
-        let (result, ()) = tokio::join!(cp.submit_job(submit_by_path("acme"), test_actor()), {
+        let (result, ()) = tokio::join!(cp.submit_one(submit_by_path("acme"), test_actor()), {
             // `join!` polls the submission first, so it is parked in
             // `at_least(5)` by the time the apply catches up under it.
             let publisher = &mut publisher;
@@ -3466,19 +4279,23 @@ mod tests {
         let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
         consensus.set_read_index(1); // the index the publisher seeded
 
-        match cp
-            .submit_job(submit_by_path("acme/eng"), test_actor())
+        let response = cp
+            .submit_jobs(
+                SubmitJobsRequest {
+                    jobs: vec![submit_by_path("acme/eng")],
+                },
+                test_actor(),
+            )
             .await
-        {
-            Err(e @ ApiError::UnresolvedQuotaEntity(_)) => {
-                assert!(e.to_string().contains("acme/eng"), "{e}");
-                assert_eq!(
-                    e.rejection_kind(),
-                    Some(coppice_api::RejectionKind::UnknownQuotaEntity)
-                );
-            }
-            other => panic!("expected the unknown-entity refusal, got {other:?}"),
-        }
+            .expect("understood");
+        let outcome = &response.jobs[0];
+        assert_eq!(outcome.status, dto::JobStatus::Refused);
+        // The 409 an unknown id earns at apply.
+        assert_eq!(outcome.code.as_deref(), Some("REJECTED"));
+        assert!(
+            outcome.message.as_deref().unwrap().contains("acme/eng"),
+            "{outcome:?}"
+        );
         assert!(consensus.proposed().is_empty(), "nothing proposed");
     }
 
@@ -3494,7 +4311,7 @@ mod tests {
         let cp = cp.with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
 
         let response = cp
-            .submit_job(submit_by_path("acme/eng"), test_actor())
+            .submit_one(submit_by_path("acme/eng"), test_actor())
             .await
             .expect("forwarded, not refused");
         assert_eq!(response.log_index, 42);
@@ -3709,9 +4526,9 @@ mod tests {
         let forwarder = FakeForwarder::answering(ForwardAnswer::Applied(42));
         let (router, _publisher) = follower_router(&forwarder);
         let body = format!(
-            r#"{{ "job": "{}", "image": "busybox", "command": ["run"],
+            r#"{{ "jobs": [{{ "job": "{}", "image": "busybox", "command": ["run"],
                  "requests": {{ "cpu_millis": 100, "memory_bytes": 0, "disk_bytes": 0 }},
-                 "quota_entity": "acme/eng" }}"#,
+                 "quota_entity": "acme/eng" }}] }}"#,
             JobId::new()
         );
         let (status, body) = send(&router, "POST", "/api/v1/jobs", body).await;
@@ -3783,9 +4600,9 @@ mod tests {
         ));
         let (router, _publisher) = follower_router(&forwarder);
         let submit = format!(
-            r#"{{ "job": "{}", "image": "busybox", "command": ["run"],
+            r#"{{ "jobs": [{{ "job": "{}", "image": "busybox", "command": ["run"],
                  "requests": {{ "cpu_millis": 100, "memory_bytes": 0, "disk_bytes": 0 }},
-                 "quota_entity": "acme/nope" }}"#,
+                 "quota_entity": "acme/nope" }}] }}"#,
             JobId::new()
         );
         let (status, body) = send(&router, "POST", "/api/v1/jobs", submit).await;

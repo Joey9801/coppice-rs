@@ -15,9 +15,9 @@ use coppice_core::time::{Duration, Timestamp};
 use coppice_state::authz::{Actor, Binding, Role, Subject};
 use coppice_state::command::{
     AbortJob, AllocationSpec, BumpClusterVersion, CommitPlacements, ConfigureQuotaEntity,
-    DispatchAttempt, EvictNodes, IntervalRenewal, Placement, RecordAttemptExited,
+    DispatchAttempt, EvictNodes, IntervalRenewal, JobSubmission, Placement, RecordAttemptExited,
     RecordAttemptOutcome, RecordAttemptStarted, RegisterNode, RenewIntervalCharges, SetNodeDrain,
-    SetNodeDraining, SubmitJob, UpdateAuthorization, UpdatePolicy,
+    SetNodeDraining, SubmitJobs, UpdateAuthorization, UpdatePolicy,
 };
 use coppice_state::{Applied, Command, PolicyConfig, StateMachine};
 use uuid::Uuid;
@@ -64,7 +64,16 @@ pub fn qid(n: u128) -> QuotaEntityId {
 
 pub fn apply_ok(sm: &mut StateMachine, cmd: Command) -> Applied {
     match sm.apply(&cmd) {
-        Ok(applied) => applied,
+        Ok(applied) => {
+            // A submission whose job was refused applied, but did not do
+            // what the caller expected (ADR 0048: refusals are per job).
+            for outcome in &applied.jobs {
+                if let coppice_state::JobOutcome::Refused(reason) = outcome {
+                    panic!("expected accept, got a refused job {reason}: {cmd:?}");
+                }
+            }
+            applied
+        }
         Err(reason) => panic!("expected accept, got rejection {reason}: {cmd:?}"),
     }
 }
@@ -204,27 +213,66 @@ pub fn submit_cmd_full(
     env: coppice_core::env::JobEnv,
     preemption: coppice_core::preemption::PreemptionSpec,
 ) -> Command {
-    Command::SubmitJob(SubmitJob {
-        job: Job {
-            id: job,
-            image: "registry/img:latest".into(),
-            command: vec!["run".into()],
-            entrypoint: None,
-            requests,
-            priority: PriorityClass(0),
-            max_runtime: max_runtime_s.map(Duration::from_secs),
-            quota_entity: ROOT,
-            retry,
-            abort_requested: None,
-            submitted_by: None,
-            metadata: Default::default(),
-            env,
-            preemption,
-        },
-        multiplier: PriorityMultiplier::ONE,
+    Command::SubmitJobs(SubmitJobs {
+        jobs: vec![JobSubmission {
+            job: Job {
+                id: job,
+                image: "registry/img:latest".into(),
+                command: vec!["run".into()],
+                entrypoint: None,
+                requests,
+                priority: PriorityClass(0),
+                max_runtime: max_runtime_s.map(Duration::from_secs),
+                quota_entity: ROOT,
+                retry,
+                abort_requested: None,
+                submitted_by: None,
+                metadata: Default::default(),
+                env,
+                preemption,
+            },
+            multiplier: PriorityMultiplier::ONE,
+        }],
         submitted_at: base_ts(),
         actor: None,
     })
+}
+
+/// The `SubmitJobs` inside a command built by the `submit_cmd*` helpers.
+pub fn submit_mut(cmd: &mut Command) -> &mut SubmitJobs {
+    match cmd {
+        Command::SubmitJobs(c) => c,
+        other => panic!("not a submission: {other:?}"),
+    }
+}
+
+/// The one job of a command built by the `submit_cmd*` helpers.
+pub fn job_mut(cmd: &mut Command) -> &mut Job {
+    &mut submit_mut(cmd).jobs[0].job
+}
+
+/// Apply a one-job submission and report a refusal of its job as an `Err`
+/// carrying the job's reason (ADR 0048: a refused job is a per-job outcome of
+/// an applied command, not a rejection of the command). Whole-command
+/// rejections pass through unchanged.
+pub fn apply_job(
+    sm: &mut StateMachine,
+    cmd: &Command,
+) -> Result<Applied, coppice_state::RejectionReason> {
+    let applied = sm.apply(cmd)?;
+    match applied.jobs.as_slice() {
+        [coppice_state::JobOutcome::Refused(reason)] => Err(reason.clone()),
+        _ => Ok(applied),
+    }
+}
+
+/// What a one-job submission applies as when its job is an idempotent repeat
+/// (ADR 0026): no events, and the one job reported as already submitted.
+pub fn already_submitted() -> Applied {
+    Applied {
+        events: Vec::new(),
+        jobs: vec![coppice_state::JobOutcome::AlreadySubmitted],
+    }
 }
 
 pub fn placement(
@@ -362,7 +410,7 @@ pub fn principal_binding(sub: &str, role: Role, scope: Option<QuotaEntityId>) ->
 /// fails to compile here rather than silently applying unauthorized.
 pub fn with_actor(command: Command, actor: Actor) -> Command {
     match command {
-        Command::SubmitJob(c) => Command::SubmitJob(SubmitJob {
+        Command::SubmitJobs(c) => Command::SubmitJobs(SubmitJobs {
             actor: Some(actor),
             ..c
         }),

@@ -99,8 +99,7 @@ fn a_retry_leaving_the_notice_to_the_floor_matches_its_original() {
     );
     // A different declaration under the same id is a mismatch.
     assert_eq!(
-        sm.apply(&submit(1, Some(3_600), spec(false, None)))
-            .unwrap_err(),
+        apply_job(&mut sm, &submit(1, Some(3_600), spec(false, None))).unwrap_err(),
         RejectionReason::SubmitSpecMismatch(jid(1))
     );
 }
@@ -124,8 +123,7 @@ fn a_retry_after_the_floor_moves_still_matches_its_original() {
         .is_empty());
     // An explicit, different notice is a different submission.
     assert_eq!(
-        sm.apply(&submit(1, Some(3_600), spec(true, Some(90))))
-            .unwrap_err(),
+        apply_job(&mut sm, &submit(1, Some(3_600), spec(true, Some(90)))).unwrap_err(),
         RejectionReason::SubmitSpecMismatch(jid(1))
     );
     // A fresh job left to the floor gets the new one.
@@ -140,9 +138,8 @@ fn a_retry_after_the_floor_moves_still_matches_its_original() {
 fn a_notice_outside_the_policy_bounds_is_refused_at_apply() {
     let mut sm = setup();
     for notice_s in [59, 301] {
-        let r = sm
-            .apply(&submit(1, Some(3_600), spec(true, Some(notice_s))))
-            .unwrap_err();
+        let r =
+            apply_job(&mut sm, &submit(1, Some(3_600), spec(true, Some(notice_s)))).unwrap_err();
         assert!(
             matches!(r, RejectionReason::InvalidJobPreemption(_)),
             "notice {notice_s}: {r:?}"
@@ -159,15 +156,11 @@ fn the_reserved_env_prefix_is_refused_at_apply() {
     let env: JobEnv = [("COPPICE_ATTEMPT_ID".to_string(), "x".to_string())]
         .into_iter()
         .collect();
-    let r = sm
-        .apply(&submit_cmd_with_env(
-            jid(1),
-            cpu(1_000),
-            None,
-            RetryPolicy::default(),
-            env,
-        ))
-        .unwrap_err();
+    let r = apply_job(
+        &mut sm,
+        &submit_cmd_with_env(jid(1), cpu(1_000), None, RetryPolicy::default(), env),
+    )
+    .unwrap_err();
     assert!(matches!(r, RejectionReason::InvalidJobEnv(_)), "{r:?}");
 }
 
@@ -216,9 +209,7 @@ fn an_entity_switch_governs_placement_and_never_reaches_a_placed_attempt() {
     // effectively preemptible.
     apply_ok(&mut sm, set_switch(ROOT, None, Some(false)));
     let mut job = submit(1, Some(3_600), spec(true, None));
-    if let Command::SubmitJob(s) = &mut job {
-        s.job.quota_entity = leaf;
-    }
+    job_mut(&mut job).quota_entity = leaf;
     apply_ok(&mut sm, job);
     place(&mut sm, 1);
     assert!(!sm.attempts[&aid(11)].effective_preemptible);

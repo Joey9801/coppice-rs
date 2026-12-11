@@ -242,3 +242,15 @@ pub const AGENT_LIVENESS_DEADLINE: Duration = Duration::from_secs(90);
 /// above that. Set explicitly so tonic's implicit 4 MiB decode default never
 /// applies.
 pub const ADMIN_GRPC_MAX_MESSAGE: ByteSize = ByteSize::from_mib(32);
+
+/// The most bytes one `SubmitJobs` command may encode to (ADR 0048), the
+/// leader's internal per-entry cap alongside
+/// [`MAX_JOBS_PER_COMMAND`](coppice_core::job::MAX_JOBS_PER_COMMAND).
+///
+/// The leader splits every submission into commands within both caps, so no
+/// submission makes a Raft entry larger than this, whatever its API size. It
+/// is sized to replicate well inside one AppendEntries timeout (openraft's
+/// `heartbeat_interval`, 300 ms by default) and matches the transport's byte
+/// budget ([`coppice_consensus::APPEND_ENTRIES_BYTE_BUDGET`]). A single job
+/// that encodes to more than this on its own is refused.
+pub const MAX_SUBMISSION_COMMAND_BYTES: usize = 1024 * 1024;

@@ -330,14 +330,58 @@ mod tests {
         let cli = Cli::parse_from(["coppice", "job", "submit", "job.toml"]);
         match cli.command {
             Command::Job(job::JobArgs {
-                command: job::JobCommand::Submit { spec, job },
+                command: job::JobCommand::Submit { specs, jobs },
                 ..
             }) => {
-                assert_eq!(spec, PathBuf::from("job.toml"));
-                assert!(job.is_none());
+                assert_eq!(specs, vec![PathBuf::from("job.toml")]);
+                assert!(jobs.is_empty());
             }
             other => panic!("expected job submit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn job_submit_parses_several_specs() {
+        let cli = Cli::parse_from(["coppice", "job", "submit", "a.toml", "b.toml"]);
+        match cli.command {
+            Command::Job(job::JobArgs {
+                command: job::JobCommand::Submit { specs, jobs },
+                ..
+            }) => {
+                assert_eq!(
+                    specs,
+                    vec![PathBuf::from("a.toml"), PathBuf::from("b.toml")]
+                );
+                assert!(jobs.is_empty());
+            }
+            other => panic!("expected job submit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn job_submit_takes_one_job_id_per_spec() {
+        let a = "job-0193c4a0-0000-7000-8000-000000000001";
+        let b = "job-0193c4a0-0000-7000-8000-000000000002";
+        let cli = Cli::parse_from([
+            "coppice", "job", "submit", "a.toml", "b.toml", "--job", a, "--job", b,
+        ]);
+        match cli.command {
+            Command::Job(job::JobArgs {
+                command: job::JobCommand::Submit { jobs, .. },
+                ..
+            }) => {
+                assert_eq!(
+                    jobs.iter().map(|j| j.to_string()).collect::<Vec<_>>(),
+                    vec![a, b]
+                );
+            }
+            other => panic!("expected job submit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn job_submit_requires_a_spec() {
+        assert!(Cli::try_parse_from(["coppice", "job", "submit"]).is_err());
     }
 
     #[test]

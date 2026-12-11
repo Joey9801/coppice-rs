@@ -1804,14 +1804,31 @@ impl From<Resources> for coppice_core::resource::Resources {
     }
 }
 
-/// `POST /api/v1/jobs`.
+/// `POST /api/v1/jobs` (ADR 0048): one submission of up to
+/// [`MAX_JOBS_PER_SUBMISSION`](coppice_core::job::MAX_JOBS_PER_SUBMISSION)
+/// jobs. A single job is a list of one.
 ///
-/// The client-minted `job` id is the submission's idempotency identity
+/// **Not atomic.** Each job is judged on its own: the ones that pass are
+/// submitted, and the response reports every job's outcome, refusals
+/// included. Each job's client-minted id is its own idempotency identity
+/// (ADR 0026), so resending a whole submission after an unknown outcome is
+/// safe: committed jobs come back as `already_submitted`, and a refused job
+/// is refused again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitJobsRequest {
+    /// Non-empty and at most `MAX_JOBS_PER_SUBMISSION`. A job id repeated
+    /// within the list is refused after its first occurrence.
+    pub jobs: Vec<JobSubmission>,
+}
+
+/// One job within a [`SubmitJobsRequest`].
+///
+/// The client-minted `job` id is the job's idempotency identity
 /// (ADR 0026): retrying after a timeout, connection loss, or leader change
-/// re-sends the identical request, and a repeat whose first attempt already
-/// committed resolves to the same job — success with the original `JobId`,
-/// never a second job. Reusing an id with a *different* payload is
-/// rejected.
+/// re-sends the identical job, and a repeat whose first attempt already
+/// committed resolves to the same job — never a second one. Reusing an id
+/// with a *different* payload is rejected.
 ///
 /// `deny_unknown_fields`: on a write, an unrecognized key is a client bug
 /// — a typo (`"max_runtme_seconds"`) or wrong casing
@@ -1825,7 +1842,7 @@ impl From<Resources> for coppice_core::resource::Resources {
 /// the request, never a resolution of it).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SubmitJobRequest {
+pub struct JobSubmission {
     /// Client-minted job identity (`job-<uuid>`, ADR 0024) — required.
     /// Mint a fresh id per logical submission; reuse it verbatim on every
     /// retry.
@@ -1889,15 +1906,95 @@ pub struct PreemptionRequest {
     pub notice_signal: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct SubmitJobResponse {
-    /// Echo of the client-minted id from the request.
-    pub job: JobId,
-    /// Raft log index at which this request's command applied. Pair it
-    /// with `?min_index=` on a subsequent read for read-your-writes
-    /// (ADR 0007). On an idempotent repeat this is the repeat's own apply
-    /// index — ≥ the original commit, so still a valid cursor.
+/// The answer to a submission that was understood (ADR 0048): one outcome
+/// per job, in request order. A refused job is an outcome here, not a request
+/// error — whole-request errors are only for what is not about any one job
+/// (a malformed body, one over the limits, no leader, unavailable).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitJobsResponse {
+    /// A Raft log index at or after every job this submission committed.
+    /// Pair it with `?min_index=` on a subsequent read for read-your-writes
+    /// (ADR 0007). When nothing was committed it is the index the leader
+    /// judged the submission at.
     pub log_index: u64,
+    /// One per submitted job, in request order.
+    pub jobs: Vec<JobOutcome>,
+}
+
+/// What became of one job of a submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOutcome {
+    /// The job's client-minted id, echoed.
+    pub job: JobId,
+    pub status: JobStatus,
+    /// For `refused` and `unknown`: the error code a whole request refused
+    /// for the same reason would carry (`INVALID_ARGUMENT`,
+    /// `PERMISSION_DENIED`, `REJECTED`; `UNAVAILABLE` for `unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// For `refused` and `unknown`: why, for a human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// The status of one job of a submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    /// Newly submitted and queued.
+    Submitted,
+    /// An identical earlier submission of this id already committed
+    /// (ADR 0026); nothing changed.
+    AlreadySubmitted,
+    /// Refused; nothing changed for this job. Resending it unchanged is
+    /// refused again.
+    Refused,
+    /// The submission stopped before this job's outcome was known (a leader
+    /// change or a timeout partway through). It may or may not have
+    /// committed; resend it.
+    Unknown,
+}
+
+impl JobOutcome {
+    pub fn submitted(job: JobId) -> Self {
+        JobOutcome {
+            job,
+            status: JobStatus::Submitted,
+            code: None,
+            message: None,
+        }
+    }
+
+    pub fn already_submitted(job: JobId) -> Self {
+        JobOutcome {
+            job,
+            status: JobStatus::AlreadySubmitted,
+            code: None,
+            message: None,
+        }
+    }
+
+    /// Refused for `fault`, with the code a whole request refused the same
+    /// way would carry.
+    pub fn refused(job: JobId, fault: crate::ItemFault, message: impl Into<String>) -> Self {
+        JobOutcome {
+            job,
+            status: JobStatus::Refused,
+            code: Some(super::error::item_code(fault).as_str().to_string()),
+            message: Some(message.into()),
+        }
+    }
+
+    /// Unresolved: the submission stopped before this job's outcome was
+    /// known.
+    pub fn unknown(job: JobId, message: impl Into<String>) -> Self {
+        JobOutcome {
+            job,
+            status: JobStatus::Unknown,
+            code: Some(super::error::ErrorCode::Unavailable.as_str().to_string()),
+            message: Some(message.into()),
+        }
+    }
 }
 
 /// `POST /api/v1/jobs/{job}/abort` — commits a desired-state transition;
@@ -2055,17 +2152,17 @@ pub struct RemoveNodeResponse {}
 /// `ConfigureQuotaEntity` command (no delete in v1).
 ///
 /// The client mints `entity` and it is **required**, mirroring
-/// `SubmitJobRequest.job` (ADR 0026): the id is the upsert's idempotency
+/// `JobSubmission.job` (ADR 0026): the id is the upsert's idempotency
 /// identity, so a retry after an unknown outcome re-sends the same request
 /// and lands on the same entity rather than creating a second one. This
 /// deviates deliberately from `types.ts`'s nullable `entity` (which sketched
 /// a server-mint-on-create path): the replicated `ConfigureQuotaEntity`
 /// command has no server-minting path — its `entity` is always required —
-/// and matching `SubmitJob` keeps id minting uniformly client-side.
+/// and matching `SubmitJobs` keeps id minting uniformly client-side.
 ///
 /// `entity` stays an id even under ADR 0045: it is the upsert's idempotency
 /// identity. `parent` is a [`QuotaEntityRef`], carried unresolved to the
-/// leader exactly as [`SubmitJobRequest`]'s entity is.
+/// leader exactly as [`JobSubmission`]'s entity is.
 ///
 /// `deny_unknown_fields`: like every write body, a typo must be
 /// `INVALID_ARGUMENT`, not a silently defaulted field.
@@ -2097,14 +2194,14 @@ pub struct ConfigureQuotaEntityRequest {
 }
 
 /// `POST /api/v1/quota-entities` response — the echoed entity id plus the
-/// apply's `log_index`, shaped like [`SubmitJobResponse`], plus the entity's
+/// apply's `log_index`, shaped like [`SubmitJobsResponse`], plus the entity's
 /// `path`.
 ///
 /// `types.ts` sketches a full `QuotaEntityNode` here, but the write path
 /// (propose → committed decision) returns only the log index, not a fresh
 /// projected view; echoing the id + `log_index` lets the caller pair the
 /// write with a strong `GET /api/v1/quota-entities/{entity}?min_index=…`
-/// for read-your-writes (ADR 0007), the same pattern `SubmitJob` uses.
+/// for read-your-writes (ADR 0007), the same pattern `SubmitJobs` uses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigureQuotaEntityResponse {
     /// Echo of the client-minted id from the request.
@@ -3184,7 +3281,7 @@ mod tests {
     fn minimal_submit_request_deserializes_with_defaults() {
         let job = JobId::new();
         let entity = QuotaEntityId::new();
-        let req: SubmitJobRequest = serde_json::from_value(serde_json::json!({
+        let req: JobSubmission = serde_json::from_value(serde_json::json!({
             "job": job.to_string(),
             "image": "busybox",
             "command": ["run"],
@@ -3204,7 +3301,7 @@ mod tests {
 
     #[test]
     fn submit_request_carries_an_explicit_env_map() {
-        let req: SubmitJobRequest = serde_json::from_value(serde_json::json!({
+        let req: JobSubmission = serde_json::from_value(serde_json::json!({
             "job": JobId::new().to_string(),
             "image": "busybox",
             "command": ["run"],
@@ -3228,7 +3325,7 @@ mod tests {
         // Omitting a required field (here `requests`) is a deserialization
         // error, not a silent default — the DTO owns required-ness, unlike
         // proto3 JSON where every field is optional on the wire.
-        let result: Result<SubmitJobRequest, _> = serde_json::from_value(serde_json::json!({
+        let result: Result<JobSubmission, _> = serde_json::from_value(serde_json::json!({
             "job": JobId::new().to_string(),
             "image": "busybox",
             "command": ["run"],
@@ -3250,27 +3347,67 @@ mod tests {
         // A top-level typo would otherwise silently default the real field.
         let mut typo = base.clone();
         typo["max_runtme_seconds"] = serde_json::json!(3_600);
-        assert!(serde_json::from_value::<SubmitJobRequest>(typo).is_err());
+        assert!(serde_json::from_value::<JobSubmission>(typo).is_err());
 
         // Wrong casing is the same failure mode, not an alias.
         let mut cased = base.clone();
         cased["maxRuntimeSeconds"] = serde_json::json!(3_600);
-        assert!(serde_json::from_value::<SubmitJobRequest>(cased).is_err());
+        assert!(serde_json::from_value::<JobSubmission>(cased).is_err());
 
         // Nested request objects are strict too.
         let mut nested = base;
         nested["requests"]["cpu_milis"] = serde_json::json!(1);
-        assert!(serde_json::from_value::<SubmitJobRequest>(nested).is_err());
+        assert!(serde_json::from_value::<JobSubmission>(nested).is_err());
+    }
+
+    #[test]
+    fn a_submission_is_a_list_of_jobs_and_nothing_else() {
+        let job = serde_json::json!({
+            "job": JobId::new().to_string(),
+            "image": "busybox",
+            "command": ["run"],
+            "requests": { "cpu_millis": 1000, "memory_bytes": 0, "disk_bytes": 0 },
+            "quota_entity": QuotaEntityId::new().to_string(),
+        });
+        let req: SubmitJobsRequest =
+            serde_json::from_value(serde_json::json!({ "jobs": [job.clone(), job.clone()] }))
+                .expect("a list of jobs");
+        assert_eq!(req.jobs.len(), 2);
+
+        // A bare job — the pre-ADR 0048 body — is not a submission.
+        assert!(serde_json::from_value::<SubmitJobsRequest>(job.clone()).is_err());
+        // Nor is a submission with a stray top-level key.
+        assert!(serde_json::from_value::<SubmitJobsRequest>(
+            serde_json::json!({ "jobs": [job], "defaults": {} })
+        )
+        .is_err());
     }
 
     #[test]
     fn submit_response_serializes_ids_bare_and_ints_as_numbers() {
         let job: JobId = "job-00000000-0000-0000-0000-000000000001".parse().unwrap();
-        let json = serde_json::to_value(SubmitJobResponse { job, log_index: 7 }).unwrap();
+        let json = serde_json::to_value(SubmitJobsResponse {
+            jobs: vec![
+                JobOutcome::submitted(job),
+                JobOutcome::already_submitted(job),
+                JobOutcome::refused(job, crate::ItemFault::Invalid, "missing command"),
+                JobOutcome::unknown(job, "leader lost"),
+            ],
+            log_index: 7,
+        })
+        .unwrap();
+        let id = "job-00000000-0000-0000-0000-000000000001";
         assert_eq!(
             json,
             serde_json::json!({
-                "job": "job-00000000-0000-0000-0000-000000000001",
+                "jobs": [
+                    { "job": id, "status": "submitted" },
+                    { "job": id, "status": "already_submitted" },
+                    { "job": id, "status": "refused", "code": "INVALID_ARGUMENT",
+                      "message": "missing command" },
+                    { "job": id, "status": "unknown", "code": "UNAVAILABLE",
+                      "message": "leader lost" },
+                ],
                 "log_index": 7,
             })
         );

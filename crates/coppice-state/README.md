@@ -28,7 +28,7 @@ the fixed-point integer arithmetic (µCU, exact-composition decay, no floats)
 that keeps quota accounting replica-identical.
 
 Every apply is also **bounded work**: the quota-ancestor walk is depth-capped
-(`QUOTA_TREE_DEPTH_CAP`), batch commands validate all-or-nothing, and no
+(`QUOTA_TREE_DEPTH_CAP`), batch commands validate all-or-nothing (`SubmitJobs` alone judges each job on its own, ADR 0048), and no
 command can turn apply into an unbounded loop.
 
 ## The command catalog
@@ -36,7 +36,7 @@ command can turn apply into an unbounded loop.
 [`Command`](src/command.rs) is the versioned enum of every log mutation,
 grouped by proposer:
 
-- **API** — `SubmitJob`, `AbortJob`.
+- **API** — `SubmitJobs`, `AbortJob`.
 - **Scheduler** — `CommitPlacements` (one pass's atomic batch of placements
   and revocations), `DispatchAttempt`.
 - **Agent ingestion** — `RecordAttemptStarted` / `RecordAttemptExited` /

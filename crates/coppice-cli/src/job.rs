@@ -13,7 +13,7 @@
 //! mirrors the daemon config files' conventions (ADR 0020) —
 //! `deny_unknown_fields` so a typo fail-stops, humane duration strings, and
 //! byte-size units — and which converts into a
-//! [`coppice_client::SubmitJobRequest`].
+//! [`coppice_client::JobSubmission`].
 //!
 //! A spec file looks like:
 //!
@@ -82,16 +82,16 @@ use serde::Deserialize;
 
 use coppice_client::{
     paths, AbortJobRequest, AttemptId, Client, FollowOptions, JobCursor, JobDetail, JobEnv,
-    JobFilter, JobId, JobMetadata, JobPhase, ListJobsParams, ListJobsResponse, LogAvailability,
-    LogEntry, LogOrder, LogSourceRecord, LogStreamName, LogsParams, NodeId, NoticeSignal,
-    PreemptReason, PreemptionRequest, PriorityClass, QuotaEntityRef, ReplaceJobMetadataRequest,
-    RequestsResource, Resources, RetryPolicy, SubmitJobRequest, TimelineEvent, TimelineEventBody,
-    TimelineParams, Timestamp, UpdateJobMetadataRequest, UsageAvailability, UsageParams,
-    UsagePoint, UsageSourceRecord,
+    JobFilter, JobId, JobMetadata, JobPhase, JobStatus, JobSubmission, ListJobsParams,
+    ListJobsResponse, LogAvailability, LogEntry, LogOrder, LogSourceRecord, LogStreamName,
+    LogsParams, NodeId, NoticeSignal, PreemptReason, PreemptionRequest, PriorityClass,
+    QuotaEntityRef, ReplaceJobMetadataRequest, RequestsResource, Resources, RetryPolicy,
+    TimelineEvent, TimelineEventBody, TimelineParams, Timestamp, UpdateJobMetadataRequest,
+    UsageAvailability, UsageParams, UsagePoint, UsageSourceRecord,
 };
 use coppice_core::bytes::ByteSize;
 
-use crate::client::{ctx, print_json, render_table, ApiConnection, ApiResultExt};
+use crate::client::{api_error, ctx, print_json, render_table, ApiConnection, ApiResultExt};
 
 // ---------------------------------------------------------------------------
 // Spec file
@@ -101,7 +101,7 @@ use crate::client::{ctx, print_json, render_table, ApiConnection, ApiResultExt};
 ///
 /// `deny_unknown_fields` so a typo (`comand`, `max_runtme`) fail-stops naming
 /// the offending key rather than silently defaulting — the same posture the
-/// wire [`SubmitJobRequest`] takes on the server side.
+/// wire [`JobSubmission`] takes on the server side.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobSpec {
@@ -270,10 +270,10 @@ impl JobSpec {
     /// Convert the (validated) spec into the wire request, threading in the
     /// client-minted job id (the idempotency key, ADR 0026).
     ///
-    /// `SubmitJobRequest` is `#[non_exhaustive]`, so it is built through its
+    /// `JobSubmission` is `#[non_exhaustive]`, so it is built through its
     /// constructor and `with_*` builders rather than a struct literal.
-    pub fn request(&self, job: JobId) -> SubmitJobRequest {
-        let mut request = SubmitJobRequest::new(
+    pub fn request(&self, job: JobId) -> JobSubmission {
+        let mut request = JobSubmission::new(
             job,
             self.image.clone(),
             self.command.clone(),
@@ -354,16 +354,30 @@ pub enum JobCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Submit a job from a TOML spec file.
+    /// Submit jobs from TOML spec files, one job per file.
+    ///
+    /// The files go in one submission, which is not atomic: each file is
+    /// judged on its own, so a refused file is reported and the rest are
+    /// still submitted. The command exits non-zero if any file was refused or
+    /// its outcome is unknown. A submission takes at most 4,096 jobs and
+    /// 16 MiB; more files than that are sent as several submissions in order
+    /// (ADR 0048).
+    ///
+    /// Each job's id is its idempotency key (ADR 0026), so a retry is safe
+    /// only with the *same* ids: re-running without `--job` mints new ones and
+    /// would submit jobs that already committed a second time. When an
+    /// outcome is unknown, the command prints the exact re-run line, ids
+    /// included.
     Submit {
-        /// Path to the job spec (`.toml`).
-        spec: PathBuf,
-        /// Explicit job id for idempotent resubmission (`job-<uuid>`). The
-        /// client-minted id is the submission's idempotency key (ADR 0026):
-        /// re-submitting with the same id and payload resolves to the same
-        /// job. Defaults to a fresh id.
-        #[arg(long)]
-        job: Option<JobId>,
+        /// Paths to the job specs (`.toml`).
+        #[arg(required = true)]
+        specs: Vec<PathBuf>,
+        /// Explicit job ids (`job-<uuid>`) for idempotent resubmission: none
+        /// (fresh ids are minted), or exactly one per spec file, in the same
+        /// order. Re-submitting a job with the same id and payload resolves
+        /// to the same job.
+        #[arg(long = "job")]
+        jobs: Vec<JobId>,
     },
     /// Show a job's current status.
     Status {
@@ -688,7 +702,7 @@ pub async fn run(args: JobArgs) -> Result<()> {
             cursor,
             json,
         } => list(&client, &filter, limit, cursor.as_deref(), json).await,
-        JobCommand::Submit { spec, job } => submit(&client, &spec, job).await,
+        JobCommand::Submit { specs, jobs } => submit(&client, &specs, &jobs).await,
         JobCommand::Status { job } => status(&client, job).await,
         JobCommand::Logs {
             job,
@@ -857,19 +871,179 @@ fn metadata_name(metadata: &JobMetadata) -> String {
     }
 }
 
-async fn submit(client: &Client, spec_path: &Path, job: Option<JobId>) -> Result<()> {
-    let spec = JobSpec::load(spec_path)?;
-    let job = job.unwrap_or_else(JobId::new);
-    let request = spec.request(job);
-    let submitted = client
-        .submit_job(&request)
-        .await
-        .api_ctx(ctx("submitting job", "reading submit response"))?;
-    println!(
-        "submitted {} (log index {})",
-        submitted.job, submitted.log_index
+async fn submit(client: &Client, spec_paths: &[PathBuf], ids: &[JobId]) -> Result<()> {
+    if !ids.is_empty() && ids.len() != spec_paths.len() {
+        anyhow::bail!(
+            "--job is given once per spec file, in the same order: {} id(s) for {} file(s)",
+            ids.len(),
+            spec_paths.len()
+        );
+    }
+    let ids: Vec<JobId> = if ids.is_empty() {
+        spec_paths.iter().map(|_| JobId::new()).collect()
+    } else {
+        ids.to_vec()
+    };
+    let jobs = spec_paths
+        .iter()
+        .zip(&ids)
+        .map(|(path, &id)| Ok(JobSpec::load(path)?.request(id)))
+        .collect::<Result<Vec<_>>>()?;
+    match client.submit_jobs_in_chunks(&jobs).await {
+        Ok(responses) => {
+            let report = SubmitReport::new(spec_paths, &responses);
+            report.print();
+            if report.unknown > 0 {
+                eprintln!("{}", retry_line(spec_paths, &ids));
+            }
+            report.into_result()
+        }
+        Err(failure) => {
+            // Whatever was answered before the failing chunk has outcomes the
+            // operator needs as much as the error — and every job from the
+            // failing chunk on was not answered, so its id is printed too:
+            // without it, no retry could avoid resubmitting a job that did
+            // commit.
+            SubmitReport::new(spec_paths, &failure.committed).print();
+            for (path, id) in spec_paths.iter().zip(&ids).skip(failure.failed.start) {
+                eprintln!("not answered {} ({id})", path.display());
+            }
+            eprintln!("{}", retry_line(spec_paths, &ids));
+            let mut err = api_error(
+                failure.error,
+                ctx("submitting jobs", "reading submit response"),
+            );
+            if failure.failed.start > 0 {
+                err = err.context(format!(
+                    "the first {} job(s) were answered; jobs from {} on were not",
+                    failure.failed.start,
+                    spec_paths[failure.failed.start].display()
+                ));
+            }
+            Err(err)
+        }
+    }
+}
+
+/// The re-run that retries a submission without duplicating anything: the
+/// same files with the same ids, in order. Every job that already committed
+/// then answers `already submitted`.
+fn retry_line(spec_paths: &[PathBuf], ids: &[JobId]) -> String {
+    let mut line = String::from(
+        "to retry without submitting any job twice, re-run with the same ids:\n  coppice job submit",
     );
-    Ok(())
+    for path in spec_paths {
+        line.push(' ');
+        line.push_str(&path.display().to_string());
+    }
+    for id in ids {
+        line.push_str(&format!(" --job {id}"));
+    }
+    line
+}
+
+/// The per-job lines of a submission and its tallies, built apart from the
+/// printing so the wording is unit-testable.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SubmitReport {
+    /// Lines for stdout: submitted and already-submitted jobs.
+    out: Vec<String>,
+    /// Lines for stderr: refused and unknown jobs.
+    err: Vec<String>,
+    total: usize,
+    refused: usize,
+    unknown: usize,
+}
+
+impl SubmitReport {
+    /// `responses` are in chunk order and together answer `spec_paths` in
+    /// order, so the running job index names the file.
+    fn new(spec_paths: &[PathBuf], responses: &[coppice_client::SubmitJobsResponse]) -> Self {
+        let mut report = SubmitReport::default();
+        let mut index = 0;
+        for response in responses {
+            for outcome in &response.jobs {
+                let path = spec_paths
+                    .get(index)
+                    .map_or_else(|| "?".to_string(), |p| p.display().to_string());
+                index += 1;
+                report.total += 1;
+                let id = outcome.job;
+                let detail = || {
+                    format!(
+                        "{} ({})",
+                        outcome.message.as_deref().unwrap_or("no reason given"),
+                        outcome
+                            .code
+                            .as_ref()
+                            .map_or_else(|| "no code".to_string(), |c| c.to_string()),
+                    )
+                };
+                match &outcome.status {
+                    JobStatus::Submitted => report.out.push(format!(
+                        "submitted {id} ({path}, log index {})",
+                        response.log_index
+                    )),
+                    JobStatus::AlreadySubmitted => {
+                        report.out.push(format!("already submitted {id} ({path})"))
+                    }
+                    JobStatus::Refused => {
+                        report.refused += 1;
+                        report
+                            .err
+                            .push(format!("refused {path} ({id}): {}", detail()));
+                    }
+                    other => {
+                        // `unknown`, or a status this client predates: either
+                        // way the job is not known to be submitted.
+                        report.unknown += 1;
+                        let label = if *other == JobStatus::Unknown {
+                            "unknown".to_string()
+                        } else {
+                            format!("unknown status {other}")
+                        };
+                        report
+                            .err
+                            .push(format!("{label} {path} ({id}): {}", detail()));
+                    }
+                }
+            }
+        }
+        report
+    }
+
+    fn print(&self) {
+        for line in &self.out {
+            println!("{line}");
+        }
+        for line in &self.err {
+            eprintln!("{line}");
+        }
+    }
+
+    /// `Err` summarising any refused or unknown job, after everything was
+    /// printed.
+    fn into_result(self) -> Result<()> {
+        let mut parts = Vec::new();
+        if self.refused > 0 {
+            parts.push(format!(
+                "{} of {} jobs were refused",
+                self.refused, self.total
+            ));
+        }
+        if self.unknown > 0 {
+            parts.push(format!(
+                "{} outcome{} unknown \u{2014} re-run with the same ids to retry",
+                self.unknown,
+                if self.unknown == 1 { "" } else { "s" }
+            ));
+        }
+        if parts.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(parts.join("; ")))
+        }
+    }
 }
 
 async fn status(client: &Client, job: JobId) -> Result<()> {
@@ -1950,7 +2124,7 @@ empty = ""
     }
 
     /// A spec with no `[metadata]` table converts to the empty map, matching
-    /// the wire default (`SubmitJobRequest::metadata`'s default).
+    /// the wire default (`JobSubmission::metadata`'s default).
     #[test]
     fn absent_metadata_table_is_the_empty_map() {
         let spec = parse(MINIMAL_SPEC).expect("minimal spec parses");
@@ -2001,7 +2175,7 @@ EMPTY = ""
     }
 
     /// A spec with no `[env]` table converts to the empty map, matching the
-    /// wire default (`SubmitJobRequest::env`'s `#[serde(default)]`).
+    /// wire default (`JobSubmission::env`'s `#[serde(default)]`).
     #[test]
     fn absent_env_table_is_the_empty_map() {
         let spec = parse(MINIMAL_SPEC).expect("minimal spec parses");
@@ -2628,17 +2802,21 @@ EMPTY = ""
         assert!(rendered.contains("more may exist"), "{rendered}");
     }
 
-    #[tokio::test]
-    async fn submit_posts_the_dto_and_prints_the_id() {
-        let captured: Arc<Mutex<Vec<dto::SubmitJobRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let router = Router::new()
+    /// A router whose `POST /api/v1/jobs` records each request and answers
+    /// with the ids it carried.
+    fn submit_router(captured: Arc<Mutex<Vec<dto::SubmitJobsRequest>>>) -> Router {
+        Router::new()
             .route(
                 "/api/v1/jobs",
                 post(
-                    |State(captured): State<Arc<Mutex<Vec<dto::SubmitJobRequest>>>>,
-                     Json(req): Json<dto::SubmitJobRequest>| async move {
-                        let response = dto::SubmitJobResponse {
-                            job: req.job,
+                    |State(captured): State<Arc<Mutex<Vec<dto::SubmitJobsRequest>>>>,
+                     Json(req): Json<dto::SubmitJobsRequest>| async move {
+                        let response = dto::SubmitJobsResponse {
+                            jobs: req
+                                .jobs
+                                .iter()
+                                .map(|j| dto::JobOutcome::submitted(j.job))
+                                .collect(),
                             log_index: 42,
                         };
                         captured.lock().unwrap().push(req);
@@ -2646,22 +2824,243 @@ EMPTY = ""
                     },
                 ),
             )
-            .with_state(captured.clone());
-        let base = spawn(router).await;
+            .with_state(captured)
+    }
+
+    #[tokio::test]
+    async fn submit_posts_the_dto_and_prints_the_id() {
+        let captured: Arc<Mutex<Vec<dto::SubmitJobsRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let base = spawn(submit_router(captured.clone())).await;
 
         let spec = write_spec(FULL_SPEC);
         let job = JobId::new();
-        submit(&client(&base), spec.path(), Some(job))
+        submit(&client(&base), &[spec.path().to_path_buf()], &[job])
             .await
             .expect("submit succeeds");
 
         // The server received the real DTO, converted from the spec.
         let received = captured.lock().unwrap();
         assert_eq!(received.len(), 1);
-        assert_eq!(received[0].job, dto_id(job));
-        assert_eq!(received[0].image, "busybox:1.36");
-        assert_eq!(received[0].max_runtime_seconds, Some(3600));
-        assert_eq!(received[0].requests.memory_bytes, 256 * 1024 * 1024);
+        assert_eq!(received[0].jobs.len(), 1);
+        let sent = &received[0].jobs[0];
+        assert_eq!(sent.job, dto_id(job));
+        assert_eq!(sent.image, "busybox:1.36");
+        assert_eq!(sent.max_runtime_seconds, Some(3600));
+        assert_eq!(sent.requests.memory_bytes, 256 * 1024 * 1024);
+    }
+
+    /// Two spec files are one request, in the order given, each job with its
+    /// own fresh id.
+    #[tokio::test]
+    async fn submit_sends_several_specs_in_one_request() {
+        let captured: Arc<Mutex<Vec<dto::SubmitJobsRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let base = spawn(submit_router(captured.clone())).await;
+
+        let full = write_spec(FULL_SPEC);
+        let minimal = write_spec(MINIMAL_SPEC);
+        submit(
+            &client(&base),
+            &[full.path().to_path_buf(), minimal.path().to_path_buf()],
+            &[],
+        )
+        .await
+        .expect("submit succeeds");
+
+        let received = captured.lock().unwrap();
+        assert_eq!(received.len(), 1, "one submission, not one per file");
+        let jobs = &received[0].jobs;
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].image, "busybox:1.36");
+        assert_ne!(jobs[0].job, jobs[1].job);
+    }
+
+    /// `--job` is given once per spec or not at all; any other count is
+    /// refused before any request is made.
+    #[tokio::test]
+    async fn submit_refuses_a_job_id_count_that_does_not_match_the_specs() {
+        let captured: Arc<Mutex<Vec<dto::SubmitJobsRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let base = spawn(submit_router(captured.clone())).await;
+
+        let a = write_spec(MINIMAL_SPEC);
+        let b = write_spec(MINIMAL_SPEC);
+        let err = submit(
+            &client(&base),
+            &[a.path().to_path_buf(), b.path().to_path_buf()],
+            &[JobId::new()],
+        )
+        .await
+        .expect_err("refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("--job"), "{message}");
+        assert!(captured.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// One `--job` per spec, in order: each file is submitted under the id
+    /// given for it, which is what makes re-running a multi-file submit safe.
+    #[tokio::test]
+    async fn submit_uses_one_given_id_per_spec_in_order() {
+        let captured: Arc<Mutex<Vec<dto::SubmitJobsRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let base = spawn(submit_router(captured.clone())).await;
+        let a = write_spec(MINIMAL_SPEC);
+        let b = write_spec(FULL_SPEC);
+        let ids = [JobId::new(), JobId::new()];
+        submit(
+            &client(&base),
+            &[a.path().to_path_buf(), b.path().to_path_buf()],
+            &ids,
+        )
+        .await
+        .expect("submit succeeds");
+        let received = captured.lock().unwrap();
+        let sent: Vec<_> = received[0].jobs.iter().map(|j| j.job).collect();
+        assert_eq!(sent, vec![dto_id(ids[0]), dto_id(ids[1])]);
+    }
+
+    /// The re-run line names every file and its id, in order, so a retry
+    /// resubmits nothing that committed.
+    #[test]
+    fn the_retry_line_carries_every_id_in_spec_order() {
+        let paths = [PathBuf::from("a.toml"), PathBuf::from("b.toml")];
+        let ids = [JobId::new(), JobId::new()];
+        let line = retry_line(&paths, &ids);
+        assert!(
+            line.ends_with(&format!(
+                "coppice job submit a.toml b.toml --job {} --job {}",
+                ids[0], ids[1]
+            )),
+            "{line}"
+        );
+    }
+
+    /// A router that answers every submission with the given outcomes
+    /// (statuses by position), recording the requests.
+    fn outcome_router(
+        captured: Arc<Mutex<Vec<dto::SubmitJobsRequest>>>,
+        refuse_second: bool,
+        already: bool,
+    ) -> Router {
+        Router::new()
+            .route(
+                "/api/v1/jobs",
+                post(
+                    move |State(captured): State<Arc<Mutex<Vec<dto::SubmitJobsRequest>>>>,
+                          Json(req): Json<dto::SubmitJobsRequest>| async move {
+                        let jobs = req
+                            .jobs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, j)| {
+                                if refuse_second && i == 1 {
+                                    dto::JobOutcome::refused(
+                                        j.job,
+                                        coppice_api::ItemFault::Invalid,
+                                        "priority 9 has no multiplier",
+                                    )
+                                } else if already {
+                                    dto::JobOutcome::already_submitted(j.job)
+                                } else {
+                                    dto::JobOutcome::submitted(j.job)
+                                }
+                            })
+                            .collect();
+                        captured.lock().unwrap().push(req);
+                        Json(
+                            serde_json::to_value(dto::SubmitJobsResponse {
+                                jobs,
+                                log_index: 42,
+                            })
+                            .unwrap(),
+                        )
+                    },
+                ),
+            )
+            .with_state(captured)
+    }
+
+    /// A 200 with a refused job still submits the rest, and the command
+    /// fails with a summary naming the refusal.
+    #[tokio::test]
+    async fn submit_fails_after_a_200_that_refuses_a_job() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let base = spawn(outcome_router(captured.clone(), true, false)).await;
+        let a = write_spec(MINIMAL_SPEC);
+        let b = write_spec(MINIMAL_SPEC);
+
+        let err = submit(
+            &client(&base),
+            &[a.path().to_path_buf(), b.path().to_path_buf()],
+            &[],
+        )
+        .await
+        .expect_err("a refused job fails the command");
+        assert_eq!(format!("{err:#}"), "1 of 2 jobs were refused");
+        assert_eq!(captured.lock().unwrap().len(), 1);
+    }
+
+    /// The per-job lines: stdout for submitted jobs (still starting
+    /// `submitted job-…` for scripts), stderr for refused and unknown.
+    #[test]
+    fn submit_report_renders_one_line_per_job() {
+        let ids: Vec<JobId> = (0..4).map(|_| JobId::new()).collect();
+        let paths: Vec<PathBuf> = ["a.toml", "b.toml", "c.toml", "d.toml"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let response: coppice_client::SubmitJobsResponse = serde_json::from_value(
+            serde_json::to_value(dto::SubmitJobsResponse {
+                log_index: 7,
+                jobs: vec![
+                    dto::JobOutcome::submitted(dto_id(ids[0])),
+                    dto::JobOutcome::refused(
+                        dto_id(ids[1]),
+                        coppice_api::ItemFault::Invalid,
+                        "missing command",
+                    ),
+                    dto::JobOutcome::already_submitted(dto_id(ids[2])),
+                    dto::JobOutcome::unknown(dto_id(ids[3]), "leader lost"),
+                ],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let report = SubmitReport::new(&paths, &[response]);
+        assert_eq!(
+            report.out,
+            vec![
+                format!("submitted {} (a.toml, log index 7)", ids[0]),
+                format!("already submitted {} (c.toml)", ids[2]),
+            ]
+        );
+        assert_eq!(
+            report.err,
+            vec![
+                format!(
+                    "refused b.toml ({}): missing command (INVALID_ARGUMENT)",
+                    ids[1]
+                ),
+                format!("unknown d.toml ({}): leader lost (UNAVAILABLE)", ids[3]),
+            ]
+        );
+        let err = report.into_result().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "1 of 4 jobs were refused; 1 outcome unknown \u{2014} re-run with the same ids to retry"
+        );
+    }
+
+    /// Resending a committed set is success: every job is `already_submitted`.
+    #[tokio::test]
+    async fn submit_succeeds_on_an_already_submitted_repeat() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let base = spawn(outcome_router(captured.clone(), false, true)).await;
+        let spec = write_spec(MINIMAL_SPEC);
+        submit(
+            &client(&base),
+            &[spec.path().to_path_buf()],
+            &[JobId::new()],
+        )
+        .await
+        .expect("an idempotent repeat succeeds");
     }
 
     #[tokio::test]
@@ -2681,7 +3080,7 @@ EMPTY = ""
         let base = spawn(router).await;
         let spec = write_spec(MINIMAL_SPEC);
 
-        let err = submit(&client(&base), spec.path(), None)
+        let err = submit(&client(&base), &[spec.path().to_path_buf()], &[])
             .await
             .expect_err("submit fails");
         let message = format!("{err:#}");

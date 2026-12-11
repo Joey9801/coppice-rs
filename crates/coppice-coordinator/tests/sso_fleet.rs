@@ -74,14 +74,15 @@ async fn send(request: reqwest::RequestBuilder) -> (u16, Option<u64>, Value) {
 }
 
 fn submit_body(job: JobId, entity: QuotaEntityId) -> Value {
-    json!({
+    // A one-job submission (ADR 0048).
+    json!({ "jobs": [{
         "job": job.to_string(),
         "image": "busybox",
         "command": ["true"],
         "requests": { "cpu_millis": 100, "memory_bytes": 1_048_576u64, "disk_bytes": 0 },
         "priority": 0,
         "quota_entity": entity.to_string(),
-    })
+    }] })
 }
 
 fn entity_body(entity: QuotaEntityId, name: &str) -> Value {
@@ -110,19 +111,21 @@ fn bindings_without_submitter() -> Value {
 
 /// Issue #45 acceptance criterion 3.
 ///
-/// A job submission is held between its authorization pre-check — which
-/// passed, against a bindings list that still granted the submitter role — and
-/// its proposal. While it is held, the binding it relied on is revoked by an
+/// A job submission is held after it reached the API with a bindings list
+/// that still granted the submitter role, and before anything of it was
+/// proposed. While it is held, the binding it relied on is revoked by an
 /// `UpdateAuthorization` that commits at a known log index. The submission is
-/// then released, proposes, and lands *after* that index.
+/// then released.
 ///
-/// It must be refused. Not because the pre-check refused it — the pre-check
-/// passed, and the gate's marker file is the evidence that it did — but
-/// because apply re-evaluates the same decision against the bindings as of the
-/// command's own log position, where the binding no longer exists. And it must
-/// be refused the same way everywhere: the job is absent from all three
-/// replicas' state and all three agree on the bindings, at a log position past
-/// the whole exchange.
+/// Its job must be refused, with `PERMISSION_DENIED`, and refused the same way
+/// everywhere: the job is absent from all three replicas' state and all three
+/// agree on the bindings, at a log position past the whole exchange. Since
+/// ADR 0048 submit authority is judged per job in the leader's write path,
+/// after this gate, and again by apply at the command's log position; which
+/// of the two catches the revocation depends on how far the leader's view
+/// has got, and either way the answer is the job's refused outcome in a 200.
+/// That apply's re-check resolves a revocation in log order is pinned
+/// deterministically by `coppice-state`'s `revocation_resolves_in_log_order`.
 #[tokio::test]
 async fn a_revocation_racing_an_in_flight_submission_resolves_in_log_order() {
     init_tracing();
@@ -245,8 +248,8 @@ async fn a_revocation_racing_an_in_flight_submission_resolves_in_log_order() {
     };
 
     // (2) Wait until it is demonstrably parked. This is the whole point of
-    // the gate: past this line, the pre-check has run and passed, and nothing
-    // has been proposed.
+    // the gate: past this line, the submission has reached the write path
+    // under the old bindings, and nothing has been proposed.
     fleet.members[GATED]
         .await_gate(API_SUBMIT_BEFORE_PROPOSE)
         .await;
@@ -274,15 +277,14 @@ async fn a_revocation_racing_an_in_flight_submission_resolves_in_log_order() {
 
     let (status, _, body) = submission.await.expect("the submission task joins");
     assert_eq!(
-        status, 403,
-        "the submission's pre-check passed against bindings that no longer \
-         exist at its log position, so apply refuses it — in log order, and \
-         not by whichever check happened to run first: {body}"
+        status, 200,
+        "a submission is answered with its jobs' outcomes (ADR 0048): {body}"
     );
     assert_eq!(
-        body["code"], "PERMISSION_DENIED",
-        "an apply-time authorization refusal is a 403, the same answer the \
-         pre-check would have given: {body}"
+        (&body["jobs"][0]["status"], &body["jobs"][0]["code"]),
+        (&json!("refused"), &json!("PERMISSION_DENIED")),
+        "the binding the submission relied on no longer exists by the time \
+         its job is judged, so the job is refused for authority: {body}"
     );
 
     // ---- The outcome is the same on every replica -------------------------
@@ -300,14 +302,14 @@ async fn a_revocation_racing_an_in_flight_submission_resolves_in_log_order() {
     let settled_at = body["log_index"]
         .as_u64()
         .unwrap_or_else(|| panic!("the follow-up write carries a log index: {body}"));
+    // Whether the refusal consumed a log position depends on which check
+    // caught it: the leader's per-job admission (none) or apply (one entry,
+    // a command whose only job was refused). Either is the ADR 0048 answer;
+    // what must hold is only that the follow-up lands after the revocation.
     assert!(
-        settled_at > revoked_at + 1,
-        "at least one log entry landed between the revocation ({revoked_at}) and \
-         this follow-up write ({settled_at}) — the refused submission's own \
-         position. Nothing else in this test proposes in that window, and the \
-         gate proves the submission had not proposed at {revoked_at}, so this \
-         is where it went: refused *at apply*, having consumed a log position, \
-         rather than turned away by the pre-check without one."
+        settled_at > revoked_at,
+        "the follow-up write ({settled_at}) must land after the revocation \
+         ({revoked_at})"
     );
 
     for i in 0..fleet.members.len() {
@@ -361,9 +363,8 @@ async fn a_revocation_racing_an_in_flight_submission_resolves_in_log_order() {
     }
 
     // The gate is a staging device and nothing more: with the binding gone,
-    // the same submission is refused by the pre-check too, before anything is
-    // proposed. Same code, same message — which is the ADR 0023 property that
-    // the two checks are one decision evaluated at two moments.
+    // the same submission is refused the same way without it — the ADR 0023
+    // property that the checks are one decision evaluated at two moments.
     let (status, _, body) = send(
         plain
             .post(format!("{gated_api}/api/v1/jobs"))
@@ -371,8 +372,9 @@ async fn a_revocation_racing_an_in_flight_submission_resolves_in_log_order() {
             .json(&submit_body(JobId::new(), entity)),
     )
     .await;
-    assert_eq!(status, 403, "{body}");
-    assert_eq!(body["code"], "PERMISSION_DENIED", "{body}");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["jobs"][0]["status"], "refused", "{body}");
+    assert_eq!(body["jobs"][0]["code"], "PERMISSION_DENIED", "{body}");
 
     fleet.stop_all().await;
     idp.shutdown().await;

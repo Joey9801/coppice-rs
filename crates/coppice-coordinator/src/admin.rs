@@ -1630,7 +1630,7 @@ impl<C: Consensus> RaftAdminService for AdminService<C> {
 
     /// The leader-side half of a follower's forwarded submission (ADR 0038).
     ///
-    /// It runs [`api_server::submit_job_here`] — the *same* function the
+    /// It runs [`api_server::submit_jobs_here`] — the *same* function the
     /// direct client path runs, not a parallel implementation of it — so a
     /// forwarded request is validated against this replica's view, stamped by
     /// this replica's clock, and proposed exactly as a direct one would be.
@@ -1639,26 +1639,53 @@ impl<C: Consensus> RaftAdminService for AdminService<C> {
     /// Reachable by a coordinator machine or an operator (ADR 0037 §7), the
     /// same posture as `ForwardEnroll`: forwarding is coordinator-to-
     /// coordinator by construction, and no client can reach this surface.
-    async fn forward_submit_job(
+    async fn forward_submit_jobs(
         &self,
-        request: Request<pb::ForwardSubmitJobRequest>,
-    ) -> Result<Response<pb::ForwardSubmitJobResponse>, Status> {
-        self.require_operator_or_machine(&request, "ForwardSubmitJob")?;
+        request: Request<pb::ForwardSubmitJobsRequest>,
+    ) -> Result<Response<pb::ForwardSubmitJobsResponse>, Status> {
+        self.require_operator_or_machine(&request, "ForwardSubmitJobs")?;
         let req = request.into_inner();
         let (consensus, handle) = self.formed()?;
         Self::check_cluster(&req.history_id, &handle)?;
 
-        let (dto, actor) = crate::clientwrite::submit_from_pb(req)
-            .map_err(|e| Status::invalid_argument(format!("{e}")))?;
+        // A request that does not decode is refused as invalid, in the
+        // outcome rather than as a gRPC status: a status reaches the client
+        // as a retryable `UNAVAILABLE` (an unknown outcome), and resending a
+        // request that can never decode would never stop. Every job a
+        // well-formed follower forwards decodes (per-job problems are judged
+        // below, per job); this is the backstop for a malformed peer.
+        let (dto, actor) = match crate::clientwrite::submit_from_pb(req) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                return Ok(Response::new(pb::ForwardSubmitJobsResponse {
+                    outcome: Some(pb::ForwardWriteOutcome {
+                        outcome: Some(pb::forward_write_outcome::Outcome::Invalid(
+                            pb::forward_write_outcome::Invalid {
+                                message: format!("the forwarded submission is malformed: {e}"),
+                            },
+                        )),
+                    }),
+                    jobs: Vec::new(),
+                }))
+            }
+        };
         let views = consensus.views();
-        let outcome = api_server::submit_job_here(consensus.as_ref(), &views, &dto, &actor).await;
-        Ok(Response::new(pb::ForwardSubmitJobResponse {
-            outcome: Some(forwarded_outcome(outcome.map(|r| r.log_index))?),
+        let outcome = api_server::submit_jobs_here(consensus.as_ref(), &views, &dto, &actor).await;
+        // The per-job outcomes ride beside the request-level one (ADR 0048):
+        // a refused job is an outcome of an understood request, never a
+        // refusal of the request.
+        let (outcome, jobs) = match outcome {
+            Ok(response) => (Ok(response.log_index), response.jobs),
+            Err(e) => (Err(e), Vec::new()),
+        };
+        Ok(Response::new(pb::ForwardSubmitJobsResponse {
+            outcome: Some(forwarded_outcome(outcome)?),
+            jobs: crate::clientwrite::job_outcomes_to_pb(jobs),
         }))
     }
 
     /// The leader-side half of a forwarded abort (ADR 0038). As
-    /// [`forward_submit_job`](Self::forward_submit_job), through the same
+    /// [`forward_submit_jobs`](Self::forward_submit_jobs), through the same
     /// propose the direct path uses.
     async fn forward_abort_job(
         &self,

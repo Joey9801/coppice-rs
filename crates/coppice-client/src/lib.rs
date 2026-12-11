@@ -82,23 +82,24 @@
 //! idiom, and it is cheaper than asking for a strong read:
 //!
 //! ```no_run
-//! # use coppice_client::{Client, JobId, ReadOptions, Resources, SubmitJobRequest};
+//! # use coppice_client::{Client, JobId, JobSubmission, ReadOptions, Resources};
 //! # async fn go(client: &Client, entity: coppice_client::QuotaEntityId)
 //! #     -> coppice_client::Result<()> {
-//! let request = SubmitJobRequest::new(
+//! let job = JobSubmission::new(
 //!     JobId::new(),
 //!     "alpine:3",
 //!     ["sleep", "60"],
 //!     Resources::new(1_000, 512 * 1024 * 1024, 0),
 //!     entity,
 //! );
-//! let submitted = client.submit_job(&request).await?;
+//! // A refused job is an outcome, not an error; make it one.
+//! let submitted = client.submit_job(&job).await?.ensure_all_submitted()?;
 //!
-//! let job = client
+//! let detail = client
 //!     .with_read_options(ReadOptions::at_least(submitted.log_index))
-//!     .job(submitted.job)
+//!     .job(job.job)
 //!     .await?;
-//! println!("{:?}", job.state);
+//! println!("{:?}", detail.state);
 //! # Ok(()) }
 //! ```
 //!
@@ -265,6 +266,7 @@ mod metadata;
 pub mod pagination;
 pub mod paths;
 mod sse;
+mod submit;
 mod time;
 pub mod types;
 
@@ -297,5 +299,6 @@ pub use pagination::{
     JobCursor, JobPager, LogCursor, LogPager, TimelineCursor, TimelinePager, UsageCursor,
     UsagePager,
 };
+pub use submit::{submission_chunks, ChunkedSubmitError};
 pub use time::{ParseTimestampError, Timestamp};
 pub use types::*;

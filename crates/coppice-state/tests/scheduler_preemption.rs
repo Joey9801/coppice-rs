@@ -49,9 +49,7 @@ fn submit_with_runtime(
             ..Default::default()
         },
     );
-    if let Command::SubmitJob(c) = &mut cmd {
-        c.job.priority = PriorityClass(priority);
-    }
+    job_mut(&mut cmd).priority = PriorityClass(priority);
     apply_ok(sm, cmd);
 }
 

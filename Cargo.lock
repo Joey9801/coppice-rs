@@ -1176,6 +1176,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "nix",
+ "prost",
  "rcgen",
  "reqwest",
  "rustls-pemfile",

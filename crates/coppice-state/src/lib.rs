@@ -976,6 +976,10 @@ pub enum RejectionReason {
     /// or the same spec from a different principal (ADR 0026 as amended).
     #[error("job {0} already exists with a different spec or submitter")]
     SubmitSpecMismatch(JobId),
+    /// The same job id appears more than once within one submission
+    /// (ADR 0048). Refuses every occurrence after the first.
+    #[error("job {0} appears more than once in this submission")]
+    DuplicateJobInSubmission(JobId),
     /// A fresh submission's client-minted id is not a UUIDv7 within the
     /// admission window around its `submitted_at` (ADR 0026 as amended).
     #[error("invalid job id: {0}")]
@@ -1282,4 +1286,20 @@ impl Event {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Applied {
     pub events: Vec<Event>,
+    /// What a `SubmitJobs` did with each of its jobs, in payload order
+    /// (ADR 0048). Empty for every other command.
+    pub jobs: Vec<JobOutcome>,
+}
+
+/// What one job of a `SubmitJobs` came to (ADR 0048). Each job is judged on
+/// its own: a refused job has zero effects, and the others still apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobOutcome {
+    /// A fresh job, inserted and queued; it emitted its events.
+    Submitted,
+    /// An idempotent repeat of a committed submission (ADR 0026): nothing
+    /// changed and nothing was emitted.
+    AlreadySubmitted,
+    /// Refused, with why. Nothing changed for this job.
+    Refused(RejectionReason),
 }

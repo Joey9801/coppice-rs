@@ -690,7 +690,7 @@ async fn a_client_pointed_at_a_follower_submits_observes_and_aborts() {
 
     // (b) Submit a job over the SAME follower, with a fresh client-minted id.
     let job = JobId::new();
-    let submit_body = serde_json::json!({
+    let submit_body = serde_json::json!({ "jobs": [{
         "job": job.to_string(),
         "image": "busybox",
         "command": ["true"],
@@ -701,7 +701,7 @@ async fn a_client_pointed_at_a_follower_submits_observes_and_aborts() {
         // request: the leader re-runs the whole write path, so `env` must
         // arrive exactly as sent, not dropped on the way.
         "env": { "RUST_LOG": "info" },
-    });
+    }] });
     let resp = client
         .post(follower.api("/api/v1/jobs"))
         .json(&submit_body)
@@ -714,7 +714,8 @@ async fn a_client_pointed_at_a_follower_submits_observes_and_aborts() {
         "a follower must forward a job submission to the leader and answer \
          200, not 421: {body}"
     );
-    assert_eq!(body["job"], job.to_string(), "{body}");
+    assert_eq!(body["jobs"][0]["job"], job.to_string(), "{body}");
+    assert_eq!(body["jobs"][0]["status"], "submitted", "{body}");
     let submit_log_index = body["log_index"]
         .as_u64()
         .unwrap_or_else(|| panic!("submit response carries no log_index: {body}"));
@@ -736,10 +737,69 @@ async fn a_client_pointed_at_a_follower_submits_observes_and_aborts() {
          an accepted no-op: {body}"
     );
     assert_eq!(
-        body["job"],
+        body["jobs"][0]["job"],
         job.to_string(),
         "a repeat with the same client-minted id must resolve to the SAME \
          job, not a second one: {body}"
+    );
+
+    // (c2) A submission through the follower with one malformed job and one
+    // naming no entity (ADR 0048). The follower forwards the whole request;
+    // the leader refuses each bad job as its own outcome and submits the
+    // rest — never a whole-request failure for the sake of one job.
+    let good = JobId::new();
+    let malformed = JobId::new();
+    let unknown = JobId::new();
+    let job_body = |job: JobId, quota_entity: String, env: serde_json::Value| {
+        serde_json::json!({
+            "job": job.to_string(),
+            "image": "busybox",
+            "command": ["true"],
+            "requests": { "cpu_millis": 100, "memory_bytes": 1_048_576u64, "disk_bytes": 0 },
+            "priority": 0,
+            "quota_entity": quota_entity,
+            "env": env,
+        })
+    };
+    let mixed = serde_json::json!({ "jobs": [
+        job_body(good, entity.to_string(), serde_json::json!({})),
+        job_body(malformed, entity.to_string(), serde_json::json!({ "": "x" })),
+        job_body(unknown, "no/such/entity".to_string(), serde_json::json!({})),
+    ] });
+    let resp = client
+        .post(follower.api("/api/v1/jobs"))
+        .json(&mixed)
+        .send()
+        .await
+        .expect("mixed submission reaches the follower");
+    let (status, body) = split_response(resp).await;
+    assert_eq!(
+        status, 200,
+        "a mixed submission is answered per job: {body}"
+    );
+    let outcome = |i: usize| {
+        (
+            body["jobs"][i]["status"].clone(),
+            body["jobs"][i]["code"].clone(),
+        )
+    };
+    assert_eq!(
+        outcome(0),
+        (serde_json::json!("submitted"), serde_json::Value::Null),
+        "{body}"
+    );
+    assert_eq!(
+        outcome(1),
+        (
+            serde_json::json!("refused"),
+            serde_json::json!("INVALID_ARGUMENT")
+        ),
+        "{body}"
+    );
+    assert_eq!(
+        outcome(2),
+        (serde_json::json!("refused"), serde_json::json!("REJECTED")),
+        "{body}"
     );
 
     // (d) Observe the job by reading it back FROM THE FOLLOWER. This must NOT

@@ -6,7 +6,7 @@ UI and CLI are both built on this same surface.
 
 > **Status: early stub.** Today the crate defines only the boundary types — the
 > [`ApiError`](src/lib.rs) taxonomy and the [`ControlPlane`](src/lib.rs) trait
-> with `submit_job` / `abort_job`. There is no transport, no read path, no
+> with `submit_jobs` / `abort_job`. There is no transport, no read path, no
 > subscription fanout, and no authn/z yet. This README describes the intended
 > role so the shape those additions grow into is on record; the design docs
 > linked throughout are authoritative.
@@ -23,7 +23,7 @@ and enforce it). See
 
 ### Writes route to the leader
 
-Mutating requests (`SubmitJob`, `AbortJob`, admin/policy commands) resolve to a
+Mutating requests (`SubmitJobs`, `AbortJob`, admin/policy commands) resolve to a
 Raft command; a follower forwards internally to the current leader. A call
 returns only once its command is **committed and applied** — never merely queued
 or committed — matching `Consensus::propose`'s contract. The error taxonomy
@@ -42,9 +42,15 @@ mirrors that seam:
 
 Submission is **idempotent across an unknown outcome**
 ([ADR 0026](../../docs/decisions/0026-client-minted-job-ids-idempotent-submission.md)):
-the client mints the `JobId` and it is the submission's idempotency identity,
-so a retry re-sends the identical request and resolves to the original job —
-`Unavailable` and `NotLeader` are safe to retry blindly.
+the client mints each `JobId` and it is that job's idempotency identity, so a
+retry re-sends the identical request and resolves to the original jobs —
+`Unavailable` and `NotLeader` are safe to retry blindly. `POST /api/v1/jobs`
+takes a list of up to 4,096 jobs (16 MiB of body) and judges each on its own
+([ADR 0048](../../docs/decisions/0048-batched-job-submission.md)): it answers
+`200` with one outcome per job — `submitted`, `already_submitted`, `refused`
+(with the code a whole request refused the same way would carry), or
+`unknown` if the submission stopped partway. A resend commits only what had
+not committed, and refuses a refused job again.
 
 A **new** submission's id must be a `job-<uuidv7>` whose timestamp is at most
 24 h old and at most 5 min in the future when it reaches the leader; anything
@@ -52,7 +58,7 @@ else is `INVALID_ARGUMENT`. A retry of an already-committed submission is
 exempt, however old its id. An identical payload resent under someone else's
 job id is `REJECTED`, not a retry: the submitter is part of the identity.
 
-The API is the proposer for the `SubmitJob`, `AbortJob`, and admin commands
+The API is the proposer for the `SubmitJobs`, `AbortJob`, and admin commands
 (`SetNodeDrain`, `ConfigureQuotaEntity`, `UpdatePolicy`,
 `BumpClusterVersion`) in the catalog, and pre-validates them so apply-time
 rejections stay a backstop for races.
