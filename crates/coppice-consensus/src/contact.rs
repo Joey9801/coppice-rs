@@ -11,17 +11,21 @@
 //! one.
 //!
 //! Instead the evidence is recorded at this crate's own network seam. openraft
-//! drives *all* leader→follower traffic — including the periodic heartbeats it
-//! sends even when the log is idle — through `RaftNetwork::append_entries`, so
-//! the [`GrpcRaftNetwork`](crate::net) client notes every send attempt and
-//! every acknowledged round-trip here, and the membership decisions read "how
+//! drives all leader→follower log traffic — including the periodic heartbeats
+//! it sends even when the log is idle — through `RaftNetwork::append_entries`,
+//! and the rest through `RaftNetwork::full_snapshot`, so the
+//! [`GrpcRaftNetwork`](crate::net) client notes every AppendEntries attempt
+//! and every replication reply here, and the membership decisions read "how
 //! long has this peer gone unanswered while I was actually trying" from the
 //! same tracker. A live-but-idle voter keeps acknowledging heartbeats and
 //! therefore never qualifies as dead; a dead one accumulates attempts with no
 //! acknowledgement.
 //!
 //! Any reply counts as contact — a conflict/rejection response is still a
-//! reachable peer; only a transport-level failure is a non-answer.
+//! reachable peer; only a transport-level failure is a non-answer. A
+//! completed snapshot install is a reply too. It is recorded as an
+//! acknowledgement only, never as an attempt, so a long transfer never opens
+//! a failure window.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -56,7 +60,8 @@ struct ContactState {
 }
 
 /// Shared per-peer contact recency, written by the Raft network client on
-/// every AppendEntries round-trip and read by the membership decision paths
+/// every replication reply (AppendEntries, and a completed snapshot install)
+/// and read by the membership decision paths
 /// (ADR 0037 §7).
 #[derive(Debug, Default)]
 pub struct ContactTracker {
@@ -71,6 +76,12 @@ impl ContactTracker {
 
     /// Record that `peer` answered an RPC (any reply, success or rejection),
     /// now.
+    ///
+    /// An answer also proves this node was trying, so it keeps the epoch
+    /// alive: without that, the first attempt after a reply to a request that
+    /// ran longer than [`EPOCH_GAP`] (a snapshot install sends no
+    /// AppendEntries for its whole transfer) would reset the epoch and
+    /// discard the ack just recorded.
     pub fn note_ack(&self, peer: CoordinatorId) {
         self.note_ack_at(peer, Instant::now());
     }
@@ -171,6 +182,7 @@ impl ContactTracker {
             last_ack: None,
         });
         entry.last_ack = Some(now);
+        entry.last_attempt = entry.last_attempt.max(now);
     }
 }
 
@@ -282,6 +294,33 @@ mod tests {
         }
         let last = t0 + Duration::from_secs(29 * 2);
         assert_eq!(tracker.failed_contact_for(1, last), Some(last - t0));
+    }
+
+    #[test]
+    fn an_ack_with_no_recorded_attempt_is_live_and_not_failing() {
+        // A completed snapshot install is recorded as an ack only. A peer
+        // whose first contact is that reply is live, and nothing is failing.
+        let tracker = ContactTracker::default();
+        let t0 = Instant::now();
+        tracker.note_ack_at(1, t0);
+        assert!(tracker.is_live_at(1, Duration::from_secs(3), t0));
+        assert_eq!(tracker.failed_contact_for(1, t0), None);
+    }
+
+    #[test]
+    fn an_ack_ending_a_long_request_survives_the_next_attempt() {
+        // A snapshot install longer than EPOCH_GAP: no attempts are noted
+        // while it runs. Its reply, and the heartbeat that follows, must not
+        // be mistaken for a resumed-after-a-gap epoch that discards the ack.
+        let tracker = ContactTracker::default();
+        let t0 = Instant::now();
+        tracker.note_attempt_at(1, t0);
+        let reply = t0 + EPOCH_GAP * 2;
+        tracker.note_ack_at(1, reply);
+        let heartbeat = reply + Duration::from_millis(100);
+        tracker.note_attempt_at(1, heartbeat);
+        assert_eq!(tracker.last_ack(1), Some(reply));
+        assert!(tracker.is_live_at(1, Duration::from_secs(3), heartbeat));
     }
 
     #[test]

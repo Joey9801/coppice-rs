@@ -621,7 +621,13 @@ impl RaftNetwork<TypeConfig> for GrpcRaftNetwork {
                 // A completed snapshot install is contact too (ADR 0037 §9):
                 // a follower resyncing by snapshot answers no append RPCs for
                 // the whole transfer, and must not read as dead meanwhile.
+                // The same reply is §7 liveness evidence: openraft advances
+                // the leader's matched index for this peer on it, so leaving
+                // it out of the tracker would let a peer look caught up but
+                // not live until the next heartbeat round. An ack only, not
+                // an attempt (see `ContactTracker::note_ack`).
                 self.shared.contact.record(self.target);
+                self.shared.evidence.note_ack(self.target);
                 let vote_pb = resp.into_inner().vote.ok_or_else(|| {
                     StreamingError::Network(NetworkError::new(&io::Error::new(
                         io::ErrorKind::InvalidData,
