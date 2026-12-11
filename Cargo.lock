@@ -992,7 +992,7 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "coppice-agent"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-api"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "axum",
  "coppice-authn",
@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-authn"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "coppice-core",
  "coppice-state",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-cli"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-client"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "axum",
  "governor",
@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-consensus"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "coppice-core",
  "coppice-net",
@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-coordinator"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-core"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "byte-unit",
  "jiff",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-discovery"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -1231,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-enroll"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "coppice-core",
  "coppice-testkit",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-net"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "coppice-proto",
  "prost",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-proto"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "base64 0.23.1",
  "coppice-core",
@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-scheduler"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "coppice-core",
  "coppice-state",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-state"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "base64 0.23.1",
  "coppice-core",
@@ -1307,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-testkit"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "coppice-tls"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "arc-swap",
  "argon2",
