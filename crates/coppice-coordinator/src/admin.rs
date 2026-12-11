@@ -53,19 +53,65 @@ use crate::config;
 use crate::enroll::{self, EnrollContext, EnrollError, EnrollRequest};
 use crate::tasks::api_server;
 
-/// How long a CA-key recipient waits for the cluster's CA certificate to
-/// become visible in its own applied state before refusing the transfer
-/// (ADR 0037 §4).
+/// How long a CA-key recipient waits, in total, for what it checks a
+/// transfer against — the sender's machine binding, a known leader, and the
+/// cluster's CA certificate — to become visible in its own applied state
+/// before refusing the transfer (ADR 0037 §4). One budget covers all three
+/// reads: they wait out the same apply lag.
 ///
 /// A candidate is keyed the moment it clears the replication-lag gate, and
 /// apply plus view publication trail commit by a small margin — so "I have
-/// not applied the CA yet" is a race with the promotion, not a fact about the
-/// cluster. Waiting it out here keeps a one-tick race out of the convergence
-/// loop's surfaced refusals (§9).
-const CA_VISIBILITY_WAIT: Duration = Duration::from_secs(5);
+/// not applied the binding / the CA yet" is a race with the promotion, not a
+/// fact about the cluster. Waiting it out here keeps a one-tick race out of
+/// the convergence loop's surfaced refusals (§9), and out of an operator's
+/// one-shot `PromoteVoter` / `ReplaceVoter` right after admission.
+const TRANSFER_VISIBILITY_WAIT: Duration = Duration::from_secs(5);
 
-/// Poll cadence for [`CA_VISIBILITY_WAIT`].
-const CA_VISIBILITY_POLL: Duration = Duration::from_millis(25);
+/// Poll cadence for [`TRANSFER_VISIBILITY_WAIT`].
+const TRANSFER_VISIBILITY_POLL: Duration = Duration::from_millis(25);
+
+/// What a CA-key recipient concluded about a transfer's sender (ADR 0037 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferSender {
+    /// The sender's machine is bound to the seat this replica sees as leader.
+    Leader,
+    /// This replica knew no leader when the wait expired.
+    NoLeader,
+    /// The sender's machine is bound to `bound` (or to no seat, for `None`),
+    /// which is not `leader`.
+    NotLeader {
+        bound: Option<CoordinatorId>,
+        leader: CoordinatorId,
+    },
+}
+
+/// Decide whether a CA-key transfer came from the leader, waiting until
+/// `deadline` for the inputs to become visible.
+///
+/// `observe` reads this replica's applied view: the seat the sender's machine
+/// is bound to, and the leader it currently knows. Only *missing* inputs are
+/// waited for — an unapplied binding or a not-yet-known leader is the
+/// apply-trails-commit race [`TRANSFER_VISIBILITY_WAIT`] exists for. A binding
+/// that is applied and names a seat other than the known leader is a real
+/// answer, refused at once.
+async fn await_transfer_sender(
+    mut observe: impl FnMut() -> (Option<CoordinatorId>, Option<CoordinatorId>),
+    deadline: tokio::time::Instant,
+) -> TransferSender {
+    loop {
+        let (bound, leader) = observe();
+        let settled = match (bound, leader) {
+            (Some(node), Some(leader)) if node == leader => return TransferSender::Leader,
+            (Some(_), Some(leader)) => return TransferSender::NotLeader { bound, leader },
+            (None, Some(leader)) => TransferSender::NotLeader { bound, leader },
+            (_, None) => TransferSender::NoLeader,
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return settled;
+        }
+        tokio::time::sleep(TRANSFER_VISIBILITY_POLL).await;
+    }
+}
 
 /// How long [`admin_channel`] may spend establishing a connection before it
 /// gives up.
@@ -953,23 +999,35 @@ impl<C: Consensus> RaftAdminService for AdminService<C> {
                 caller.describe()
             )));
         };
-        let bound = consensus
-            .views()
-            .latest()
-            .state()
-            .machine_bindings
-            .get(machine)
-            .map(|b| b.raft_node_id);
-        let leader = handle.cluster_summary().leader;
-        match (bound, leader) {
-            (Some(node), Some(leader)) if node == leader => {}
-            (_, None) => {
+        // Both checks below read this replica's applied view, which may trail
+        // the leader's commit by an apply cycle on a candidate keyed straight
+        // after admission. They share one bounded wait for that lag (see
+        // [`TRANSFER_VISIBILITY_WAIT`]); a sender bound to another seat is
+        // refused without waiting.
+        let visibility_deadline = tokio::time::Instant::now() + TRANSFER_VISIBILITY_WAIT;
+        let sender = await_transfer_sender(
+            || {
+                let bound = consensus
+                    .views()
+                    .latest()
+                    .state()
+                    .machine_bindings
+                    .get(machine)
+                    .map(|b| b.raft_node_id);
+                (bound, handle.cluster_summary().leader)
+            },
+            visibility_deadline,
+        )
+        .await;
+        match sender {
+            TransferSender::Leader => {}
+            TransferSender::NoLeader => {
                 return Err(Status::failed_precondition(
                     "this replica does not currently know a leader, so it cannot verify the \
                      key transfer came from one — retry (ADR 0037 §4)",
                 ));
             }
-            (bound, Some(leader)) => {
+            TransferSender::NotLeader { bound, leader } => {
                 return Err(Status::permission_denied(format!(
                     "{NOT_AUTHORIZED}: {} is bound to {} but the leader this replica observes \
                      is node {leader}; only the leader transfers the CA key (ADR 0037 §4)",
@@ -986,12 +1044,15 @@ impl<C: Consensus> RaftAdminService for AdminService<C> {
         // early — the leader only ever sends one for a cluster whose CA is
         // committed, and a candidate caught up enough to be promoted is at
         // most an apply cycle behind it.
-        let ca_pem = self.replicated_ca(&consensus).await.ok_or_else(|| {
-            Status::failed_precondition(
-                "this cluster has no replicated CA certificate to check a transferred key \
+        let ca_pem = self
+            .replicated_ca(&consensus, visibility_deadline)
+            .await
+            .ok_or_else(|| {
+                Status::failed_precondition(
+                    "this cluster has no replicated CA certificate to check a transferred key \
                  against (ADR 0037 §4)",
-            )
-        })?;
+                )
+            })?;
 
         // Adopt the replicated bundle as this node's own trust anchors before
         // acknowledging anything — including on the idempotent path below, so
@@ -2101,15 +2162,18 @@ impl<C: Consensus> AdminService<C> {
         Ok(())
     }
 
-    /// The applied CA certificate, waiting up to [`CA_VISIBILITY_WAIT`] for it
-    /// to appear.
+    /// The applied CA certificate, waiting until `deadline` (the transfer's
+    /// share of [`TRANSFER_VISIBILITY_WAIT`]) for it to appear.
     ///
     /// `None` means this node genuinely has no cluster-owned CA — either the
     /// trust root was provisioned externally (ADR 0022's pre-0037 model) or
     /// this replica is far enough behind that it cannot answer for the
     /// cluster's custody at all.
-    async fn replicated_ca(&self, consensus: &Arc<C>) -> Option<Vec<u8>> {
-        let deadline = tokio::time::Instant::now() + CA_VISIBILITY_WAIT;
+    async fn replicated_ca(
+        &self,
+        consensus: &Arc<C>,
+        deadline: tokio::time::Instant,
+    ) -> Option<Vec<u8>> {
         loop {
             if let Some(pem) = consensus
                 .views()
@@ -2124,7 +2188,7 @@ impl<C: Consensus> AdminService<C> {
             if tokio::time::Instant::now() >= deadline {
                 return None;
             }
-            tokio::time::sleep(CA_VISIBILITY_POLL).await;
+            tokio::time::sleep(TRANSFER_VISIBILITY_POLL).await;
         }
     }
 
@@ -3552,6 +3616,110 @@ fn render_status_json(s: &pb::ClusterStatusResponse) -> String {
 mod tests {
     use super::*;
     use coppice_consensus::MemberSummary;
+
+    fn wait_from_now() -> tokio::time::Instant {
+        tokio::time::Instant::now() + TRANSFER_VISIBILITY_WAIT
+    }
+
+    /// Replays a script of `(bound, leader)` observations, repeating the last.
+    fn script(
+        steps: Vec<(Option<CoordinatorId>, Option<CoordinatorId>)>,
+    ) -> impl FnMut() -> (Option<CoordinatorId>, Option<CoordinatorId>) {
+        let mut at = 0;
+        move || {
+            let step = steps[at.min(steps.len() - 1)];
+            at += 1;
+            step
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sender_binding_applied_during_the_wait_is_accepted() {
+        // The recipient was keyed straight after admission and has not yet
+        // applied the leader's machine binding when the transfer arrives.
+        let start = tokio::time::Instant::now();
+        let sender = await_transfer_sender(
+            script(vec![(None, Some(1)), (None, Some(1)), (Some(1), Some(1))]),
+            wait_from_now(),
+        )
+        .await;
+        assert_eq!(sender, TransferSender::Leader);
+        assert!(start.elapsed() < TRANSFER_VISIBILITY_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_learned_during_the_wait_is_accepted() {
+        let sender = await_transfer_sender(
+            script(vec![(Some(1), None), (Some(1), Some(1))]),
+            wait_from_now(),
+        )
+        .await;
+        assert_eq!(sender, TransferSender::Leader);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sender_bound_to_another_seat_is_refused_without_waiting() {
+        let start = tokio::time::Instant::now();
+        let sender = await_transfer_sender(script(vec![(Some(2), Some(1))]), wait_from_now()).await;
+        assert_eq!(
+            sender,
+            TransferSender::NotLeader {
+                bound: Some(2),
+                leader: 1
+            }
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_inputs_are_refused_once_the_wait_expires() {
+        let start = tokio::time::Instant::now();
+        let unbound = await_transfer_sender(script(vec![(None, Some(1))]), wait_from_now()).await;
+        assert_eq!(
+            unbound,
+            TransferSender::NotLeader {
+                bound: None,
+                leader: 1
+            }
+        );
+        assert!(start.elapsed() >= TRANSFER_VISIBILITY_WAIT);
+
+        let start = tokio::time::Instant::now();
+        let leaderless =
+            await_transfer_sender(script(vec![(Some(1), None)]), wait_from_now()).await;
+        assert_eq!(leaderless, TransferSender::NoLeader);
+        assert!(start.elapsed() >= TRANSFER_VISIBILITY_WAIT);
+
+        let start = tokio::time::Instant::now();
+        let neither = await_transfer_sender(script(vec![(None, None)]), wait_from_now()).await;
+        assert_eq!(neither, TransferSender::NoLeader);
+        assert!(start.elapsed() >= TRANSFER_VISIBILITY_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_binding_to_another_seat_applied_during_the_wait_is_refused_at_once() {
+        // Waiting is only for a missing binding: once one applies and names a
+        // seat other than the leader, that is the answer, not a reason to
+        // keep waiting for a better one.
+        let start = tokio::time::Instant::now();
+        let sender = await_transfer_sender(
+            script(vec![
+                (None, Some(1)),
+                (Some(2), Some(1)),
+                (Some(1), Some(1)),
+            ]),
+            wait_from_now(),
+        )
+        .await;
+        assert_eq!(
+            sender,
+            TransferSender::NotLeader {
+                bound: Some(2),
+                leader: 1
+            }
+        );
+        assert!(start.elapsed() < TRANSFER_VISIBILITY_WAIT);
+    }
 
     #[test]
     fn not_leader_maps_to_failed_precondition_naming_leader() {
