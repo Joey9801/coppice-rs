@@ -36,7 +36,7 @@ command can turn apply into an unbounded loop.
 [`Command`](src/command.rs) is the versioned enum of every log mutation,
 grouped by proposer:
 
-- **API** — `SubmitJobs`, `AbortJob`.
+- **API** — `SubmitJobs`, `AbortJobs`.
 - **Scheduler** — `CommitPlacements` (one pass's atomic batch of placements
   and revocations), `DispatchAttempt`.
 - **Agent ingestion** — `RecordAttemptStarted` / `RecordAttemptExited` /

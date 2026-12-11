@@ -26,10 +26,10 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use coppice_api::http::dto::{
-    AbortJobRequest, ConfigureQuotaEntityRequest, ConfigureQuotaEntityResponse, EvictNodeRequest,
-    JobOutcome, JobSubmission, PreemptionRequest, SetNodeDrainRequest, SubmitJobsRequest,
-    SubmitJobsResponse, UpdateAuthorizationRequest, UpdateAuthorizationResponse,
-    UpdateJobMetadataResponse,
+    AbortJobsRequest, AbortJobsResponse, AbortOutcome, ConfigureQuotaEntityRequest,
+    ConfigureQuotaEntityResponse, EvictNodeRequest, JobOutcome, JobSubmission, PreemptionRequest,
+    SetNodeDrainRequest, SubmitJobsRequest, SubmitJobsResponse, UpdateAuthorizationRequest,
+    UpdateAuthorizationResponse, UpdateJobMetadataResponse,
 };
 use coppice_api::{
     ApiError, ClusterUsage, Consistency, ControlPlane, CoordinatorMemberSummary,
@@ -45,13 +45,16 @@ use coppice_core::id::{ClusterId, JobId, NodeId, QuotaEntityId};
 
 use crate::limits::MAX_SUBMISSION_COMMAND_BYTES;
 use crate::tasks::node_client::NodeClient;
-use coppice_core::job::{Job, MAX_JOBS_PER_COMMAND, MAX_JOBS_PER_SUBMISSION};
+use coppice_core::job::{
+    Job, MAX_ABORTS_PER_COMMAND, MAX_ABORT_REASON_BYTES, MAX_JOBS_PER_COMMAND,
+    MAX_JOBS_PER_SUBMISSION,
+};
 use coppice_core::node::Drain;
 use coppice_core::preemption::{NoticeSignal, PreemptionSpec};
 use coppice_core::quota::{CostUnits, PriorityClass, PriorityMultiplier};
 use coppice_core::time::{Duration, Timestamp};
 use coppice_state::command::{
-    AbortJob, ConfigureQuotaEntity, EvictNodes, JobMetadataUpdate,
+    AbortJobs, ConfigureQuotaEntity, EvictNodes, JobAbort, JobMetadataUpdate,
     JobSubmission as JobSubmissionCommand, SetNodeDrain, SubmitJobs, UpdateAuthorization,
     UpdateJobMetadata,
 };
@@ -96,13 +99,13 @@ pub trait LeaderWrites: Send + Sync + 'static {
         actor: &'a Actor,
     ) -> BoxFuture<'a, Result<SubmitJobsResponse, ApiError>>;
 
-    fn abort_job<'a>(
+    /// The ADR 0049 abort; the single-job route sends a request of one.
+    fn abort_jobs<'a>(
         &'a self,
         leader: CoordinatorId,
-        job: JobId,
-        reason: Option<&'a str>,
+        req: &'a AbortJobsRequest,
         actor: &'a Actor,
-    ) -> BoxFuture<'a, Result<(), ApiError>>;
+    ) -> BoxFuture<'a, Result<AbortJobsResponse, ApiError>>;
 
     fn configure_quota_entity<'a>(
         &'a self,
@@ -140,7 +143,7 @@ pub trait LeaderWrites: Send + Sync + 'static {
 
     /// The ADR 0042 metadata write, either shape (`replace` or `patch`) —
     /// which one the caller sent is carried in `update`, not a second
-    /// method. Unlike abort, the response carries a log index (the HTTP
+    /// method. Unlike a drain, the response carries a log index (the HTTP
     /// handler's `{ job, log_index }` body, so a caller can `?min_index=`
     /// its way to a read-your-write), so this returns `u64` rather than
     /// `()`.
@@ -801,6 +804,12 @@ pub(crate) async fn submit_jobs_here<C: Consensus>(
                             ItemFault::Rejected(RejectionKind::of(&reason)),
                             reason.to_string(),
                         ),
+                        // Never an apply's answer to a submission; reported
+                        // as what this replica cannot vouch for.
+                        coppice_state::JobOutcome::AbortAccepted => JobOutcome::unknown(
+                            job,
+                            "apply answered a submission with an abort's outcome",
+                        ),
                     });
                 }
             }
@@ -851,34 +860,221 @@ pub(crate) async fn submit_jobs_here<C: Consensus>(
     })
 }
 
-/// Propose one abort on this replica, with no forwarding. The twin of
-/// [`submit_job_here`]; `job` is the id the HTTP layer resolved from the path.
-pub(crate) async fn abort_job_here<C: Consensus>(
-    consensus: &C,
-    job: JobId,
-    reason: Option<String>,
-    actor: &Actor,
-) -> Result<(), LocalWriteError> {
-    let command = Command::AbortJob(AbortJob {
-        job,
-        reason,
-        requested_at: Timestamp::now(),
-        actor: Some(actor.clone()),
-    });
+/// The reason bound on each job of an abort, read from the request alone.
+/// One verdict per job, in request order; `None` is a job that passes.
+/// (Whole-request rules — count and repeated ids — are
+/// [`AbortJobsRequest::validate`].)
+fn shape_aborts(req: &AbortJobsRequest) -> Vec<Option<AbortOutcome>> {
+    req.jobs
+        .iter()
+        .map(|item| match &item.reason {
+            Some(reason) if reason.len() > MAX_ABORT_REASON_BYTES => Some(AbortOutcome::refused(
+                item.job,
+                ItemFault::Invalid,
+                format!(
+                    "the reason is {} bytes, more than the {MAX_ABORT_REASON_BYTES} allowed",
+                    reason.len()
+                ),
+            )),
+            _ => None,
+        })
+        .collect()
+}
 
-    match consensus.propose(command).await {
-        Ok(Applied { outcome: Ok(_), .. }) => Ok(()),
-        Ok(Applied {
-            outcome: Err(rejection),
-            ..
-        }) => Err(LocalWriteError::Api(ApiError::Rejected(rejection))),
-        Err(e) => Err(e.into()),
+/// Screen one job of an abort against one published view: `Ok` when the
+/// view says the abort would apply — the job exists, has not ended, and the
+/// actor may abort it (ADR 0023, ownership read from the job) — or the
+/// outcome a miss stands for. Mirrors apply's own order, so a miss names
+/// what apply would have refused.
+fn screen_abort(view: &StateView, actor: &Actor, job: JobId) -> Result<(), AbortOutcome> {
+    let state = view.state();
+    let Some(record) = state.jobs.get(&job) else {
+        return Err(AbortOutcome::not_found(job));
+    };
+    if record.state.is_terminal() {
+        return Err(AbortOutcome::already_terminal(job));
     }
+    coppice_state::authz::evaluate(
+        &state.bindings,
+        &state.quota_entities,
+        actor,
+        coppice_state::Verb::Abort {
+            entity: &record.spec.quota_entity,
+            submitted_by: record.spec.submitted_by.as_deref(),
+        },
+    )
+    .map_err(|denial| {
+        AbortOutcome::from_rejection(
+            job,
+            &coppice_state::RejectionReason::PermissionDenied(denial.to_string()),
+        )
+    })
+}
+
+/// Validate and propose one abort of jobs on this replica (ADR 0049), with
+/// no forwarding of any kind: the abort twin of [`submit_jobs_here`], which
+/// a forwarded abort runs on the leader exactly as a direct one does.
+///
+/// **Each job is judged on its own.** The leader screens every job against
+/// its latest view; a job that passes is proposed. A miss — not found,
+/// ended, or not the actor's to abort — is never refused on a view that may
+/// be stale: every miss is judged again behind one read barrier for the
+/// whole request, and only a job that still misses there is answered
+/// without being proposed. Apply re-judges every proposed job at its log
+/// position, and its verdict is the one reported.
+///
+/// The proposed jobs go out in request order as `AbortJobs` commands of at
+/// most [`MAX_ABORTS_PER_COMMAND`] jobs. A failure before anything commits
+/// fails the request; a failure partway reports what committed and marks the
+/// rest `unknown` — resending is safe, since a repeated abort changes
+/// nothing.
+pub(crate) async fn abort_jobs_here<C: Consensus>(
+    consensus: &C,
+    views: &StateViews,
+    req: &AbortJobsRequest,
+    actor: &Actor,
+) -> Result<AbortJobsResponse, LocalWriteError> {
+    // The edge checked these already; a forwarded request is held to them
+    // here, where the leader runs it.
+    req.validate()
+        .map_err(|e| LocalWriteError::Api(ApiError::Invalid(e)))?;
+    let mut outcomes = shape_aborts(req);
+
+    // Every job refused from the request alone: the answer is the same on
+    // any replica, so it needs no leader — a request that can never succeed
+    // gets its 400s mid-election rather than a 421 or a forward.
+    if outcomes.iter().all(Option::is_some) {
+        return Ok(AbortJobsResponse {
+            log_index: views.latest().applied_index(),
+            jobs: outcomes.into_iter().flatten().collect(),
+        });
+    }
+
+    // Everything below reads this replica's view, so only the leader may
+    // render a verdict from it (ADR 0038).
+    screen_leadership(consensus)?;
+
+    let candidates: Vec<usize> = (0..req.jobs.len())
+        .filter(|&index| outcomes[index].is_none())
+        .collect();
+    let judged_at = views.latest().applied_index();
+    let screened = lookup_linearized(consensus, views, |view| {
+        candidates
+            .iter()
+            .all(|&index| screen_abort(view, actor, req.jobs[index].job).is_ok())
+            .then(|| view.applied_index())
+    })
+    .await?;
+    let judged_at = match screened {
+        Ok(at) => at.max(judged_at),
+        // Authoritative now: at the linearized barrier this replica led.
+        Err(view) => {
+            for &index in &candidates {
+                if let Err(outcome) = screen_abort(&view, actor, req.jobs[index].job) {
+                    outcomes[index] = Some(outcome);
+                }
+            }
+            view.applied_index()
+        }
+    };
+
+    let requested_at = Timestamp::now();
+    let admitted: Vec<usize> = candidates
+        .into_iter()
+        .filter(|&index| outcomes[index].is_none())
+        .collect();
+    let mut log_index = judged_at;
+    let mut committed_any = false;
+    let mut chunks = admitted.chunks(MAX_ABORTS_PER_COMMAND);
+    while let Some(chunk) = chunks.next() {
+        let command = Command::AbortJobs(AbortJobs {
+            jobs: chunk
+                .iter()
+                .map(|&index| JobAbort {
+                    job: req.jobs[index].job,
+                    reason: req.jobs[index].reason.clone(),
+                })
+                .collect(),
+            requested_at,
+            actor: Some(actor.clone()),
+        });
+        match consensus.propose(command).await {
+            // Commands commit in order, so the last one's index covers every
+            // abort before it.
+            Ok(Applied {
+                outcome: Ok(applied),
+                log_index: at,
+            }) => {
+                committed_any = true;
+                log_index = log_index.max(at);
+                // Apply answers one outcome per job; a job it somehow left
+                // out stays unset and is reported `unknown` below, never a
+                // panic and never a guess.
+                for (&index, outcome) in chunk.iter().zip(applied.jobs) {
+                    let job = req.jobs[index].job;
+                    outcomes[index] = Some(match outcome {
+                        coppice_state::JobOutcome::AbortAccepted => AbortOutcome::accepted(job),
+                        coppice_state::JobOutcome::Refused(reason) => {
+                            AbortOutcome::from_rejection(job, &reason)
+                        }
+                        // Never an apply's answer to an abort; reported as
+                        // what this replica cannot vouch for.
+                        coppice_state::JobOutcome::Submitted
+                        | coppice_state::JobOutcome::AlreadySubmitted => AbortOutcome::unknown(
+                            job,
+                            "apply answered an abort with a submission's outcome",
+                        ),
+                    });
+                }
+            }
+            // A whole command refused: only its shape can do that, which this
+            // path never gets wrong — but if it did, nothing about it
+            // committed and each of its jobs is refused with the reason.
+            Ok(Applied {
+                outcome: Err(rejection),
+                log_index: at,
+            }) => {
+                log_index = log_index.max(at);
+                for &index in chunk {
+                    outcomes[index] = Some(AbortOutcome::refused(
+                        req.jobs[index].job,
+                        ItemFault::Rejected(RejectionKind::of(&rejection)),
+                        rejection.to_string(),
+                    ));
+                }
+            }
+            Err(e) if !committed_any => return Err(e.into()),
+            Err(e) => {
+                let message = format!(
+                    "the abort stopped before this job's outcome was known ({e}); resend it"
+                );
+                for &index in chunk.iter().chain(chunks.by_ref().flatten()) {
+                    outcomes[index] = Some(AbortOutcome::unknown(req.jobs[index].job, &message));
+                }
+                break;
+            }
+        }
+    }
+
+    Ok(AbortJobsResponse {
+        log_index,
+        jobs: outcomes
+            .into_iter()
+            .zip(&req.jobs)
+            .map(|(outcome, item)| {
+                outcome.unwrap_or_else(|| {
+                    AbortOutcome::unknown(
+                        item.job,
+                        "the leader could not account for this job's outcome; resend it",
+                    )
+                })
+            })
+            .collect(),
+    })
 }
 
 /// Propose one metadata update on this replica, with no forwarding
-/// (ADR 0042). The twin of [`abort_job_here`], for either HTTP verb — the
-/// caller passes the [`JobMetadataUpdate`] it built (`Replace` for `PUT`,
+/// (ADR 0042), for either HTTP verb — the caller passes the [`JobMetadataUpdate`] it built (`Replace` for `PUT`,
 /// `Patch` for `POST`), so this one function serves both routes.
 ///
 /// Validates nothing against the view: ownership (the job's submitter, or
@@ -889,9 +1085,8 @@ pub(crate) async fn abort_job_here<C: Consensus>(
 /// refusal both come back through the rejection arm below, the former as a
 /// 409 and the latter as a 403.
 ///
-/// Returns the applied log index rather than `()`, unlike
-/// [`abort_job_here`]: the HTTP response is `{ job, log_index }` so a caller
-/// can pair the write with a `?min_index=` read (ADR 0007).
+/// Returns the applied log index: the HTTP response is `{ job, log_index }`
+/// so a caller can pair the write with a `?min_index=` read (ADR 0007).
 pub(crate) async fn update_job_metadata_here<C: Consensus>(
     consensus: &C,
     job: JobId,
@@ -1412,22 +1607,18 @@ impl<C: Consensus> ControlPlane for CoordinatorControlPlane<C> {
         }
     }
 
-    async fn abort_job(&self, req: AbortJobRequest, actor: Actor) -> Result<(), ApiError> {
-        // The HTTP layer resolves the authoritative id from the path; a
-        // request arriving here without one skipped that resolution.
-        let job = req
-            .job
-            .ok_or_else(|| ApiError::Invalid("missing job".into()))?;
-
-        match abort_job_here(&*self.consensus, job, req.reason.clone(), &actor).await {
-            Ok(()) => Ok(()),
+    async fn abort_jobs(
+        &self,
+        req: AbortJobsRequest,
+        actor: Actor,
+    ) -> Result<AbortJobsResponse, ApiError> {
+        match abort_jobs_here(&*self.consensus, &self.views, &req, &actor).await {
+            Ok(response) => Ok(response),
             Err(LocalWriteError::Api(e)) => Err(e),
+            // As for a submission: one internal hop, carrying the request and
+            // the actor this replica resolved (ADR 0038).
             Err(LocalWriteError::NotLeader { leader }) => match self.forward_to(leader) {
-                Some((forwarder, leader)) => {
-                    forwarder
-                        .abort_job(leader, job, req.reason.as_deref(), &actor)
-                        .await
-                }
+                Some((forwarder, leader)) => forwarder.abort_jobs(leader, &req, &actor).await,
                 None => Err(no_leader_here(leader)),
             },
         }
@@ -2345,16 +2536,22 @@ mod tests {
             })
         }
 
-        fn abort_job<'a>(
+        fn abort_jobs<'a>(
             &'a self,
             leader: CoordinatorId,
-            job: JobId,
-            _reason: Option<&'a str>,
+            req: &'a AbortJobsRequest,
             actor: &'a Actor,
-        ) -> BoxFuture<'a, Result<(), ApiError>> {
+        ) -> BoxFuture<'a, Result<AbortJobsResponse, ApiError>> {
             Box::pin(async move {
-                self.record(leader, Some(job), actor)?;
-                Ok(())
+                let log_index = self.record(leader, req.jobs.first().map(|j| j.job), actor)?;
+                Ok(AbortJobsResponse {
+                    jobs: req
+                        .jobs
+                        .iter()
+                        .map(|j| AbortOutcome::accepted(j.job))
+                        .collect(),
+                    log_index,
+                })
             })
         }
 
@@ -3345,15 +3542,12 @@ mod tests {
             .with_forwarder(Arc::clone(&forwarder) as Arc<dyn LeaderWrites>);
 
         let job = JobId::new();
-        cp.abort_job(
-            AbortJobRequest {
-                job: Some(job),
-                reason: Some("done with it".to_string()),
-            },
-            test_actor(),
-        )
-        .await
-        .expect("forwarded abort");
+        let response = cp
+            .abort_jobs(abort_request(&[job], Some("done with it")), test_actor())
+            .await
+            .expect("forwarded abort");
+        assert_eq!(response.log_index, 11);
+        assert_eq!(response.jobs, vec![AbortOutcome::accepted(job)]);
 
         let response = cp
             .configure_quota_entity(
@@ -3625,14 +3819,272 @@ mod tests {
         assert!(view.committed_index() >= view.applied_index());
     }
 
+    fn abort_request(jobs: &[JobId], reason: Option<&str>) -> AbortJobsRequest {
+        AbortJobsRequest {
+            jobs: jobs
+                .iter()
+                .map(|&job| dto::JobAbortRequest {
+                    job,
+                    reason: reason.map(str::to_string),
+                })
+                .collect(),
+        }
+    }
+
+    /// Publish a state holding `jobs`, queued, submitted by the test actor
+    /// (so ownership lets it abort them), alongside the usual priorities and
+    /// bindings.
+    fn publish_jobs(publisher: &mut coppice_consensus::ViewPublisher, jobs: &[JobId]) {
+        let mut state = state_with_priorities(&[0]);
+        for &job in jobs {
+            let mut record = crate::test_support::job_record(
+                job,
+                "img",
+                coppice_core::resource::Resources::default(),
+                None,
+            );
+            record.spec.submitted_by = Some(test_actor().principal);
+            state.jobs.insert(job, record);
+        }
+        publisher.publish_now(&state, 2);
+    }
+
+    fn abort_statuses(
+        response: &AbortJobsResponse,
+    ) -> Vec<(JobId, dto::AbortStatus, Option<String>)> {
+        response
+            .jobs
+            .iter()
+            .map(|o| (o.job, o.status, o.code.clone()))
+            .collect()
+    }
+
+    fn proposed_aborts(consensus: &FakeConsensus) -> Vec<Vec<JobId>> {
+        consensus
+            .proposed()
+            .iter()
+            .map(|c| match c {
+                Command::AbortJobs(c) => c.jobs.iter().map(|j| j.job).collect(),
+                other => panic!("unexpected command {other:?}"),
+            })
+            .collect()
+    }
+
+    /// ADR 0049: each job is judged on its own. Only the jobs that pass the
+    /// leader's screen are proposed; a miss is judged behind the barrier and
+    /// answered without a log entry, and a malformed item is refused from the
+    /// request alone.
     #[tokio::test]
-    async fn accepted_abort_returns_ok() {
-        let cp = control_plane(ProposeOutcome::Accepted);
-        let req = AbortJobRequest {
-            job: Some(JobId::new()),
-            reason: None,
-        };
-        assert!(cp.abort_job(req, test_actor()).await.is_ok());
+    async fn an_abort_proposes_only_the_jobs_that_pass_and_answers_the_rest() {
+        let (cp, consensus, mut publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let [owned, ended, foreign, missing, long] = [(); 5].map(|()| JobId::new());
+        publish_jobs(&mut publisher, &[owned, ended, foreign, long]);
+        let mut state = consensus.views().latest().state().clone();
+        state.jobs.get_mut(&ended).unwrap().state = coppice_core::job::JobState::Succeeded;
+        state.jobs.get_mut(&foreign).unwrap().spec.submitted_by = Some("someone-else".into());
+        publisher.publish_now(&state, 3);
+
+        let mut request = abort_request(&[owned, ended, foreign, missing, long], None);
+        request.jobs[4].reason = Some("x".repeat(MAX_ABORT_REASON_BYTES + 1));
+        let response = cp.abort_jobs(request, test_actor()).await.unwrap();
+        assert_eq!(
+            abort_statuses(&response),
+            vec![
+                (owned, dto::AbortStatus::Accepted, None),
+                (ended, dto::AbortStatus::AlreadyTerminal, None),
+                (
+                    foreign,
+                    dto::AbortStatus::Refused,
+                    code("PERMISSION_DENIED")
+                ),
+                (missing, dto::AbortStatus::NotFound, None),
+                (long, dto::AbortStatus::Refused, code("INVALID_ARGUMENT")),
+            ]
+        );
+        assert_eq!(proposed_aborts(&consensus), vec![vec![owned]]);
+    }
+
+    #[tokio::test]
+    async fn a_large_abort_is_split_into_capped_commands_in_order() {
+        let (cp, consensus, mut publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let jobs: Vec<JobId> = (0..300).map(|_| JobId::new()).collect();
+        publish_jobs(&mut publisher, &jobs);
+
+        let response = cp
+            .abort_jobs(abort_request(&jobs, Some("sweep cancelled")), test_actor())
+            .await
+            .unwrap();
+        assert!(response
+            .jobs
+            .iter()
+            .all(|o| o.status == dto::AbortStatus::Accepted));
+        let chunks = proposed_aborts(&consensus);
+        assert_eq!(
+            chunks.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![MAX_ABORTS_PER_COMMAND, MAX_ABORTS_PER_COMMAND, 44]
+        );
+        assert_eq!(chunks.concat(), jobs);
+    }
+
+    #[tokio::test]
+    async fn an_abort_failing_partway_reports_the_committed_jobs_and_the_rest_unknown() {
+        let (cp, consensus, mut publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let jobs: Vec<JobId> = (0..200).map(|_| JobId::new()).collect();
+        publish_jobs(&mut publisher, &jobs);
+        consensus.time_out_after(1);
+
+        let response = cp
+            .abort_jobs(abort_request(&jobs, None), test_actor())
+            .await
+            .unwrap();
+        let (committed, rest) = response.jobs.split_at(MAX_ABORTS_PER_COMMAND);
+        assert!(committed
+            .iter()
+            .all(|o| o.status == dto::AbortStatus::Accepted));
+        assert!(rest
+            .iter()
+            .all(|o| o.status == dto::AbortStatus::Unknown
+                && o.code.as_deref() == Some("UNAVAILABLE")));
+    }
+
+    #[tokio::test]
+    async fn an_abort_failing_before_any_commit_fails_whole_and_bad_shapes_are_invalid() {
+        let (cp, consensus, mut publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let job = JobId::new();
+        publish_jobs(&mut publisher, &[job]);
+        consensus.time_out_after(0);
+        assert!(matches!(
+            cp.abort_jobs(abort_request(&[job], None), test_actor())
+                .await,
+            Err(ApiError::Unavailable(_))
+        ));
+
+        assert!(matches!(
+            cp.abort_jobs(abort_request(&[], None), test_actor()).await,
+            Err(ApiError::Invalid(_))
+        ));
+        let over: Vec<JobId> = (0..=coppice_core::job::MAX_JOBS_PER_ABORT)
+            .map(|_| JobId::new())
+            .collect();
+        assert!(matches!(
+            cp.abort_jobs(abort_request(&over, None), test_actor())
+                .await,
+            Err(ApiError::Invalid(_))
+        ));
+        // A repeated id is malformed as a whole, even forwarded: the leader
+        // holds a request to the rules the edge checks.
+        match cp
+            .abort_jobs(abort_request(&[job, job], None), test_actor())
+            .await
+        {
+            Err(ApiError::Invalid(message)) => assert!(message.contains("more than once")),
+            other => panic!("expected a whole-request refusal, got {other:?}"),
+        }
+    }
+
+    /// A request whose every job is malformed is answered from the request
+    /// alone, so a replica that cannot reach a leader still gives the 400s
+    /// rather than a redirect.
+    #[tokio::test]
+    async fn an_abort_with_only_malformed_jobs_needs_no_leader() {
+        let cp = control_plane(ProposeOutcome::NotLeader(None));
+        let mut request = abort_request(&[JobId::new()], None);
+        request.jobs[0].reason = Some("x".repeat(MAX_ABORT_REASON_BYTES + 1));
+        let response = cp.abort_jobs(request, test_actor()).await.unwrap();
+        assert_eq!(response.jobs[0].status, dto::AbortStatus::Refused);
+        assert_eq!(response.jobs[0].code.as_deref(), Some("INVALID_ARGUMENT"));
+    }
+
+    /// Apply is the authority: a job that looked abortable to the leader's
+    /// screen but had ended, or was gone, by its log position is reported as
+    /// apply judged it — and outcomes land on the right request positions
+    /// when screen-refused and proposed jobs interleave across commands.
+    #[tokio::test]
+    async fn apply_outcomes_merge_back_across_commands_in_request_order() {
+        let (cp, consensus, mut publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let jobs: Vec<JobId> = (0..MAX_ABORTS_PER_COMMAND + 10)
+            .map(|_| JobId::new())
+            .collect();
+        publish_jobs(&mut publisher, &jobs);
+        // What apply sees differs from the screen's view: one job has ended
+        // and one was evicted since.
+        let ended_at_apply = jobs[3];
+        let gone_at_apply = jobs[MAX_ABORTS_PER_COMMAND + 2];
+        let mut at_apply = consensus.views().latest().state().clone();
+        at_apply.jobs.get_mut(&ended_at_apply).unwrap().state =
+            coppice_core::job::JobState::Succeeded;
+        at_apply.jobs.remove(&gone_at_apply);
+        consensus.apply_for_real(at_apply);
+
+        // Screen-refused jobs sit between proposed ones in both commands.
+        let (missing_a, missing_b) = (JobId::new(), JobId::new());
+        let mut request = jobs.clone();
+        request.insert(1, missing_a);
+        request.insert(MAX_ABORTS_PER_COMMAND + 5, missing_b);
+        let response = cp
+            .abort_jobs(abort_request(&request, None), test_actor())
+            .await
+            .unwrap();
+        assert_eq!(response.jobs.len(), request.len());
+        for (position, outcome) in response.jobs.iter().enumerate() {
+            assert_eq!(outcome.job, request[position], "position {position}");
+            let expected = if [missing_a, missing_b, gone_at_apply].contains(&outcome.job) {
+                dto::AbortStatus::NotFound
+            } else if outcome.job == ended_at_apply {
+                dto::AbortStatus::AlreadyTerminal
+            } else {
+                dto::AbortStatus::Accepted
+            };
+            assert_eq!(outcome.status, expected, "position {position}");
+        }
+        let proposed = proposed_aborts(&consensus);
+        assert_eq!(proposed.len(), 2);
+        assert_eq!(proposed.concat(), jobs, "screen misses are not proposed");
+    }
+
+    /// A command refused whole refuses only its own jobs; an earlier
+    /// command's outcomes stand.
+    #[tokio::test]
+    async fn a_whole_abort_command_rejection_refuses_only_that_commands_jobs() {
+        let (cp, consensus, mut publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let jobs: Vec<JobId> = (0..MAX_ABORTS_PER_COMMAND + 3)
+            .map(|_| JobId::new())
+            .collect();
+        publish_jobs(&mut publisher, &jobs);
+        consensus.reject_proposal(
+            1,
+            coppice_state::RejectionReason::InvalidCommand("test".into()),
+        );
+        let response = cp
+            .abort_jobs(abort_request(&jobs, None), test_actor())
+            .await
+            .unwrap();
+        let (first, second) = response.jobs.split_at(MAX_ABORTS_PER_COMMAND);
+        assert!(first.iter().all(|o| o.status == dto::AbortStatus::Accepted));
+        assert!(second.iter().all(
+            |o| o.status == dto::AbortStatus::Refused && o.code.as_deref() == Some("REJECTED")
+        ));
+    }
+
+    /// A miss on the latest view is not a verdict: a job the view has not
+    /// applied yet is judged again behind the barrier, where it is found.
+    #[tokio::test]
+    async fn a_job_missing_from_a_stale_view_is_found_behind_the_barrier() {
+        let (cp, consensus, mut publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let job = JobId::new();
+        consensus.set_read_index(2);
+        let abort = tokio::spawn(async move {
+            let response = cp
+                .abort_jobs(abort_request(&[job], None), test_actor())
+                .await
+                .unwrap();
+            (response, cp)
+        });
+        tokio::task::yield_now().await;
+        publish_jobs(&mut publisher, &[job]);
+        let (response, _cp) = abort.await.unwrap();
+        assert_eq!(response.jobs, vec![AbortOutcome::accepted(job)]);
+        assert_eq!(proposed_aborts(&consensus), vec![vec![job]]);
     }
 
     fn configure_request(entity: coppice_core::id::QuotaEntityId) -> ConfigureQuotaEntityRequest {
@@ -3900,20 +4352,16 @@ mod tests {
     /// command itself, not against the response.
     #[tokio::test]
     async fn api_originated_commands_carry_the_actor() {
-        let (cp, consensus, _publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
+        let (cp, consensus, mut publisher) = control_plane_and_publisher(ProposeOutcome::Accepted);
 
         cp.submit_one(submit_request(JobId::new()), test_actor())
             .await
             .expect("accepted");
-        cp.abort_job(
-            AbortJobRequest {
-                job: Some(JobId::new()),
-                reason: None,
-            },
-            test_actor(),
-        )
-        .await
-        .expect("accepted");
+        let job = JobId::new();
+        publish_jobs(&mut publisher, &[job]);
+        cp.abort_jobs(abort_request(&[job], None), test_actor())
+            .await
+            .expect("accepted");
         cp.configure_quota_entity(
             configure_request(coppice_core::id::QuotaEntityId::new()),
             test_actor(),
@@ -3946,7 +4394,7 @@ mod tests {
             .iter()
             .map(|c| match c {
                 Command::SubmitJobs(c) => c.actor.clone(),
-                Command::AbortJob(c) => c.actor.clone(),
+                Command::AbortJobs(c) => c.actor.clone(),
                 Command::ConfigureQuotaEntity(c) => c.actor.clone(),
                 Command::UpdateAuthorization(c) => c.actor.clone(),
                 Command::UpdateJobMetadata(c) => c.actor.clone(),
@@ -4086,15 +4534,9 @@ mod tests {
         cp.submit_one(submit_request(JobId::new()), test_actor())
             .await
             .expect("forwarded");
-        cp.abort_job(
-            AbortJobRequest {
-                job: Some(JobId::new()),
-                reason: None,
-            },
-            test_actor(),
-        )
-        .await
-        .expect("forwarded");
+        cp.abort_jobs(abort_request(&[JobId::new()], None), test_actor())
+            .await
+            .expect("forwarded");
         cp.configure_quota_entity(
             configure_request(coppice_core::id::QuotaEntityId::new()),
             test_actor(),

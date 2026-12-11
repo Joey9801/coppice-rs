@@ -81,8 +81,8 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use coppice_client::{
-    paths, AbortJobRequest, AttemptId, Client, FollowOptions, JobCursor, JobDetail, JobEnv,
-    JobFilter, JobId, JobMetadata, JobPhase, JobStatus, JobSubmission, ListJobsParams,
+    paths, AbortStatus, AttemptId, Client, FollowOptions, JobAbortRequest, JobCursor, JobDetail,
+    JobEnv, JobFilter, JobId, JobMetadata, JobPhase, JobStatus, JobSubmission, ListJobsParams,
     ListJobsResponse, LogAvailability, LogEntry, LogOrder, LogSourceRecord, LogStreamName,
     LogsParams, NodeId, NoticeSignal, PreemptReason, PreemptionRequest, PriorityClass,
     QuotaEntityRef, ReplaceJobMetadataRequest, RequestsResource, Resources, RetryPolicy,
@@ -414,12 +414,16 @@ pub enum JobCommand {
         #[arg(long, value_enum)]
         order: Option<OrderArg>,
     },
-    /// Request a job's abort (a desired-state transition, not a synchronous
-    /// stop).
+    /// Request the abort of one or more jobs (a desired-state transition, not
+    /// a synchronous stop). The jobs go out together, in as few requests as
+    /// the limits allow; each job's outcome is printed. Exits non-zero if any
+    /// abort was refused or its outcome is unknown — a job that had already
+    /// ended, or does not exist, is reported but is not a failure.
     Abort {
-        /// Job id (`job-<uuid>`).
-        job: JobId,
-        /// Optional reason, recorded in job history and events.
+        /// Job ids (`job-<uuid>`), one or more.
+        #[arg(required = true, num_args = 1..)]
+        jobs: Vec<JobId>,
+        /// Optional reason, recorded on every job aborted.
         #[arg(long)]
         reason: Option<String>,
     },
@@ -727,7 +731,7 @@ pub async fn run(args: JobArgs) -> Result<()> {
             let order = usage_order(order);
             run_usage(&client, job, attempt, order).await
         }
-        JobCommand::Abort { job, reason } => abort(&client, job, reason).await,
+        JobCommand::Abort { jobs, reason } => abort(&client, &jobs, reason).await,
         JobCommand::Metadata {
             job,
             set,
@@ -1079,18 +1083,132 @@ fn compose_status(
     }
 }
 
-async fn abort(client: &Client, job: JobId, reason: Option<String>) -> Result<()> {
-    // The path segment is authoritative for the job id; the body omits it.
-    let mut request = AbortJobRequest::new();
-    if let Some(reason) = reason {
-        request = request.with_reason(reason);
+async fn abort(client: &Client, jobs: &[JobId], reason: Option<String>) -> Result<()> {
+    // A request names each job once, so an id repeated on the command line is
+    // sent once: aborting it twice is the same request.
+    let mut seen = std::collections::BTreeSet::new();
+    let jobs: Vec<JobId> = jobs
+        .iter()
+        .copied()
+        .filter(|job| seen.insert(*job))
+        .collect();
+    let jobs = jobs.as_slice();
+    let requests: Vec<JobAbortRequest> = jobs
+        .iter()
+        .map(|&job| {
+            let request = JobAbortRequest::new(job);
+            match &reason {
+                Some(reason) => request.with_reason(reason.clone()),
+                None => request,
+            }
+        })
+        .collect();
+    match client.abort_jobs_in_chunks(&requests).await {
+        Ok(responses) => {
+            let report = AbortReport::new(&responses);
+            report.print();
+            report.into_result()
+        }
+        Err(failure) => {
+            AbortReport::new(&failure.committed).print();
+            for job in &jobs[failure.failed.start..] {
+                eprintln!("not answered {job}");
+            }
+            // A repeated abort changes nothing, so the whole command is the
+            // retry: no ids need tracking.
+            eprintln!("re-running the same command is safe: a repeated abort changes nothing");
+            Err(api_error(
+                failure.error,
+                ctx("requesting aborts", "reading abort response"),
+            ))
+        }
     }
-    client
-        .abort_job(job, &request)
-        .await
-        .api_ctx(ctx("requesting abort", "reading abort response"))?;
-    println!("abort requested for {job}");
-    Ok(())
+}
+
+/// The per-job lines of an abort and its tallies, built apart from the
+/// printing so the wording is unit-testable.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AbortReport {
+    /// Lines for stdout: accepted, already ended, not found.
+    out: Vec<String>,
+    /// Lines for stderr: refused and unknown.
+    err: Vec<String>,
+    total: usize,
+    refused: usize,
+    unknown: usize,
+}
+
+impl AbortReport {
+    fn new(responses: &[coppice_client::AbortJobsResponse]) -> Self {
+        let mut report = AbortReport::default();
+        for response in responses {
+            for outcome in &response.jobs {
+                report.total += 1;
+                let id = outcome.job;
+                let detail = || {
+                    format!(
+                        "{} ({})",
+                        outcome.message.as_deref().unwrap_or("no reason given"),
+                        outcome
+                            .code
+                            .as_ref()
+                            .map_or_else(|| "no code".to_string(), |c| c.to_string()),
+                    )
+                };
+                match &outcome.status {
+                    AbortStatus::Accepted => report.out.push(format!("abort requested for {id}")),
+                    AbortStatus::AlreadyTerminal => report.out.push(format!("already ended {id}")),
+                    AbortStatus::NotFound => report.out.push(format!("not found {id}")),
+                    AbortStatus::Refused => {
+                        report.refused += 1;
+                        report.err.push(format!("refused {id}: {}", detail()));
+                    }
+                    other => {
+                        // `unknown`, or a status this client predates.
+                        report.unknown += 1;
+                        let label = if *other == AbortStatus::Unknown {
+                            "unknown".to_string()
+                        } else {
+                            format!("unrecognised status {other}")
+                        };
+                        report.err.push(format!("{label} {id}: {}", detail()));
+                    }
+                }
+            }
+        }
+        report
+    }
+
+    fn print(&self) {
+        for line in &self.out {
+            println!("{line}");
+        }
+        for line in &self.err {
+            eprintln!("{line}");
+        }
+    }
+
+    fn into_result(self) -> Result<()> {
+        let mut parts = Vec::new();
+        if self.refused > 0 {
+            parts.push(format!(
+                "{} of {} aborts were refused",
+                self.refused, self.total
+            ));
+        }
+        if self.unknown > 0 {
+            parts.push(format!(
+                "{} outcome{} unknown \u{2014} re-run the same command to retry",
+                self.unknown,
+                if self.unknown == 1 { "" } else { "s" }
+            ));
+        }
+        if parts.is_empty() {
+            Ok(())
+        } else {
+            bail!("{}", parts.join("; "))
+        }
+    }
 }
 
 /// `coppice job metadata`: propose either a full replacement (`--replace`,
@@ -3089,38 +3207,102 @@ EMPTY = ""
     }
 
     #[tokio::test]
-    async fn abort_posts_and_succeeds() {
-        let captured: Arc<Mutex<Vec<dto::AbortJobRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    async fn abort_posts_every_job_in_one_request() {
+        let captured: Arc<Mutex<Vec<dto::AbortJobsRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let router = Router::new()
             .route(
-                "/api/v1/jobs/{job}/abort",
+                "/api/v1/jobs/abort",
                 post(
-                    |State(captured): State<Arc<Mutex<Vec<dto::AbortJobRequest>>>>,
-                     Json(req): Json<dto::AbortJobRequest>| async move {
+                    |State(captured): State<Arc<Mutex<Vec<dto::AbortJobsRequest>>>>,
+                     Json(req): Json<dto::AbortJobsRequest>| async move {
+                        let jobs = req
+                            .jobs
+                            .iter()
+                            .map(|j| dto::AbortOutcome::accepted(j.job))
+                            .collect();
                         captured.lock().unwrap().push(req);
-                        Json(serde_json::to_value(dto::AbortJobResponse {}).unwrap())
+                        Json(
+                            serde_json::to_value(dto::AbortJobsResponse { log_index: 9, jobs })
+                                .unwrap(),
+                        )
                     },
                 ),
             )
             .with_state(captured.clone());
         let base = spawn(router).await;
 
-        let job = JobId::new();
-        abort(&client(&base), job, Some("cleanup".to_string()))
-            .await
-            .expect("abort succeeds");
+        let jobs = [JobId::new(), JobId::new()];
+        // A repeated id on the command line is sent once.
+        abort(
+            &client(&base),
+            &[jobs[0], jobs[1], jobs[0]],
+            Some("cleanup".to_string()),
+        )
+        .await
+        .expect("abort succeeds");
 
         let received = captured.lock().unwrap();
-        assert_eq!(received.len(), 1);
-        // The path is authoritative; the body carries no job, only the reason.
-        assert!(received[0].job.is_none());
-        assert_eq!(received[0].reason.as_deref(), Some("cleanup"));
+        assert_eq!(received.len(), 1, "one request for both jobs");
+        assert_eq!(received[0].jobs.len(), 2);
+        assert_eq!(received[0].jobs[0].job.to_string(), jobs[0].to_string());
+        assert_eq!(received[0].jobs[1].reason.as_deref(), Some("cleanup"));
+    }
+
+    fn abort_response(statuses: &[(&str, Option<&str>)]) -> coppice_client::AbortJobsResponse {
+        serde_json::from_value(serde_json::json!({
+            "log_index": 3,
+            "jobs": statuses
+                .iter()
+                .map(|(status, code)| {
+                    let mut o = serde_json::json!({ "job": JobId::new().to_string(), "status": status });
+                    if let Some(code) = code {
+                        o["code"] = serde_json::json!(code);
+                        o["message"] = serde_json::json!("because");
+                    }
+                    o
+                })
+                .collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_ended_or_missing_job_is_reported_but_is_not_a_failure() {
+        let report = AbortReport::new(&[abort_response(&[
+            ("accepted", None),
+            ("already_terminal", None),
+            ("not_found", None),
+        ])]);
+        assert_eq!(report.out.len(), 3);
+        assert!(report.out[1].starts_with("already ended "));
+        assert!(report.out[2].starts_with("not found "));
+        assert!(report.err.is_empty());
+        report.into_result().expect("nothing failed");
+    }
+
+    #[test]
+    fn a_refused_or_unknown_abort_fails_the_command() {
+        let report = AbortReport::new(&[abort_response(&[
+            ("accepted", None),
+            ("refused", Some("PERMISSION_DENIED")),
+            ("unknown", Some("UNAVAILABLE")),
+        ])]);
+        assert_eq!(report.refused, 1);
+        assert_eq!(report.unknown, 1);
+        assert!(
+            report.err[0].contains("because (PERMISSION_DENIED)"),
+            "{:?}",
+            report.err
+        );
+        let message = report.into_result().unwrap_err().to_string();
+        assert!(message.contains("1 of 3 aborts were refused"), "{message}");
+        assert!(message.contains("re-run the same command"), "{message}");
     }
 
     #[tokio::test]
     async fn not_leader_surfaces_the_leader_hint() {
         let router = Router::new().route(
-            "/api/v1/jobs/{job}/abort",
+            "/api/v1/jobs/abort",
             post(|| async {
                 (
                     AxumStatus::MISDIRECTED_REQUEST,
@@ -3131,7 +3313,7 @@ EMPTY = ""
         );
         let base = spawn(router).await;
 
-        let err = abort(&client(&base), JobId::new(), None)
+        let err = abort(&client(&base), &[JobId::new()], None)
             .await
             .expect_err("not-leader fails");
         let message = format!("{err:#}");

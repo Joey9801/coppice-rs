@@ -54,7 +54,7 @@ use coppice_core::resource::Resources;
 use coppice_core::time::Timestamp;
 use coppice_discovery::SeedConfig;
 use coppice_state::command::{
-    AbortJob, ConfigureQuotaEntity, JobSubmission, SubmitJobs, UpdatePolicy,
+    AbortJobs, ConfigureQuotaEntity, JobAbort, JobSubmission, SubmitJobs, UpdatePolicy,
 };
 use coppice_state::Command;
 
@@ -898,18 +898,20 @@ async fn evicted_terminal_job_reads_degrade_rather_than_erroring() {
 
     let aborted = coord
         .consensus()
-        .propose(Command::AbortJob(AbortJob {
-            job,
-            reason: Some("retention acceptance".into()),
+        .propose(Command::AbortJobs(AbortJobs {
+            jobs: vec![JobAbort {
+                job,
+                reason: Some("retention acceptance".into()),
+            }],
             requested_at: Timestamp::now(),
             actor: None,
         }))
         .await
-        .expect("propose AbortJob");
-    assert!(
-        aborted.outcome.is_ok(),
-        "AbortJob rejected: {:?}",
-        aborted.outcome
+        .expect("propose AbortJobs");
+    assert_eq!(
+        aborted.outcome.as_ref().map(|a| a.jobs.clone()),
+        Ok(vec![coppice_state::JobOutcome::AbortAccepted]),
+        "the abort was refused"
     );
     let abort_index = aborted.log_index;
 

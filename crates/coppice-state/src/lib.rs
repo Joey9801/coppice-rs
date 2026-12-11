@@ -980,6 +980,10 @@ pub enum RejectionReason {
     /// (ADR 0048). Refuses every occurrence after the first.
     #[error("job {0} appears more than once in this submission")]
     DuplicateJobInSubmission(JobId),
+    /// The same job id appears more than once within one `AbortJobs`
+    /// (ADR 0049). Refuses every occurrence after the first.
+    #[error("job {0} appears more than once in this abort")]
+    DuplicateJobInAbort(JobId),
     /// A fresh submission's client-minted id is not a UUIDv7 within the
     /// admission window around its `submitted_at` (ADR 0026 as amended).
     #[error("invalid job id: {0}")]
@@ -997,6 +1001,11 @@ pub enum RejectionReason {
     InvalidJobPreemption(String),
     #[error("job {0} is terminal")]
     JobTerminal(JobId),
+    /// An abort's reason is over
+    /// [`MAX_ABORT_REASON_BYTES`](coppice_core::job::MAX_ABORT_REASON_BYTES)
+    /// (ADR 0049).
+    #[error("invalid abort reason: {0}")]
+    InvalidAbortReason(String),
     #[error("job {0} is not queued")]
     JobNotQueued(JobId),
     #[error("job {0} is not terminal")]
@@ -1286,13 +1295,14 @@ impl Event {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Applied {
     pub events: Vec<Event>,
-    /// What a `SubmitJobs` did with each of its jobs, in payload order
-    /// (ADR 0048). Empty for every other command.
+    /// What a `SubmitJobs` or an `AbortJobs` did with each of its jobs, in
+    /// payload order (ADR 0048, ADR 0049). Empty for every other command.
     pub jobs: Vec<JobOutcome>,
 }
 
-/// What one job of a `SubmitJobs` came to (ADR 0048). Each job is judged on
-/// its own: a refused job has zero effects, and the others still apply.
+/// What one job of a `SubmitJobs` or an `AbortJobs` came to (ADR 0048,
+/// ADR 0049). Each job is judged on its own: a refused job has zero effects,
+/// and the others still apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobOutcome {
     /// A fresh job, inserted and queued; it emitted its events.
@@ -1300,6 +1310,10 @@ pub enum JobOutcome {
     /// An idempotent repeat of a committed submission (ADR 0026): nothing
     /// changed and nothing was emitted.
     AlreadySubmitted,
-    /// Refused, with why. Nothing changed for this job.
+    /// `AbortJobs` only: the job has a committed abort request — newly set,
+    /// or one an earlier command already set, which stands unchanged.
+    AbortAccepted,
+    /// Refused, with why. Nothing changed for this job. For an abort,
+    /// `UnknownJob` and `JobTerminal` are the expected refusals.
     Refused(RejectionReason),
 }

@@ -1745,31 +1745,45 @@ impl<C: Consensus> RaftAdminService for AdminService<C> {
         }))
     }
 
-    /// The leader-side half of a forwarded abort (ADR 0038). As
-    /// [`forward_submit_jobs`](Self::forward_submit_jobs), through the same
-    /// propose the direct path uses.
-    async fn forward_abort_job(
+    /// The leader-side half of a forwarded abort (ADR 0038, ADR 0049). As
+    /// [`forward_submit_jobs`](Self::forward_submit_jobs): the whole write
+    /// path a direct abort runs, with the per-job outcomes beside the
+    /// request-level one.
+    async fn forward_abort_jobs(
         &self,
-        request: Request<pb::ForwardAbortJobRequest>,
-    ) -> Result<Response<pb::ForwardAbortJobResponse>, Status> {
-        self.require_operator_or_machine(&request, "ForwardAbortJob")?;
+        request: Request<pb::ForwardAbortJobsRequest>,
+    ) -> Result<Response<pb::ForwardAbortJobsResponse>, Status> {
+        self.require_operator_or_machine(&request, "ForwardAbortJobs")?;
         let req = request.into_inner();
         let (consensus, handle) = self.formed()?;
         Self::check_cluster(&req.history_id, &handle)?;
 
-        let job: coppice_core::id::JobId = req
-            .job
-            .ok_or_else(|| Status::invalid_argument("missing ForwardAbortJobRequest.job"))?
-            .try_into()
-            .map_err(|e| Status::invalid_argument(format!("{e}")))?;
-        let actor = crate::clientwrite::abort_actor_from_pb(req.actor)
-            .map_err(|e| Status::invalid_argument(format!("{e}")))?;
-        let outcome = api_server::abort_job_here(consensus.as_ref(), job, req.reason, &actor).await;
-        Ok(Response::new(pb::ForwardAbortJobResponse {
-            // An abort's applied index has no client-visible use (the DTO
-            // response is empty), but the outcome message is shared and
-            // carrying it costs nothing.
-            outcome: Some(forwarded_outcome(outcome.map(|()| 0))?),
+        // As for a submission: a request that does not decode is answered
+        // Invalid, never with a status the client would read as retryable.
+        let (dto, actor) = match crate::clientwrite::abort_from_pb(req) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                return Ok(Response::new(pb::ForwardAbortJobsResponse {
+                    outcome: Some(pb::ForwardWriteOutcome {
+                        outcome: Some(pb::forward_write_outcome::Outcome::Invalid(
+                            pb::forward_write_outcome::Invalid {
+                                message: format!("the forwarded abort is malformed: {e}"),
+                            },
+                        )),
+                    }),
+                    jobs: Vec::new(),
+                }))
+            }
+        };
+        let views = consensus.views();
+        let outcome = api_server::abort_jobs_here(consensus.as_ref(), &views, &dto, &actor).await;
+        let (outcome, jobs) = match outcome {
+            Ok(response) => (Ok(response.log_index), response.jobs),
+            Err(e) => (Err(e), Vec::new()),
+        };
+        Ok(Response::new(pb::ForwardAbortJobsResponse {
+            outcome: Some(forwarded_outcome(outcome)?),
+            jobs: crate::clientwrite::abort_outcomes_to_pb(jobs),
         }))
     }
 

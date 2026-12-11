@@ -1866,11 +1866,11 @@ impl coppice_api::ControlPlane for NoopPlane {
         Err(unattached())
     }
 
-    async fn abort_job(
+    async fn abort_jobs(
         &self,
-        _req: coppice_api::http::dto::AbortJobRequest,
+        _req: coppice_api::http::dto::AbortJobsRequest,
         _actor: coppice_state::Actor,
-    ) -> Result<(), coppice_api::ApiError> {
+    ) -> Result<coppice_api::http::dto::AbortJobsResponse, coppice_api::ApiError> {
         Err(unattached())
     }
 

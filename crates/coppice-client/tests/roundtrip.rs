@@ -1871,3 +1871,91 @@ async fn query_jobs_in_chunks_splits_at_the_limit_and_refuses_nothing_locally() 
         Err(Error::InvalidRequest(_))
     ));
 }
+
+/// The batched abort (ADR 0049) posts its jobs to `/jobs/abort` and reads one
+/// outcome per job; a chunked abort splits at the job-count limit.
+#[tokio::test]
+async fn abort_jobs_posts_every_job_and_reads_each_outcome() {
+    let store = capture_store();
+    let router = with_capture(
+        Router::new().route(
+            "/api/v1/jobs/abort",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let jobs: Vec<serde_json::Value> = body["jobs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, j)| {
+                        let status = ["accepted", "already_terminal", "not_found"][i % 3];
+                        serde_json::json!({ "job": j["job"], "status": status })
+                    })
+                    .collect();
+                Json(serde_json::json!({ "log_index": 12, "jobs": jobs }))
+            }),
+        ),
+        store.clone(),
+    );
+    let base = spawn(router).await;
+    let client = Client::new(&base).unwrap();
+
+    let ids = [JobId::new(), JobId::new(), JobId::new()];
+    let request = coppice_client::AbortJobsRequest::new([
+        coppice_client::JobAbortRequest::new(ids[0]).with_reason("bulk cancel"),
+        coppice_client::JobAbortRequest::new(ids[1]),
+        coppice_client::JobAbortRequest::new(ids[2]),
+    ]);
+    let response = client.abort_jobs(&request).await.unwrap();
+    assert_eq!(response.log_index, 12);
+    assert_eq!(
+        response
+            .jobs
+            .iter()
+            .map(|o| o.status.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            coppice_client::AbortStatus::Accepted,
+            coppice_client::AbortStatus::AlreadyTerminal,
+            coppice_client::AbortStatus::NotFound,
+        ]
+    );
+    assert!(response.all_settled());
+    {
+        let captured = store.lock().unwrap();
+        assert_eq!(captured[0].method, Method::POST);
+        assert_eq!(captured[0].path, "/api/v1/jobs/abort");
+        let body: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
+        assert_eq!(body["jobs"][0]["job"], ids[0].to_string());
+        assert_eq!(body["jobs"][0]["reason"], "bulk cancel");
+        assert_eq!(body["jobs"][1]["reason"], serde_json::Value::Null);
+    }
+
+    let many: Vec<_> = (0..coppice_client::MAX_JOBS_PER_ABORT + 1)
+        .map(|_| coppice_client::JobAbortRequest::new(JobId::new()))
+        .collect();
+    let answers = client.abort_jobs_in_chunks(&many).await.unwrap();
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[1].jobs.len(), 1);
+    // A request over the limit, or of nothing, is refused before it is sent.
+    assert!(matches!(
+        client
+            .abort_jobs(&coppice_client::AbortJobsRequest::new(many))
+            .await,
+        Err(Error::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        client
+            .abort_jobs(&coppice_client::AbortJobsRequest::new([]))
+            .await,
+        Err(Error::InvalidRequest(_))
+    ));
+    let twice = coppice_client::AbortJobsRequest::new([
+        coppice_client::JobAbortRequest::new(ids[0]),
+        coppice_client::JobAbortRequest::new(ids[0]),
+    ]);
+    assert!(matches!(
+        client.abort_jobs(&twice).await,
+        Err(Error::InvalidRequest(_))
+    ));
+}
+

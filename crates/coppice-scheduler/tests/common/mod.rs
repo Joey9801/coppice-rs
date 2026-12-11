@@ -15,7 +15,7 @@ use coppice_core::quota::{CostUnits, CostWeights, PriorityClass, PriorityMultipl
 use coppice_core::resource::Resources;
 use coppice_core::time::{Duration, Timestamp};
 use coppice_state::command::{
-    AbortJob, AllocationSpec, CommitPlacements, ConfigureQuotaEntity, DispatchAttempt,
+    AbortJobs, AllocationSpec, CommitPlacements, ConfigureQuotaEntity, DispatchAttempt, JobAbort,
     JobSubmission, Placement, RecordAttemptStarted, RegisterNode, SetNodeDrain, SubmitJobs,
     UpdatePolicy,
 };
@@ -260,9 +260,11 @@ pub fn started_cmd(attempt: AttemptId, at: Timestamp) -> Command {
 }
 
 pub fn abort_cmd(job: JobId, at: Timestamp) -> Command {
-    Command::AbortJob(AbortJob {
-        job,
-        reason: Some("test".into()),
+    Command::AbortJobs(AbortJobs {
+        jobs: vec![JobAbort {
+            job,
+            reason: Some("test".into()),
+        }],
         requested_at: at,
         actor: None,
     })

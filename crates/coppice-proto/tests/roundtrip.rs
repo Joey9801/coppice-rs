@@ -132,9 +132,17 @@ fn every_command() -> Vec<Command> {
             submitted_at: ts(),
             actor: Some(grouped_actor()),
         }),
-        Command::AbortJob(AbortJob {
-            job: jid(1),
-            reason: Some("wrong dataset".into()),
+        Command::AbortJobs(AbortJobs {
+            jobs: vec![
+                JobAbort {
+                    job: jid(1),
+                    reason: Some("wrong dataset".into()),
+                },
+                JobAbort {
+                    job: jid(2),
+                    reason: None,
+                },
+            ],
             requested_at: ts(),
             actor: Some(operator_cert_actor()),
         }),

@@ -1713,8 +1713,8 @@ fn cluster_version_bumps_are_monotonic() {
 fn rejection_is_a_deterministic_no_op_that_bumps_version() {
     let mut sm = setup();
     let mut expected = sm.clone();
-    let rejection = sm.apply(&abort_cmd(jid(404), base_ts())).unwrap_err();
-    assert_eq!(rejection, RejectionReason::UnknownJob(jid(404)));
+    let rejection = sm.apply(&started_cmd(aid(404), base_ts())).unwrap_err();
+    assert_eq!(rejection, RejectionReason::UnknownAttempt(aid(404)));
     // A rejected command is an applied (no-op) log entry: only version moves.
     expected.version += 1;
     assert_eq!(sm, expected);
@@ -2617,7 +2617,7 @@ fn update_job_metadata_rejects_unknown_job() {
     assert_eq!(reason, RejectionReason::UnknownJob(jid(404)));
 }
 
-/// Ownership is re-derived from replicated state, exactly like `AbortJob`:
+/// Ownership is re-derived from replicated state, exactly like an abort:
 /// the job's own submitter can edit it with only a submitter binding, an
 /// unrelated submitter is refused, and an operator over the quota entity
 /// can edit anyone's.

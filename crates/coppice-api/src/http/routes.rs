@@ -29,8 +29,8 @@ use coppice_core::metadata;
 use coppice_core::time::Timestamp;
 
 use super::dto::{
-    self, AbortJobRequest, AbortJobResponse, ConfigureQuotaEntityRequest, QueryJobsRequest,
-    ReplaceJobMetadataRequest, ReplaceJobMetadataResponse, SubmitJobsRequest,
+    self, AbortJobRequest, AbortJobResponse, AbortJobsRequest, ConfigureQuotaEntityRequest,
+    QueryJobsRequest, ReplaceJobMetadataRequest, ReplaceJobMetadataResponse, SubmitJobsRequest,
     UpdateJobMetadataRequest, UpdateJobMetadataResponse,
 };
 use crate::{Consistency, ControlPlane, UpdateJobMetadataCall};
@@ -38,7 +38,7 @@ use crate::{Consistency, ControlPlane, UpdateJobMetadataCall};
 use super::authn::{RequestActor, RequestPresentation};
 use super::authorize::{precheck, Intent};
 use super::enroll::EnrollEndpoint;
-use super::error::{authorization_error, node_write_error, HttpError};
+use super::error::{authorization_error, node_write_error, ErrorCode, HttpError};
 use super::extract::{IdPath, ReadIndexes, ReadQuery};
 use super::metrics::MetricsEndpoint;
 use super::readyz::ReadyzEndpoint;
@@ -312,6 +312,11 @@ fn state_routes<P: ControlPlane>() -> Router<Arc<P>> {
             post(query_jobs::<P>).layer(axum::extract::DefaultBodyLimit::max(MAX_QUERY_BODY)),
         )
         .route("/jobs/{job}", get(get_job::<P>))
+        // The ADR 0049 batched abort. Static, so it never shadows `{job}`.
+        .route(
+            "/jobs/abort",
+            post(abort_jobs::<P>).layer(axum::extract::DefaultBodyLimit::max(MAX_ABORT_BODY)),
+        )
         .route("/jobs/{job}/abort", post(abort_job::<P>))
         // The ADR 0042 metadata writes, one path and two verbs: PUT is the
         // full replacement, POST the patch. Two methods rather than two
@@ -738,34 +743,105 @@ async fn submit_jobs<P: ControlPlane>(
     Ok(Json(response))
 }
 
+/// The most bytes a batched abort's body may hold (ADR 0049): room for
+/// [`MAX_JOBS_PER_ABORT`] jobs with short reasons. A request with long
+/// reasons for every job is split by the client.
+///
+/// [`MAX_JOBS_PER_ABORT`]: coppice_core::job::MAX_JOBS_PER_ABORT
+pub const MAX_ABORT_BODY: usize = 1024 * 1024;
+
+/// `POST /api/v1/jobs/abort` (ADR 0049) — body `AbortJobsRequest`, response
+/// `AbortJobsResponse`: one outcome per job, in request order, plus a
+/// `log_index` for a read-your-writes `min_index`.
+///
+/// Each job is judged on its own, so an unknown job, an ended one, one the
+/// caller may not abort, or one with an oversized reason is that job's
+/// outcome in a 200. The request fails as a whole only for what is not
+/// about any one job: a body that does not parse or is over the limit, an
+/// empty or oversized list, a job named twice, no leader, or the write
+/// unavailable. Authority
+/// is judged per job by the leader's write path and apply, not pre-checked
+/// here: a 403 would refuse every job for the sake of one.
+async fn abort_jobs<P: ControlPlane>(
+    State(plane): State<Arc<P>>,
+    RequestActor(actor): RequestActor,
+    body: Result<Json<AbortJobsRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, HttpError> {
+    let Json(request) = body.map_err(|rejection| {
+        if rejection.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+            HttpError::invalid(format!(
+                "the abort body is larger than the {} MiB limit; split the jobs into several \
+                 aborts",
+                MAX_ABORT_BODY / (1024 * 1024)
+            ))
+        } else {
+            bad_body(rejection)
+        }
+    })?;
+    // Malformed as a whole, refused before anything else runs: a repeated
+    // job id is a client bug, not a per-job outcome (ADR 0049).
+    request.validate().map_err(HttpError::invalid)?;
+    let response = plane.abort_jobs(request, actor).await?;
+    Ok(Json(response))
+}
+
 /// `POST /api/v1/jobs/{job}/abort` — body `AbortJobRequest`. The path
 /// segment is authoritative for the job id: the body's `job` field may be
 /// omitted (`{}` aborts with no reason) and, when present, must match the
 /// path — a mismatch is `INVALID_ARGUMENT`, never silently resolved.
 ///
-/// Gated on `operator` or higher over the job's quota entity, **or** on having
-/// submitted the job (ADR 0023's ownership grant, which
-/// `authz::evaluate` applies for free once [`precheck`] has resolved the job's
-/// `submitted_by` from the view).
+/// A batched abort of one (ADR 0049 §4), whose outcome becomes the status:
+/// `accepted` is `200 {}`, `not_found` a 404, `already_terminal` a 409,
+/// `refused` its own code, and `unknown` a 503. Gated, like the batch, on
+/// `operator` or higher over the job's quota entity **or** on having
+/// submitted the job (ADR 0023's ownership grant), judged by the leader and
+/// by apply.
 async fn abort_job<P: ControlPlane>(
     State(plane): State<Arc<P>>,
     RequestActor(actor): RequestActor,
     IdPath(job): IdPath<JobId>,
     body: Result<Json<AbortJobRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, HttpError> {
-    let Json(mut request) = body.map_err(bad_body)?;
-    match request.job {
-        None => request.job = Some(job),
-        Some(body_job) if body_job != job => {
-            return Err(HttpError::invalid(
-                "body job id does not match the path job id",
-            ));
-        }
-        Some(_) => {}
+    let Json(request) = body.map_err(bad_body)?;
+    if request.job.is_some_and(|body_job| body_job != job) {
+        return Err(HttpError::invalid(
+            "body job id does not match the path job id",
+        ));
     }
-    precheck(&*plane, &actor, Intent::Abort { job }).await?;
-    plane.abort_job(request, actor).await?;
-    Ok(Json(AbortJobResponse {}))
+    let response = plane
+        .abort_jobs(
+            AbortJobsRequest {
+                jobs: vec![dto::JobAbortRequest {
+                    job,
+                    reason: request.reason,
+                }],
+            },
+            actor,
+        )
+        .await?;
+    let outcome = response
+        .jobs
+        .into_iter()
+        .next()
+        .ok_or_else(|| HttpError::new(ErrorCode::Internal, "an abort of one had no outcome"))?;
+    let message = outcome.message.unwrap_or_default();
+    match outcome.status {
+        dto::AbortStatus::Accepted => Ok(Json(AbortJobResponse {})),
+        dto::AbortStatus::NotFound => Err(HttpError::not_found(format!("job {job} not found"))),
+        dto::AbortStatus::AlreadyTerminal => Err(HttpError::new(
+            ErrorCode::Rejected,
+            format!("job {job} has already ended"),
+        )),
+        dto::AbortStatus::Refused => Err(HttpError::new(
+            outcome
+                .code
+                .as_deref()
+                .and_then(ErrorCode::from_wire)
+                .unwrap_or(ErrorCode::Rejected),
+            message,
+        )),
+        dto::AbortStatus::Unknown => Err(HttpError::new(ErrorCode::Unavailable, message)),
+    }
 }
 
 /// `PUT /api/v1/jobs/{job}/metadata` (ADR 0042) — body
@@ -1605,16 +1681,48 @@ mod tests {
             Ok(dto::UpdateJobMetadataResponse { job, log_index: 7 })
         }
 
-        async fn abort_job(
+        /// The ADR 0049 abort, really applied through the plane's own
+        /// `StateMachine` as one `AbortJobs`, so the edge's outcome mapping
+        /// is tested against apply's real refusals.
+        async fn abort_jobs(
             &self,
-            _req: AbortJobRequest,
+            req: dto::AbortJobsRequest,
             actor: coppice_state::Actor,
-        ) -> Result<(), ApiError> {
-            self.record(actor);
-            match self.fail_with {
-                Some(make) => Err(make()),
-                None => Ok(()),
+        ) -> Result<dto::AbortJobsResponse, ApiError> {
+            self.record(actor.clone());
+            if let Some(make) = self.fail_with {
+                return Err(make());
             }
+            let command = coppice_state::Command::AbortJobs(coppice_state::command::AbortJobs {
+                jobs: req
+                    .jobs
+                    .iter()
+                    .map(|item| coppice_state::command::JobAbort {
+                        job: item.job,
+                        reason: item.reason.clone(),
+                    })
+                    .collect(),
+                actor: Some(actor),
+                requested_at: Timestamp::now(),
+            });
+            let applied = self
+                .state
+                .lock()
+                .unwrap()
+                .apply(&command)
+                .map_err(ApiError::Rejected)?;
+            let jobs = req
+                .jobs
+                .iter()
+                .zip(applied.jobs)
+                .map(|(item, outcome)| match outcome {
+                    coppice_state::JobOutcome::Refused(reason) => {
+                        dto::AbortOutcome::from_rejection(item.job, &reason)
+                    }
+                    _ => dto::AbortOutcome::accepted(item.job),
+                })
+                .collect();
+            Ok(dto::AbortJobsResponse { log_index: 7, jobs })
         }
 
         /// The one pair of writes this plane really applies (see `state`).
@@ -2899,11 +3007,162 @@ mod tests {
     #[tokio::test]
     async fn abort_takes_the_job_from_the_path() {
         let job = JobId::new();
-        let response = app(None)
-            .oneshot(post_json(&format!("/api/v1/jobs/{job}/abort"), "{}"))
+        let plane = stub_plane(state_with_jobs(&[job]));
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json(
+                &format!("/api/v1/jobs/{job}/abort"),
+                r#"{ "reason": "wrong input" }"#,
+            ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await, serde_json::json!({}));
+        let state = plane.state.lock().unwrap();
+        assert_eq!(state.jobs[&job].state, coppice_core::job::JobState::Aborted);
+        assert_eq!(
+            state.jobs[&job]
+                .spec
+                .abort_requested
+                .as_ref()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("wrong input")
+        );
+    }
+
+    /// The single-job abort is a batch of one (ADR 0049 §4), and its one
+    /// outcome picks the status: an unknown job and an ended one are told
+    /// apart by status, not only by message text.
+    #[tokio::test]
+    async fn a_single_abort_tells_an_unknown_job_from_an_ended_one() {
+        let ended = JobId::new();
+        let mut state = state_with_jobs(&[ended]);
+        state.jobs.get_mut(&ended).unwrap().state = coppice_core::job::JobState::Succeeded;
+        let plane = stub_plane(state);
+
+        let missing = JobId::new();
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json(&format!("/api/v1/jobs/{missing}/abort"), "{}"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response).await["code"], "NOT_FOUND");
+
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json(&format!("/api/v1/jobs/{ended}/abort"), "{}"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "REJECTED");
+        assert!(body["message"].as_str().unwrap().contains("already ended"));
+
+        // A reason over the limit is the caller's mistake: a 400.
+        let long = "x".repeat(coppice_core::job::MAX_ABORT_REASON_BYTES + 1);
+        let job = JobId::new();
+        plane
+            .state
+            .lock()
+            .unwrap()
+            .jobs
+            .insert(job, queued_job(job));
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json(
+                &format!("/api/v1/jobs/{job}/abort"),
+                &format!(r#"{{ "reason": "{long}" }}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["code"], "INVALID_ARGUMENT");
+    }
+
+    #[tokio::test]
+    async fn a_batched_abort_answers_every_job_in_request_order() {
+        let queued = JobId::new();
+        let ended = JobId::new();
+        let missing = JobId::new();
+        let mut state = state_with_jobs(&[queued, ended]);
+        state.jobs.get_mut(&ended).unwrap().state = coppice_core::job::JobState::Failed;
+        let plane = stub_plane(state);
+        let body = format!(
+            r#"{{ "jobs": [
+                {{ "job": "{queued}", "reason": "bulk cancel" }},
+                {{ "job": "{ended}" }},
+                {{ "job": "{missing}" }}
+            ] }}"#
+        );
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json("/api/v1/jobs/abort", &body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["log_index"], 7);
+        assert_eq!(
+            body["jobs"],
+            serde_json::json!([
+                { "job": queued.to_string(), "status": "accepted" },
+                { "job": ended.to_string(), "status": "already_terminal" },
+                { "job": missing.to_string(), "status": "not_found" },
+            ])
+        );
+        assert_eq!(
+            plane.state.lock().unwrap().jobs[&queued].state,
+            coppice_core::job::JobState::Aborted
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batched_abort_refuses_unknown_fields_and_bodies_over_the_limit() {
+        let job = JobId::new();
+        let response = app(None)
+            .oneshot(post_json(
+                "/api/v1/jobs/abort",
+                &format!(r#"{{ "jobs": [{{ "job": "{job}", "reasn": "typo" }}] }}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["code"], "INVALID_ARGUMENT");
+
+        let padding = "x".repeat(MAX_ABORT_BODY);
+        let response = app(None)
+            .oneshot(post_json(
+                "/api/v1/jobs/abort",
+                &format!(r#"{{ "jobs": [{{ "job": "{job}", "reason": "{padding}" }}] }}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "INVALID_ARGUMENT");
+        assert!(body["message"].as_str().unwrap().contains("1 MiB"));
+    }
+
+    /// A repeated job id is malformed as a whole (ADR 0049): refused at the
+    /// edge, before the plane is asked anything.
+    #[tokio::test]
+    async fn a_batched_abort_naming_a_job_twice_is_refused_whole() {
+        let job = JobId::new();
+        let plane = stub_plane(state_with_jobs(&[job]));
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json(
+                "/api/v1/jobs/abort",
+                &format!(r#"{{ "jobs": [{{ "job": "{job}" }}, {{ "job": "{job}" }}] }}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "INVALID_ARGUMENT");
+        assert!(body["message"].as_str().unwrap().contains("more than once"));
+        assert!(plane.actors().is_empty(), "nothing reached the plane");
+        assert_eq!(
+            plane.state.lock().unwrap().jobs[&job].state,
+            coppice_core::job::JobState::Queued
+        );
     }
 
     #[tokio::test]
@@ -5656,6 +5915,14 @@ mod tests {
         );
     }
 
+    /// An abort refused for authority (ADR 0049): still a 403 with the
+    /// documented code, but rendered from the job's own outcome — the abort
+    /// is judged per job past the edge, so it does reach the plane.
+    fn assert_abort_denied(status: StatusCode, body: &serde_json::Value) {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "PERMISSION_DENIED");
+    }
+
     /// The actor a 200 handed the plane, asserted to be exactly the token's.
     fn accepted_actor(plane: &StubPlane, principal: &str, groups: &[&str]) -> coppice_state::Actor {
         let actor = plane.only_actor();
@@ -5680,11 +5947,11 @@ mod tests {
         let chain = oidc_chain(&idp).await;
         let (state, tree) = authz_fixture(|_| Vec::new());
 
-        // Not `POST /api/v1/jobs`: submit authority is judged per job by the
-        // leader (ADR 0048), so a submission is never a whole-request 403 —
-        // see the coordinator's write-path tests and `sso_http`.
+        // Not `POST /api/v1/jobs` or an abort: their authority is judged per
+        // job by the leader (ADR 0048, ADR 0049), so neither is a pre-log
+        // whole-request 403 — see `aborts_are_judged_per_job_past_the_edge`,
+        // the coordinator's write-path tests and `sso_http`.
         for request in [
-            post_json(&format!("/api/v1/jobs/{}/abort", tree.job), "{}"),
             post_json(
                 "/api/v1/quota-entities",
                 &configure_body(tree.team_a, Some(tree.org), "team-a"),
@@ -5716,10 +5983,16 @@ mod tests {
         let idp = coppice_testkit::oidc::FakeIdp::start().await;
         let chain = oidc_chain(&idp).await;
         let (state, tree) =
-            authz_fixture(|t| vec![principal_binding("svc-ci", Role::Operator, Some(t.team_a))]);
-        // An abort, because it is pre-checked at the edge; a submission's
-        // authority is judged per job by the leader instead (ADR 0048).
-        let abort = || post_json(&format!("/api/v1/jobs/{}/abort", tree.job), "{}");
+            authz_fixture(|t| vec![principal_binding("svc-ci", Role::Admin, Some(t.team_a))]);
+        // A quota upsert, because it is pre-checked at the edge; a
+        // submission's or an abort's authority is judged per job by the
+        // leader instead (ADR 0048, ADR 0049).
+        let upsert = || {
+            post_json(
+                "/api/v1/quota-entities",
+                &configure_body(tree.squad, Some(tree.team_a), "squad"),
+            )
+        };
 
         // The named principal, carrying no groups at all.
         let (status, body, plane) = authz_case(
@@ -5728,7 +6001,7 @@ mod tests {
             state.clone(),
             "svc-ci",
             &[],
-            abort(),
+            upsert(),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -5737,7 +6010,7 @@ mod tests {
         // Somebody whose *group* happens to be named `svc-ci` is not that
         // principal: subject kind is part of the match, not decoration.
         let (status, body, plane) =
-            authz_case(&idp, chain, state, "impostor", &["svc-ci"], abort()).await;
+            authz_case(&idp, chain, state, "impostor", &["svc-ci"], upsert()).await;
         assert_denied(status, &body, &plane);
         idp.shutdown().await;
     }
@@ -5768,9 +6041,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         accepted_actor(&plane, "on-call", &["sre"]);
 
-        let (status, body, plane) =
+        let (status, body, _plane) =
             authz_case(&idp, chain, state, "user-42", &["batch-users"], abort()).await;
-        assert_denied(status, &body, &plane);
+        assert_abort_denied(status, &body);
         idp.shutdown().await;
     }
 
@@ -5846,8 +6119,7 @@ mod tests {
         // ADR 0023's one implicit grant besides the operator cert: the
         // principal in the job's `submitted_by` may always abort it. The
         // fixture gives `owner` no binding whatsoever, so a 200 here can only
-        // have come from ownership — and it is the *pre-log* check resolving
-        // the job's owner out of the read view that produces it.
+        // have come from ownership, resolved from the job's `submitted_by`.
         let idp = coppice_testkit::oidc::FakeIdp::start().await;
         let chain = oidc_chain(&idp).await;
         let (state, tree) = authz_fixture(|_| Vec::new());
@@ -5865,7 +6137,7 @@ mod tests {
         accepted_actor(&plane, "owner", &[]);
 
         // And ownership is not transitive to anyone else with no binding.
-        let (status, body, plane) = authz_case(
+        let (status, body, _plane) = authz_case(
             &idp,
             chain,
             state,
@@ -5874,7 +6146,7 @@ mod tests {
             post_json(&format!("/api/v1/jobs/{}/abort", tree.job), "{}"),
         )
         .await;
-        assert_denied(status, &body, &plane);
+        assert_abort_denied(status, &body);
         idp.shutdown().await;
     }
 
@@ -5968,7 +6240,7 @@ mod tests {
         )
         .await;
         // Past the pre-check and into apply, which answers `UnknownJob` —
-        // the 409 an abort of an unknown job gives, never a 403.
+        // a 409, never a 403.
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "REJECTED");
         accepted_actor(&plane, "nobody", &[]);
@@ -5976,16 +6248,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aborting_a_job_the_view_has_never_seen_is_left_to_apply() {
-        // The pre-check declines to guess. This replica's view may simply be
-        // behind, and both guesses are wrong in a visible way: a 403 would
-        // refuse a caller who may own the job, and a 404 would answer a
-        // different question *and* be an existence oracle for job ids. So the
-        // request goes through, carrying its actor, and apply decides against
-        // the state at its own log position.
+    async fn aborts_are_judged_per_job_past_the_edge() {
+        // No pre-log check (ADR 0049): a caller with no bindings reaches the
+        // plane, carrying their actor, and each job's own outcome answers —
+        // a 404 for a job that does not exist, a 403 for one that does.
         let idp = coppice_testkit::oidc::FakeIdp::start().await;
         let chain = oidc_chain(&idp).await;
-        let (state, _tree) = authz_fixture(|_| Vec::new());
+        let (state, tree) = authz_fixture(|_| Vec::new());
+
+        let (status, body, plane) = authz_case(
+            &idp,
+            Arc::clone(&chain),
+            state.clone(),
+            "nobody",
+            &[],
+            post_json(&format!("/api/v1/jobs/{}/abort", JobId::new()), "{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        accepted_actor(&plane, "nobody", &[]);
 
         let (status, body, plane) = authz_case(
             &idp,
@@ -5993,10 +6274,10 @@ mod tests {
             state,
             "nobody",
             &[],
-            post_json(&format!("/api/v1/jobs/{}/abort", JobId::new()), "{}"),
+            post_json(&format!("/api/v1/jobs/{}/abort", tree.job), "{}"),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_abort_denied(status, &body);
         accepted_actor(&plane, "nobody", &[]);
         idp.shutdown().await;
     }

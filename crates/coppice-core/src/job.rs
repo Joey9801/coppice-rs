@@ -48,6 +48,25 @@ pub const MAX_JOBS_PER_COMMAND: usize = 128;
 /// sends several reads.
 pub const MAX_JOBS_PER_QUERY: usize = 4096;
 
+/// The most jobs one batched abort may name (ADR 0049).
+///
+/// A product limit on `POST /api/v1/jobs/abort`, not a bound on any one Raft
+/// entry: the leader splits an abort into commands of at most
+/// [`MAX_ABORTS_PER_COMMAND`] jobs.
+pub const MAX_JOBS_PER_ABORT: usize = 4096;
+
+/// The most jobs one `AbortJobs` command may carry (ADR 0049).
+///
+/// The internal per-entry cap, the abort twin of [`MAX_JOBS_PER_COMMAND`].
+/// With [`MAX_ABORT_REASON_BYTES`] it keeps an abort entry far inside the
+/// 1 MiB entry budget of ADR 0048, and bounds the apply and the event batch
+/// one entry produces. A constant because apply checks it too.
+pub const MAX_ABORTS_PER_COMMAND: usize = 128;
+
+/// The most bytes an abort's reason may hold (ADR 0049): the same bound as
+/// one metadata value. Checked at admission and again at apply.
+pub const MAX_ABORT_REASON_BYTES: usize = 1024;
+
 /// A job as submitted by a user, plus the metadata needed to schedule it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {

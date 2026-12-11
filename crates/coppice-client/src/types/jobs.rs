@@ -1151,6 +1151,203 @@ impl Default for AbortJobRequest {
 #[non_exhaustive]
 pub struct AbortJobResponse {}
 
+/// The most jobs one batched abort may name — the server's limit, mirrored
+/// so a request that cannot succeed is refused before it is sent.
+pub const MAX_JOBS_PER_ABORT: usize = 4096;
+
+/// The most bytes a batched abort's JSON body may hold — the server's limit,
+/// mirrored for the same reason.
+pub const MAX_ABORT_BODY: usize = 1024 * 1024;
+
+/// The most bytes one abort reason may hold. Not checked by this client: the
+/// server refuses an over-long reason as that job's outcome, not the request.
+pub const MAX_ABORT_REASON_BYTES: usize = 1024;
+
+/// `POST /api/v1/jobs/abort`: abort up to [`MAX_JOBS_PER_ABORT`] jobs.
+///
+/// **Not atomic.** The cluster judges each job on its own and answers with
+/// one [`AbortOutcome`] per job. A repeated abort changes nothing, so
+/// resending a whole request is always safe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AbortJobsRequest {
+    /// The jobs, in order: non-empty, at most [`MAX_JOBS_PER_ABORT`], no id
+    /// twice (a repeat makes the whole request malformed).
+    pub jobs: Vec<JobAbortRequest>,
+}
+
+impl AbortJobsRequest {
+    /// An abort of `jobs`, in order.
+    pub fn new(jobs: impl IntoIterator<Item = JobAbortRequest>) -> AbortJobsRequest {
+        AbortJobsRequest {
+            jobs: jobs.into_iter().collect(),
+        }
+    }
+
+    /// Check the whole-request rules the server enforces: at least one job,
+    /// at most [`MAX_JOBS_PER_ABORT`], and no job id twice. The body-size
+    /// limit is checked by [`Client::abort_jobs`](crate::Client::abort_jobs)
+    /// on the encoded body. Problems with one job (an over-long reason) are
+    /// the server's to judge, per job.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.jobs.is_empty() {
+            return Err("an abort must name at least one job".to_string());
+        }
+        if self.jobs.len() > MAX_JOBS_PER_ABORT {
+            return Err(format!(
+                "an abort names {} jobs, more than the {MAX_JOBS_PER_ABORT} allowed",
+                self.jobs.len()
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(repeat) = self.jobs.iter().find(|item| !seen.insert(item.job)) {
+            return Err(format!(
+                "job {} appears more than once in this abort; name each job once",
+                repeat.job
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One job within an [`AbortJobsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct JobAbortRequest {
+    /// The job to abort.
+    pub job: JobId,
+    /// Optional reason, recorded on the job; at most
+    /// [`MAX_ABORT_REASON_BYTES`].
+    pub reason: Option<String>,
+}
+
+impl JobAbortRequest {
+    /// An abort of `job` with no reason.
+    pub fn new(job: JobId) -> JobAbortRequest {
+        JobAbortRequest { job, reason: None }
+    }
+
+    /// Record a reason for the abort.
+    pub fn with_reason(mut self, reason: impl Into<String>) -> JobAbortRequest {
+        self.reason = Some(reason.into());
+        self
+    }
+}
+
+/// The status of one job of an abort.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+#[non_exhaustive]
+pub enum AbortStatus {
+    /// The job has a committed abort request: newly, or from an earlier abort
+    /// still pending, which stands unchanged.
+    Accepted,
+    /// The job had already ended before this abort; nothing changed.
+    AlreadyTerminal,
+    /// No such job: never submitted, or evicted by retention.
+    NotFound,
+    /// Refused; nothing changed for this job.
+    Refused,
+    /// The request stopped before this job's outcome was known. Resending is
+    /// safe.
+    Unknown,
+    /// A status this client does not know — a newer server's vocabulary, kept
+    /// verbatim. See [`super`] for why this carries the spelling.
+    #[serde(untagged)]
+    #[strum(default)]
+    Other(String),
+}
+
+/// What became of one job of an abort.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AbortOutcome {
+    /// The job's id, echoed.
+    pub job: JobId,
+    /// What happened to it.
+    pub status: AbortStatus,
+    /// For `refused` and `unknown` only: the code a whole request refused for
+    /// the same reason would carry.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_code"
+    )]
+    pub code: Option<ErrorCode>,
+    /// For `refused` and `unknown` only: why, for a human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl AbortOutcome {
+    /// Whether the job's abort is committed.
+    pub fn is_accepted(&self) -> bool {
+        self.status == AbortStatus::Accepted
+    }
+
+    /// Whether the job is not running because of or in spite of this abort:
+    /// accepted, already ended, or not there at all.
+    pub fn is_settled(&self) -> bool {
+        matches!(
+            self.status,
+            AbortStatus::Accepted | AbortStatus::AlreadyTerminal | AbortStatus::NotFound
+        )
+    }
+
+    /// Whether the abort was refused.
+    pub fn is_refused(&self) -> bool {
+        self.status == AbortStatus::Refused
+    }
+
+    /// Whether the outcome is unknown and the abort should be resent.
+    pub fn is_unknown(&self) -> bool {
+        self.status == AbortStatus::Unknown
+    }
+}
+
+/// The answer to a batched abort: one [`AbortOutcome`] per job, and the log
+/// index at which the server judged it. A 200 does not mean every job was
+/// aborted — check the outcomes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AbortJobsResponse {
+    /// A Raft log index at or after every abort this request committed; pair
+    /// it with `?min_index=` for read-your-writes.
+    pub log_index: u64,
+    /// One outcome per job, in request order.
+    pub jobs: Vec<AbortOutcome>,
+}
+
+impl AbortJobsResponse {
+    /// The jobs whose abort was refused.
+    pub fn refused(&self) -> impl Iterator<Item = &AbortOutcome> {
+        self.jobs.iter().filter(|o| o.is_refused())
+    }
+
+    /// The jobs whose outcome is unknown; resending is safe.
+    pub fn unknown(&self) -> impl Iterator<Item = &AbortOutcome> {
+        self.jobs.iter().filter(|o| o.is_unknown())
+    }
+
+    /// Whether every job is settled: accepted, already ended, or not found.
+    pub fn all_settled(&self) -> bool {
+        self.jobs.iter().all(AbortOutcome::is_settled)
+    }
+}
+
 /// `PUT /api/v1/jobs/{job}/metadata` — the whole map, replacing
 /// whatever is stored.
 ///

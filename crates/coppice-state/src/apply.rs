@@ -16,7 +16,10 @@ use coppice_core::attempt::{
 use coppice_core::entity_ref;
 use coppice_core::env;
 use coppice_core::id::{AllocationId, AttemptId, JobId, NodeId, QuotaEntityId};
-use coppice_core::job::{AbortRequest, Job, JobState, MAX_JOBS_PER_COMMAND};
+use coppice_core::job::{
+    AbortRequest, Job, JobState, MAX_ABORTS_PER_COMMAND, MAX_ABORT_REASON_BYTES,
+    MAX_JOBS_PER_COMMAND,
+};
 use coppice_core::metadata::{self, JobMetadata};
 use coppice_core::node::{Drain, Node};
 use coppice_core::preemption;
@@ -28,7 +31,7 @@ use coppice_core::time::{Duration, Timestamp};
 
 use crate::authz::{self, Actor, Role, Subject, Verb};
 use crate::command::{
-    AbortJob, BindMachineIdentity, BumpClusterVersion, CommitPlacements, ConfigureQuotaEntity,
+    AbortJobs, BindMachineIdentity, BumpClusterVersion, CommitPlacements, ConfigureQuotaEntity,
     ConfirmKeyPossession, ConfirmStagedKeyPossession, DeclareNodeLost, DispatchAttempt, EvictNodes,
     EvictTerminalJobs, MintEnrollToken, Placement, RebindMachineAddress, ReconcileNode,
     RecordAttemptExited, RecordAttemptNotified, RecordAttemptOutcome, RecordAttemptStarted,
@@ -37,7 +40,7 @@ use crate::command::{
     RevokeEnrollToken, RevokeIdentity, SetNodeDrain, SetNodeDraining, SubmitJobs,
     UpdateAuthorization, UpdateJobMetadata, UpdatePolicy,
 };
-use crate::command::{JobMetadataUpdate, JobSubmission};
+use crate::command::{JobAbort, JobMetadataUpdate, JobSubmission};
 use crate::preempt::PreemptCheck;
 use crate::{
     Admission, AllocationRecord, Applied, AttemptRecord, CaCertificate, Command, EnrollToken,
@@ -57,7 +60,7 @@ impl StateMachine {
     pub fn apply(&mut self, command: &Command) -> Result<Applied, RejectionReason> {
         let result = match command {
             Command::SubmitJobs(c) => self.submit_jobs(c),
-            Command::AbortJob(c) => self.abort_job(c),
+            Command::AbortJobs(c) => self.abort_jobs(c),
             Command::UpdateJobMetadata(c) => self.update_job_metadata(c),
             Command::CommitPlacements(c) => self.commit_placements(c),
             Command::DispatchAttempt(c) => self.dispatch_attempt(c),
@@ -307,35 +310,113 @@ impl StateMachine {
         }))
     }
 
-    fn abort_job(&mut self, c: &AbortJob) -> ApplyResult {
-        let (state, entity, submitted_by) = match self.jobs.get(&c.job) {
-            None => return Err(RejectionReason::UnknownJob(c.job)),
-            Some(r) if r.state.is_terminal() => return Err(RejectionReason::JobTerminal(c.job)),
+    /// Apply one abort command (ADR 0049): judge each job on its own, abort
+    /// every job that passes in payload order, and report a [`JobOutcome`]
+    /// per job. A refused job has zero effects; the others still apply. Only
+    /// the command's shape — empty, or over the per-command cap — rejects it
+    /// as a whole.
+    fn abort_jobs(&mut self, c: &AbortJobs) -> ApplyResult {
+        // Whole-command shape, judged against constants so every replica
+        // agrees; the leader never proposes either.
+        if c.jobs.is_empty() {
+            return Err(RejectionReason::InvalidCommand(
+                "an abort must name at least one job".into(),
+            ));
+        }
+        if c.jobs.len() > MAX_ABORTS_PER_COMMAND {
+            return Err(RejectionReason::InvalidCommand(format!(
+                "an abort command names {} jobs, more than the {MAX_ABORTS_PER_COMMAND} allowed",
+                c.jobs.len()
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        let mut outcomes = Vec::with_capacity(c.jobs.len());
+        let mut events = Vec::new();
+        // The per-node funded-hold memo, built on the first abort that
+        // releases capacity and threaded through every later one, so the
+        // whole command costs one allocation scan rather than one per job
+        // (the KOI-5 shape `commit_placements` already avoids).
+        let mut used = None;
+        for item in &c.jobs {
+            // A job named again in the same command is refused, as in a
+            // submission: the API never proposes one, and judging the repeat
+            // against the state its first occurrence left would report a
+            // verdict that belongs to neither (an accepted abort for a job
+            // the first occurrence was refused on, or `JobTerminal` for one
+            // it just ended).
+            if !seen.insert(item.job) {
+                outcomes.push(JobOutcome::Refused(RejectionReason::DuplicateJobInAbort(
+                    item.job,
+                )));
+                continue;
+            }
+            outcomes.push(
+                match self.abort_one(
+                    item,
+                    c.actor.as_ref(),
+                    c.requested_at,
+                    &mut events,
+                    &mut used,
+                ) {
+                    Ok(()) => JobOutcome::AbortAccepted,
+                    Err(reason) => JobOutcome::Refused(reason),
+                },
+            );
+        }
+        Ok(Applied {
+            events,
+            jobs: outcomes,
+        })
+    }
+
+    /// Abort one job of an `AbortJobs`: every check runs before the first
+    /// effect, so a refusal leaves the state untouched.
+    fn abort_one(
+        &mut self,
+        item: &JobAbort,
+        actor: Option<&Actor>,
+        requested_at: Timestamp,
+        events: &mut Vec<Event>,
+        used: &mut Option<BTreeMap<NodeId, Resources>>,
+    ) -> Result<(), RejectionReason> {
+        // The API checked the bound at admission; replicated state must not
+        // depend on the proposer having done so.
+        if let Some(reason) = &item.reason {
+            if reason.len() > MAX_ABORT_REASON_BYTES {
+                return Err(RejectionReason::InvalidAbortReason(format!(
+                    "the reason is {} bytes, more than the {MAX_ABORT_REASON_BYTES} allowed",
+                    reason.len()
+                )));
+            }
+        }
+        let (state, entity, submitted_by) = match self.jobs.get(&item.job) {
+            None => return Err(RejectionReason::UnknownJob(item.job)),
+            Some(r) if r.state.is_terminal() => return Err(RejectionReason::JobTerminal(item.job)),
             Some(r) => (r.state, r.spec.quota_entity, r.spec.submitted_by.clone()),
         };
         // Ownership comes from state, so it is re-derived here rather than
         // trusted from the proposer.
         self.authorize(
-            c.actor.as_ref(),
+            actor,
             Verb::Abort {
                 entity: &entity,
                 submitted_by: submitted_by.as_deref(),
             },
         )?;
-        let mut events = Vec::new();
-        if let Some(r) = self.jobs.get_mut(&c.job) {
+        let job = item.job;
+        if let Some(r) = self.jobs.get_mut(&job) {
             // A repeated abort is an accepted no-op: the first request wins.
             if r.spec.abort_requested.is_none() {
                 r.spec.abort_requested = Some(AbortRequest {
-                    reason: c.reason.clone(),
-                    requested_at: c.requested_at,
+                    reason: item.reason.clone(),
+                    requested_at,
                 });
             }
         }
         match state {
             // No live attempt: abort is immediate.
             JobState::Submitted | JobState::Accepted | JobState::Queued => {
-                self.job_terminal_transition(c.job, JobState::Aborted, c.requested_at, &mut events);
+                self.job_terminal_transition(job, JobState::Aborted, requested_at, events);
             }
             // An attempt is in flight; the state carries its id (ADR 0030), so
             // steer on that attempt's own state directly.
@@ -343,14 +424,15 @@ impl StateMachine {
                 match self.attempts.get(&id).map(|a| a.attempt.state.clone()) {
                     // Not yet dispatched: no agent interaction, terminate now.
                     Some(AttemptState::Accruing | AttemptState::Ready) => {
+                        let memo = used.get_or_insert_with(|| self.used_capacity_memo());
                         self.terminate_attempt(
                             id,
                             AttemptOutcome::Aborted,
                             Duration::ZERO,
-                            c.requested_at,
+                            requested_at,
                             true,
-                            &mut events,
-                            None,
+                            events,
+                            Some(memo),
                         );
                     }
                     // In the agent's hands: signal a StopJob; the outcome
@@ -372,10 +454,7 @@ impl StateMachine {
             // Terminal jobs already returned above.
             _ => {}
         }
-        Ok(Applied {
-            events,
-            jobs: Vec::new(),
-        })
+        Ok(())
     }
 
     /// Replace or patch a job's metadata (ADR 0042).
@@ -2048,7 +2127,7 @@ impl StateMachine {
         match self.enroll_tokens.get_mut(&c.token) {
             None => Err(RejectionReason::UnknownEnrollToken(c.token)),
             // Already-revoked is an accepted no-op: first revocation wins,
-            // mirroring `AbortJob`'s idempotency.
+            // mirroring an abort's idempotency.
             Some(t) => {
                 t.revoked = true;
                 Ok(Applied::default())
@@ -2670,7 +2749,7 @@ impl StateMachine {
 /// committed one (ADR 0026).
 ///
 /// Compares every client-supplied field. `abort_requested` is excluded: it
-/// is apply-owned after commit (an `AbortJob` may have set it since), and
+/// is apply-owned after commit (an `AbortJobs` may have set it since), and
 /// `SubmitJob` validation already rejects a command that arrives with it
 /// pre-set. The command's `multiplier` and `submitted_at` are likewise
 /// not identity: a retry re-stamps both, and the original commit's values

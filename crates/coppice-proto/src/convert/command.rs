@@ -17,7 +17,7 @@ use coppice_core::resource::Resources;
 use coppice_core::time::Duration;
 use coppice_state::authz::{Actor, Binding, Role, Subject};
 use coppice_state::command::{
-    AbortJob, AllocationSpec, BindMachineIdentity, BumpClusterVersion, Command, CommitPlacements,
+    AbortJobs, AllocationSpec, BindMachineIdentity, BumpClusterVersion, Command, CommitPlacements,
     ConfigureQuotaEntity, ConfirmKeyPossession, ConfirmStagedKeyPossession, DeclareNodeLost,
     DispatchAttempt, EvictNodes, EvictTerminalJobs, Eviction, EvictionRule, IntervalRenewal,
     LostAttempt, MintEnrollToken, Placement, RebindMachineAddress, ReconcileNode,
@@ -27,7 +27,7 @@ use coppice_state::command::{
     RevokeEnrollToken, RevokeIdentity, SetNodeDrain, SetNodeDraining, SubmitJobs,
     UpdateAuthorization, UpdateJobMetadata, UpdatePolicy,
 };
-use coppice_state::command::{JobMetadataUpdate, JobSubmission};
+use coppice_state::command::{JobAbort, JobMetadataUpdate, JobSubmission};
 use coppice_state::{
     CaCertBundle, EnrollRole, PolicyConfig, RevokedIdentity, DEFAULT_DRAIN_CLEANUP_MARGIN,
     DEFAULT_GROUPS_CLAIM, DEFAULT_PREEMPTION_NOTICE_CAP, DEFAULT_PREEMPTION_NOTICE_FLOOR,
@@ -49,7 +49,7 @@ use crate::pb::core::v1 as pbcore;
 pub fn command_to_pb(command: &Command, cluster_version: u32) -> pb::Command {
     let body = match command {
         Command::SubmitJobs(c) => Body::SubmitJobs(c.into()),
-        Command::AbortJob(c) => Body::AbortJob(c.into()),
+        Command::AbortJobs(c) => Body::AbortJobs(c.into()),
         Command::UpdateJobMetadata(c) => Body::UpdateJobMetadata(c.into()),
         Command::CommitPlacements(c) => Body::CommitPlacements(c.into()),
         Command::DispatchAttempt(c) => Body::DispatchAttempt(c.into()),
@@ -97,7 +97,7 @@ pub fn command_from_pb(command: pb::Command) -> Result<(u32, Command), ConvertEr
     let command_version = command.version;
     let body = match req(command.body, "Command.body")? {
         Body::SubmitJobs(c) => Command::SubmitJobs(c.try_into()?),
-        Body::AbortJob(c) => Command::AbortJob(c.try_into()?),
+        Body::AbortJobs(c) => Command::AbortJobs(c.try_into()?),
         Body::UpdateJobMetadata(c) => Command::UpdateJobMetadata(c.try_into()?),
         Body::CommitPlacements(c) => Command::CommitPlacements(c.try_into()?),
         Body::DispatchAttempt(c) => Command::DispatchAttempt(c.try_into()?),
@@ -175,26 +175,40 @@ impl TryFrom<pb::SubmitJobs> for SubmitJobs {
     }
 }
 
-impl From<&AbortJob> for pb::AbortJob {
-    fn from(c: &AbortJob) -> Self {
-        pb::AbortJob {
-            job: Some(c.job.into()),
-            reason: c.reason.clone(),
-            actor: c.actor.as_ref().map(Into::into),
+impl From<&AbortJobs> for pb::AbortJobs {
+    fn from(c: &AbortJobs) -> Self {
+        pb::AbortJobs {
+            jobs: c
+                .jobs
+                .iter()
+                .map(|item| pb::JobAbort {
+                    job: Some(item.job.into()),
+                    reason: item.reason.clone(),
+                })
+                .collect(),
             requested_at_us: c.requested_at.as_micros(),
+            actor: c.actor.as_ref().map(Into::into),
         }
     }
 }
 
-impl TryFrom<pb::AbortJob> for AbortJob {
+impl TryFrom<pb::AbortJobs> for AbortJobs {
     type Error = ConvertError;
 
-    fn try_from(c: pb::AbortJob) -> Result<Self, ConvertError> {
-        Ok(AbortJob {
-            job: req(c.job, "AbortJob.job")?.try_into()?,
-            reason: c.reason,
+    fn try_from(c: pb::AbortJobs) -> Result<Self, ConvertError> {
+        Ok(AbortJobs {
+            jobs: c
+                .jobs
+                .into_iter()
+                .map(|item| {
+                    Ok(JobAbort {
+                        job: req(item.job, "JobAbort.job")?.try_into()?,
+                        reason: item.reason,
+                    })
+                })
+                .collect::<Result<_, ConvertError>>()?,
             actor: c.actor.map(Into::into),
-            requested_at: timestamp(c.requested_at_us, "AbortJob.requested_at_us")?,
+            requested_at: timestamp(c.requested_at_us, "AbortJobs.requested_at_us")?,
         })
     }
 }

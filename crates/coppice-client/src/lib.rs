@@ -299,6 +299,6 @@ pub use pagination::{
     JobCursor, JobPager, LogCursor, LogPager, TimelineCursor, TimelinePager, UsageCursor,
     UsagePager,
 };
-pub use submit::{submission_chunks, ChunkedSubmitError};
+pub use submit::{abort_chunks, submission_chunks, ChunkedAbortError, ChunkedSubmitError};
 pub use time::{ParseTimestampError, Timestamp};
 pub use types::*;

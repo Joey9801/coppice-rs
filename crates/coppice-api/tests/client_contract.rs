@@ -439,6 +439,20 @@ fn job_read_models_round_trip_through_the_client() {
         log_index: 42,
     });
     round_trip::<dto::AbortJobResponse, client::AbortJobResponse>(&dto::AbortJobResponse {});
+    round_trip::<dto::AbortJobsResponse, client::AbortJobsResponse>(&dto::AbortJobsResponse {
+        log_index: 45,
+        jobs: vec![
+            dto::AbortOutcome::accepted(jid(1)),
+            dto::AbortOutcome::already_terminal(jid(2)),
+            dto::AbortOutcome::not_found(jid(3)),
+            dto::AbortOutcome::refused(
+                jid(4),
+                coppice_api::ItemFault::Rejected(coppice_api::RejectionKind::PermissionDenied),
+                "may not abort",
+            ),
+            dto::AbortOutcome::unknown(jid(5), "leader lost"),
+        ],
+    });
     round_trip::<dto::ReplaceJobMetadataResponse, client::ReplaceJobMetadataResponse>(
         &dto::ReplaceJobMetadataResponse {
             job: jid(1),
@@ -1294,6 +1308,25 @@ fn query_jobs_request_decodes_into_the_server_type() {
         client::MAX_JOBS_PER_QUERY,
         coppice_core::job::MAX_JOBS_PER_QUERY
     );
+}
+
+#[test]
+fn abort_jobs_request_decodes_into_the_server_type() {
+    request_round_trip::<client::AbortJobsRequest, dto::AbortJobsRequest>(
+        &client::AbortJobsRequest::new([
+            client::JobAbortRequest::new(client::JobId::new()),
+            client::JobAbortRequest::new(client::JobId::new()).with_reason("bulk cancel"),
+        ]),
+    );
+    assert_eq!(
+        client::MAX_JOBS_PER_ABORT,
+        coppice_core::job::MAX_JOBS_PER_ABORT
+    );
+    assert_eq!(
+        client::MAX_ABORT_REASON_BYTES,
+        coppice_core::job::MAX_ABORT_REASON_BYTES
+    );
+    assert_eq!(client::MAX_ABORT_BODY, coppice_api::http::MAX_ABORT_BODY);
 }
 
 #[test]

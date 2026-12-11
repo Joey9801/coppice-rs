@@ -124,6 +124,10 @@ $ coppice job submit sweep/*.toml
 $ coppice job status job-…
 $ coppice job logs job-… --follow
 $ coppice job abort job-…
+
+# Several jobs go in one request; each outcome is printed, and the command
+# exits non-zero only if an abort was refused or its outcome is unknown:
+$ coppice job abort job-… job-… job-… --reason "sweep cancelled"
 ```
 
 The `--api` default already points at a local `coppice dev`, so `--api` is

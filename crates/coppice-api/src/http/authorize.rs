@@ -33,23 +33,21 @@ use crate::{Consistency, ControlPlane, ReadOptions};
 
 /// What a handler is about to propose, in the terms the handler has.
 ///
-/// Not [`Verb`] directly, for one reason: [`Verb::Abort`] needs the target
-/// job's quota entity and submitting principal, which live in replicated
-/// state — and the view they must be read from is the same one the decision
-/// is evaluated against. A handler holding only a path parameter cannot build
-/// that arm, so it names the job and [`precheck`] resolves it.
+/// Not [`Verb`] directly, for one reason: [`Verb::UpdateJobMetadata`] needs
+/// the target job's quota entity and submitting principal, which live in
+/// replicated state — and the view they must be read from is the same one the
+/// decision is evaluated against. A handler holding only a path parameter
+/// cannot build that arm, so it names the job and [`precheck`] resolves it.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Intent<'a> {
-    /// `POST /api/v1/jobs/{job}/abort`.
-    Abort { job: JobId },
-    /// `PUT` and `POST /api/v1/jobs/{job}/metadata` (ADR 0042). Resolved
-    /// from the job exactly like [`Abort`](Intent::Abort), because the two
-    /// are the same authority: annotating a job is no more privileged than
-    /// stopping it.
+    /// `PUT` and `POST /api/v1/jobs/{job}/metadata` (ADR 0042), the same
+    /// authority as an abort: annotating a job is no more privileged than
+    /// stopping it. (An abort is not pre-checked here: its authority is
+    /// judged per job on the leader, ADR 0049.)
     UpdateJobMetadata { job: JobId },
     /// `POST /api/v1/nodes/{node}/drain` and `.../undrain` (ADR 0041).
     ///
-    /// No node in the arm, unlike [`Abort`](Intent::Abort): `Verb::Drain` is
+    /// No node in the arm, unlike [`UpdateJobMetadata`](Intent::UpdateJobMetadata): `Verb::Drain` is
     /// a **cluster** verb, so the decision reads only the actor's unscoped
     /// bindings.
     Drain,
@@ -104,24 +102,11 @@ pub(super) async fn precheck<P: ControlPlane>(
     // precisely so that any replica can run it.
     let resolved_parent;
     let verb = match intent {
-        // One arm for the two job verbs: the lookup, the ownership
-        // derivation and the skip-on-unknown reasoning below are identical,
-        // and only the verb constructed from them differs.
-        Intent::Abort { job } | Intent::UpdateJobMetadata { job } => match state.jobs.get(&job) {
-            Some(record) => {
-                let entity = &record.spec.quota_entity;
-                let submitted_by = record.spec.submitted_by.as_deref();
-                match intent {
-                    Intent::Abort { .. } => Verb::Abort {
-                        entity,
-                        submitted_by,
-                    },
-                    _ => Verb::UpdateJobMetadata {
-                        entity,
-                        submitted_by,
-                    },
-                }
-            }
+        Intent::UpdateJobMetadata { job } => match state.jobs.get(&job) {
+            Some(record) => Verb::UpdateJobMetadata {
+                entity: &record.spec.quota_entity,
+                submitted_by: record.spec.submitted_by.as_deref(),
+            },
             // A job this view has never heard of. It may not exist, or it may
             // simply not have applied here yet — and this check cannot tell
             // the two apart, so it declines to guess.

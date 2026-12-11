@@ -45,7 +45,7 @@ use coppice_discovery::SeedConfig;
 use coppice_net::session::{AgentService, Server as AgentServiceServer};
 use coppice_proto::pb::agent::v1 as pb;
 use coppice_state::command::{
-    AbortJob, ConfigureQuotaEntity, DeclareNodeLost, JobSubmission, SubmitJobs,
+    AbortJobs, ConfigureQuotaEntity, DeclareNodeLost, JobAbort, JobSubmission, SubmitJobs,
 };
 use coppice_state::Command;
 
@@ -1717,18 +1717,20 @@ async fn abort_while_disconnected_is_stopped_on_reconnect() {
     let applied = world
         .coord
         .consensus()
-        .propose(Command::AbortJob(AbortJob {
-            job,
-            reason: Some("disconnected abort".into()),
-            actor: None,
+        .propose(Command::AbortJobs(AbortJobs {
+            jobs: vec![JobAbort {
+                job,
+                reason: Some("disconnected abort".into()),
+            }],
             requested_at: Timestamp::now(),
+            actor: None,
         }))
         .await
-        .expect("propose AbortJob");
-    assert!(
-        applied.outcome.is_ok(),
-        "AbortJob rejected: {:?}",
-        applied.outcome
+        .expect("propose AbortJobs");
+    assert_eq!(
+        applied.outcome.as_ref().map(|a| a.jobs.clone()),
+        Ok(vec![coppice_state::JobOutcome::AbortAccepted]),
+        "the abort was refused"
     );
     assert!(world.executor.is_running(alloc), "no agent to stop it yet");
     assert_eq!(job_state(&views, job), Some(JobState::Attempting(attempt)));
