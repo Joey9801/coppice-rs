@@ -24,7 +24,7 @@ use coppice_core::time::Timestamp;
 use coppice_state::ViewMemos;
 use http::dto::{
     AbortJobRequest, ConfigureQuotaEntityRequest, ConfigureQuotaEntityResponse, EvictNodeRequest,
-    SetNodeDrainRequest, SubmitJobRequest, SubmitJobResponse, UpdateAuthorizationRequest,
+    SetNodeDrainRequest, SubmitJobsRequest, SubmitJobsResponse, UpdateAuthorizationRequest,
     UpdateAuthorizationResponse, UpdateJobMetadataResponse,
 };
 
@@ -464,6 +464,18 @@ pub enum ApiError {
     UnresolvedQuotaEntity(String),
 }
 
+/// How one job of a submission was refused (ADR 0048) — what picks the code
+/// its outcome carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemFault {
+    /// Synchronous validation refused it: the job itself is malformed
+    /// (`INVALID_ARGUMENT`).
+    Invalid,
+    /// It was refused as a rejection is; the kind picks the status exactly as
+    /// it does for a whole-request rejection.
+    Rejected(RejectionKind),
+}
+
 impl ApiError {
     /// A submission's entity, or a configure `parent`, that names nothing.
     pub fn unknown_quota_entity(reference: &coppice_core::entity_ref::QuotaEntityRef) -> Self {
@@ -754,9 +766,9 @@ pub enum MetricsFetchError {
 ///
 /// Every method resolves only once the underlying command is committed AND
 /// applied (`Consensus::propose`'s contract) — never merely queued or
-/// merely committed. `SubmitJobResponse` echoes the client-minted job id —
-/// the submission's idempotency identity (ADR 0026), so a caller may retry
-/// an unknown outcome with the identical request and never create a second
+/// merely committed. `SubmitJobsResponse` echoes the client-minted job ids —
+/// each job's idempotency identity (ADR 0026), so a caller may retry an
+/// unknown outcome with the identical request and never create a second
 /// job — and carries the apply's `log_index` so a write can be paired with
 /// a strong read for read-your-writes (ADR 0007).
 pub trait ControlPlane: Send + Sync + 'static {
@@ -769,32 +781,36 @@ pub trait ControlPlane: Send + Sync + 'static {
     /// anything.
     fn cluster_id(&self) -> coppice_core::id::ClusterId;
 
-    /// Propose the submission on behalf of `actor` (ADR 0023).
+    /// Submit jobs on behalf of `actor` (ADR 0023, ADR 0048), judging each on
+    /// its own: the response carries one outcome per job, refusals included.
+    /// An `Err` is only for what is not about any one job — no leader, the
+    /// write unavailable, a submission over the limits.
     ///
     /// `actor` is the identity the authentication layer resolved for the
-    /// request, and it rides the proposed command: apply stamps it onto
+    /// request, and it rides the proposed command: apply stamps it onto each
     /// `Job.submitted_by` and re-evaluates the authorization decision against
-    /// the bindings as of the command's own log position. The HTTP layer has
-    /// already pre-checked the same decision against a read view and answered
-    /// 403 if it failed — the pre-check is the fast, friendly half, and this
-    /// re-check is the authoritative one, which is what makes a revocation
-    /// racing an in-flight write resolve in log order rather than by luck.
+    /// the bindings as of the command's own log position. The leader's write
+    /// path pre-checks the same decision per job against its view, refusing a
+    /// job it cannot authorize as that job's outcome — the pre-check is the
+    /// fast, friendly half, and this re-check is the authoritative one,
+    /// which is what makes a revocation racing an in-flight write resolve in
+    /// log order rather than by luck.
     ///
-    /// `req.quota_entity` arrives as the client's [`QuotaEntityRef`]
+    /// Each job's `quota_entity` arrives as the client's [`QuotaEntityRef`]
     /// (ADR 0045), unresolved: resolving a path reads replicated state, so it
     /// is the leader's job, inside the write path it runs for direct and
-    /// forwarded requests alike (ADR 0038). A path naming nothing there is
-    /// [`ApiError::UnresolvedQuotaEntity`].
+    /// forwarded requests alike (ADR 0038). A path naming nothing there
+    /// refuses that job as an unknown quota entity.
     ///
     /// [`QuotaEntityRef`]: coppice_core::entity_ref::QuotaEntityRef
-    fn submit_job(
+    fn submit_jobs(
         &self,
-        req: SubmitJobRequest,
+        req: SubmitJobsRequest,
         actor: coppice_state::Actor,
-    ) -> impl Future<Output = Result<SubmitJobResponse, ApiError>> + Send;
+    ) -> impl Future<Output = Result<SubmitJobsResponse, ApiError>> + Send;
 
     /// Propose the abort on behalf of `actor`; same two-check arrangement as
-    /// [`submit_job`](ControlPlane::submit_job). Ownership rides along for
+    /// [`submit_jobs`](ControlPlane::submit_jobs). Ownership rides along for
     /// free: apply compares the actor's principal to the job's `submitted_by`.
     fn abort_job(
         &self,
@@ -807,7 +823,7 @@ pub trait ControlPlane: Send + Sync + 'static {
     /// `JobMetadataUpdate::Replace` and `POST` a
     /// `JobMetadataUpdate::Patch`, and nothing downstream of the HTTP
     /// layer distinguishes them. Same two-check arrangement as
-    /// [`submit_job`](ControlPlane::submit_job), over
+    /// [`submit_jobs`](ControlPlane::submit_jobs), over
     /// `Verb::UpdateJobMetadata`, which evaluates exactly like an abort's.
     ///
     /// A limit breach that survived the edge check (a patch whose *result*
@@ -824,7 +840,7 @@ pub trait ControlPlane: Send + Sync + 'static {
 
     /// Propose the operator's drain (ADR 0044 §5) on behalf of `actor`:
     /// `drain = true` drains the node, `false` undrains it. Same two-check
-    /// arrangement as [`submit_job`](ControlPlane::submit_job), over the
+    /// arrangement as [`submit_jobs`](ControlPlane::submit_jobs), over the
     /// cluster-scoped `Verb::Drain`. The implementation stamps the drain's
     /// `requested_at` from its clock.
     ///
@@ -858,16 +874,16 @@ pub trait ControlPlane: Send + Sync + 'static {
     /// `RejectionReason::PermissionDenied` (403).
     ///
     /// Authorization follows the same arrangement as
-    /// [`submit_job`](ControlPlane::submit_job): the API layer pre-checks
+    /// [`submit_jobs`](ControlPlane::submit_jobs): the API layer pre-checks
     /// against a read view and apply re-checks at the log position (ADR 0023).
     ///
-    /// `req.parent` arrives unresolved, as [`submit_job`]'s entity does, and
+    /// `req.parent` arrives unresolved, as [`submit_jobs`]'s entities do, and
     /// the leader that resolves it also derives the response's `path` there:
     /// name and parent are fixed at creation, so the parent's path and the
     /// name are the entity's path for good (ADR 0045). A follower relays the
     /// leader's answer, `path` included.
     ///
-    /// [`submit_job`]: ControlPlane::submit_job
+    /// [`submit_jobs`]: ControlPlane::submit_jobs
     fn configure_quota_entity(
         &self,
         req: ConfigureQuotaEntityRequest,
@@ -887,11 +903,11 @@ pub trait ControlPlane: Send + Sync + 'static {
     /// `PolicyConfig`, and `UpdatePolicy` still replaces it wholesale;
     /// concurrent editors resolve last-writer-wins in log order.
     ///
-    /// Binding scopes arrive unresolved, as [`submit_job`]'s entity does;
+    /// Binding scopes arrive unresolved, as [`submit_jobs`]'s entities do;
     /// the leader resolves any path among them, and a list naming none reads
     /// no state at all.
     ///
-    /// [`submit_job`]: ControlPlane::submit_job
+    /// [`submit_jobs`]: ControlPlane::submit_jobs
     fn update_authorization(
         &self,
         req: UpdateAuthorizationRequest,

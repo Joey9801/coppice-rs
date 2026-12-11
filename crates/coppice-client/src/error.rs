@@ -103,6 +103,23 @@ pub enum Error {
     #[error("decoding the response body")]
     Decode(#[source] serde_json::Error),
 
+    /// A submission was answered, but not every job in it was submitted. Made
+    /// by [`SubmitJobsResponse::ensure_all_submitted`](crate::SubmitJobsResponse::ensure_all_submitted);
+    /// the plain `submit_jobs` call never returns it, because a refused job is
+    /// an outcome, not an error.
+    #[error(
+        "{refused} of {total} jobs were refused; {unresolved} outcome(s) unknown{}",
+        resend_suffix(*.unresolved)
+    )]
+    SubmissionIncomplete {
+        /// Jobs in the submission.
+        total: usize,
+        /// Jobs the server refused.
+        refused: usize,
+        /// Jobs that are neither submitted nor refused: outcome unknown.
+        unresolved: usize,
+    },
+
     /// A request body — a filter, a metadata map — failed this crate's own
     /// checks before it was sent.
     #[error("{0}")]
@@ -139,6 +156,15 @@ fn leader_suffix(leader: &Option<String>) -> String {
     match leader {
         Some(leader) => format!("; retry against the leader at {leader}"),
         None => String::new(),
+    }
+}
+
+/// ` — resend to retry`, appended when some job's outcome is unknown.
+fn resend_suffix(unresolved: usize) -> &'static str {
+    if unresolved > 0 {
+        " — resend to retry"
+    } else {
+        ""
     }
 }
 
@@ -206,6 +232,12 @@ impl Error {
                 matches!(code, ErrorCode::Unavailable | ErrorCode::NotLeader)
             }
             Error::UnexpectedStatus { status, .. } => *status >= 500,
+            // Only unresolved jobs, no refusals: resending can succeed.
+            Error::SubmissionIncomplete {
+                refused,
+                unresolved,
+                ..
+            } => *refused == 0 && *unresolved > 0,
             _ => false,
         }
     }

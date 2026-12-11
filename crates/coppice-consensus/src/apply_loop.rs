@@ -357,7 +357,7 @@ mod tests {
     async fn scopes_are_resolved_after_apply_and_eviction_carries_before_keys() {
         use coppice_core::id::{JobId, QuotaEntityId};
         use coppice_state::command::{
-            AbortJob, ConfigureQuotaEntity, EvictTerminalJobs, SubmitJob,
+            AbortJob, ConfigureQuotaEntity, EvictTerminalJobs, JobSubmission, SubmitJobs,
         };
 
         let root = QuotaEntityId(uuid::Uuid::from_u128(0xE0));
@@ -377,27 +377,29 @@ mod tests {
         };
         let mut metadata = coppice_core::metadata::JobMetadata::new();
         metadata.insert("team".into(), "platform".into());
-        let submit = coppice_state::Command::SubmitJob(SubmitJob {
-            job: coppice_core::job::Job {
-                id: job,
-                image: "registry/img:latest".into(),
-                command: vec!["run".into()],
-                entrypoint: None,
-                requests: coppice_core::resource::Resources {
-                    cpu_millis: 1_000,
-                    ..Default::default()
+        let submit = coppice_state::Command::SubmitJobs(SubmitJobs {
+            jobs: vec![JobSubmission {
+                job: coppice_core::job::Job {
+                    id: job,
+                    image: "registry/img:latest".into(),
+                    command: vec!["run".into()],
+                    entrypoint: None,
+                    requests: coppice_core::resource::Resources {
+                        cpu_millis: 1_000,
+                        ..Default::default()
+                    },
+                    priority: coppice_core::quota::PriorityClass(0),
+                    max_runtime: None,
+                    quota_entity: team,
+                    retry: Default::default(),
+                    abort_requested: None,
+                    submitted_by: Some("alice".into()),
+                    metadata: metadata.clone(),
+                    env: Default::default(),
+                    preemption: Default::default(),
                 },
-                priority: coppice_core::quota::PriorityClass(0),
-                max_runtime: None,
-                quota_entity: team,
-                retry: Default::default(),
-                abort_requested: None,
-                submitted_by: Some("alice".into()),
-                metadata: metadata.clone(),
-                env: Default::default(),
-                preemption: Default::default(),
-            },
-            multiplier: coppice_core::quota::PriorityMultiplier::ONE,
+                multiplier: coppice_core::quota::PriorityMultiplier::ONE,
+            }],
             actor: None,
             submitted_at: ts(2),
         });

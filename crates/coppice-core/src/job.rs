@@ -24,6 +24,24 @@ use crate::quota::PriorityClass;
 use crate::resource::Resources;
 use crate::time::{Duration, Timestamp};
 
+/// The most jobs one API submission may carry (ADR 0048).
+///
+/// A product limit on `POST /api/v1/jobs`, not a bound on any one Raft entry:
+/// the leader splits a submission into commands of at most
+/// [`MAX_JOBS_PER_COMMAND`] jobs. A client with more jobs sends several
+/// submissions.
+pub const MAX_JOBS_PER_SUBMISSION: usize = 4096;
+
+/// The most jobs one `SubmitJobs` command may carry (ADR 0048).
+///
+/// The internal per-entry cap. With the leader's encoded-size cap it keeps
+/// every submission entry small enough to replicate well inside one
+/// AppendEntries timeout (openraft's `heartbeat_interval`), and bounds the
+/// apply and the event batch one entry produces. A constant rather than
+/// replicated policy because apply checks it too and must reach the same
+/// verdict on every replica.
+pub const MAX_JOBS_PER_COMMAND: usize = 128;
+
 /// A job as submitted by a user, plus the metadata needed to schedule it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {

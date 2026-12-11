@@ -56,9 +56,11 @@ fn submit_exact_runtime(
     };
     apply_ok(
         sm,
-        coppice_state::Command::SubmitJob(coppice_state::command::SubmitJob {
-            job: spec,
-            multiplier: PriorityMultiplier::ONE,
+        coppice_state::Command::SubmitJobs(coppice_state::command::SubmitJobs {
+            jobs: vec![coppice_state::command::JobSubmission {
+                job: spec,
+                multiplier: PriorityMultiplier::ONE,
+            }],
             submitted_at: base_ts(),
             actor: None,
         }),
@@ -247,17 +249,17 @@ fn a_zero_weight_class_yields_until_the_penalty_exceeds_the_class_ratio() {
         JobId::v7_at(now, CHARGER as u64),
     );
     for (job, requests, multiplier) in [(urgent, cpu(9_000), 2), (charger, cpu(10_000), 1)] {
-        let Command::SubmitJob(mut c) = submit_cmd(
+        let Command::SubmitJobs(mut c) = submit_cmd(
             job,
             requests,
             Some(600),
             PriorityMultiplier::from_integer(multiplier),
             now,
         ) else {
-            unreachable!("submit_cmd builds a SubmitJob");
+            unreachable!("submit_cmd builds a SubmitJobs");
         };
-        c.job.quota_entity = entity;
-        apply_ok(&mut sm, Command::SubmitJob(c));
+        c.jobs[0].job.quota_entity = entity;
+        apply_ok(&mut sm, Command::SubmitJobs(c));
     }
     run_job_on(&mut sm, charger, CHARGER, nid(2), now);
     let usage = sm.quota_entities[&entity].usage.usage.0;

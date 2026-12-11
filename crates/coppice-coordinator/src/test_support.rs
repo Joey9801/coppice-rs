@@ -194,6 +194,16 @@ pub struct FakeConsensus {
     views: StateViews,
     next_log_index: Mutex<u64>,
     read_index: Mutex<ReadIndexOutcome>,
+    /// When set, every proposal from this many accepted ones on times out
+    /// instead — a write path that stops partway (ADR 0048).
+    time_out_after: Mutex<Option<usize>>,
+    /// When set, accepted commands are really applied to this state, and
+    /// `propose` answers with apply's own outcome — per-job outcomes
+    /// included — instead of a canned one.
+    apply_to: Mutex<Option<StateMachine>>,
+    /// When set, the proposal at this zero-based position is rejected whole
+    /// with the reason, whatever the canned outcome.
+    reject_at: Mutex<Option<(usize, RejectionReason)>>,
 }
 
 impl FakeConsensus {
@@ -227,6 +237,9 @@ impl FakeConsensus {
             status_rx,
             views,
             next_log_index: Mutex::new(1),
+            time_out_after: Mutex::new(None),
+            apply_to: Mutex::new(None),
+            reject_at: Mutex::new(None),
             read_index: Mutex::new(ReadIndexOutcome::At(0)),
         };
         (consensus, publisher)
@@ -238,6 +251,24 @@ impl FakeConsensus {
     /// loop proposed must not hold the lock the loop's next `propose` needs.
     pub fn proposed(&self) -> Vec<Command> {
         self.proposed.lock().unwrap().clone()
+    }
+
+    /// Apply accepted commands to `state` for real, answering with apply's
+    /// own outcome (ADR 0048's per-job outcomes, idempotent repeats and
+    /// refusals included).
+    pub fn apply_for_real(&self, state: StateMachine) {
+        *self.apply_to.lock().unwrap() = Some(state);
+    }
+
+    /// Reject the proposal at zero-based position `at` whole, with `reason`.
+    pub fn reject_proposal(&self, at: usize, reason: RejectionReason) {
+        *self.reject_at.lock().unwrap() = Some((at, reason));
+    }
+
+    /// Accept the next `accepted` proposals as usual, then time out every
+    /// one after them (ADR 0048's partway failure).
+    pub fn time_out_after(&self, accepted: usize) {
+        *self.time_out_after.lock().unwrap() = Some(accepted);
     }
 
     /// Publish a role change on the status watch, as a real replica does on
@@ -267,14 +298,48 @@ impl FakeConsensus {
 
 impl Consensus for FakeConsensus {
     async fn propose(&self, command: Command) -> Result<Applied, ConsensusError> {
-        self.proposed.lock().unwrap().push(command);
+        // An accepted submission reports every job submitted, as apply would
+        // for fresh jobs (ADR 0048); every other command applies empty.
+        let jobs = match &command {
+            Command::SubmitJobs(c) => vec![coppice_state::JobOutcome::Submitted; c.jobs.len()],
+            _ => Vec::new(),
+        };
+        let mut proposed = self.proposed.lock().unwrap();
+        if let Some(accepted) = *self.time_out_after.lock().unwrap() {
+            if proposed.len() >= accepted {
+                proposed.push(command);
+                return Err(ConsensusError::Timeout);
+            }
+        }
+        let position = proposed.len();
+        proposed.push(command.clone());
+        drop(proposed);
         let mut next_log_index = self.next_log_index.lock().unwrap();
         let log_index = *next_log_index;
         *next_log_index += 1;
+        if let Some((at, reason)) = &*self.reject_at.lock().unwrap() {
+            if *at == position {
+                return Ok(Applied {
+                    log_index,
+                    outcome: Err(reason.clone()),
+                });
+            }
+        }
+        if let Some(state) = self.apply_to.lock().unwrap().as_mut() {
+            if matches!(&*self.outcome.lock().unwrap(), ProposeOutcome::Accepted) {
+                return Ok(Applied {
+                    log_index,
+                    outcome: state.apply(&command),
+                });
+            }
+        }
         match &*self.outcome.lock().unwrap() {
             ProposeOutcome::Accepted => Ok(Applied {
                 log_index,
-                outcome: Ok(coppice_state::Applied::default()),
+                outcome: Ok(coppice_state::Applied {
+                    events: Vec::new(),
+                    jobs,
+                }),
             }),
             ProposeOutcome::Rejected(reason) => Ok(Applied {
                 log_index,

@@ -91,24 +91,22 @@ pub const ALL: [&str; 3] = [
     JOIN_PROMOTE_VOTER_ISSUED,
 ];
 
-/// Hold a job submission in the gap between the API layer's authorization
-/// pre-check and the proposal that follows it (ADR 0023).
+/// Hold a job submission after it reached this daemon's control plane and
+/// before its write path runs (ADR 0023, ADR 0048).
 ///
 /// A **gate**, not a halt: the daemon parks at this line until the test
-/// releases it, then carries on and proposes normally. It exists because
-/// ADR 0023's revocation-race guarantee — a command whose pre-check passed
-/// against bindings that were then replaced is refused at apply, in log
-/// order — is a claim about an interleaving no external observer can stage.
-/// The pre-check reads an *eventual* view and the proposal lands wherever the
-/// leader puts it; "pre-check first, revocation second, proposal third" is
-/// otherwise a timing hope, and a sleep long enough to make it likely is both
-/// slow and still not a proof.
+/// releases it, then carries on normally. It exists to stage ADR 0023's
+/// revocation race — a submission that arrived under bindings that are then
+/// replaced must be refused, in log order — which is an interleaving no
+/// external observer can stage: "request first, revocation second, proposal
+/// third" is otherwise a timing hope, and a sleep long enough to make it
+/// likely is both slow and still not a proof.
 ///
 /// With the gate, the test holds the window open explicitly: it waits for the
-/// reached marker (so the pre-check has demonstrably run and passed), commits
-/// the `UpdateAuthorization` and reads back *its* log index, then releases —
-/// so the submission's own log position is provably later than the
-/// revocation's.
+/// reached marker, commits the `UpdateAuthorization` and reads back *its* log
+/// index, then releases. Since ADR 0048 submit authority is judged per job in
+/// the leader's write path after this gate, and again at apply; the job is
+/// refused by whichever sees the revocation first.
 pub const API_SUBMIT_BEFORE_PROPOSE: &str = "api-submit-before-propose";
 
 /// Hold every inbound Raft `AppendEntries` this daemon receives, so the

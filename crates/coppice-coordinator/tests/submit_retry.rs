@@ -23,6 +23,7 @@ use axum::http::{header, Request, StatusCode};
 use tower::ServiceExt;
 
 use coppice_api::http::dto;
+use coppice_api::http::dto::{JobOutcome, JobStatus};
 use coppice_api::{ApiError, ControlPlane};
 use coppice_consensus::Consensus;
 use coppice_coordinator::admin;
@@ -70,9 +71,14 @@ async fn wait_for_leader(nodes: &[Node], candidates: &[usize], deadline: Duratio
     }
 }
 
+/// A submission of exactly these jobs.
+fn batch(jobs: Vec<dto::JobSubmission>) -> dto::SubmitJobsRequest {
+    dto::SubmitJobsRequest { jobs }
+}
+
 /// The one logical submission, byte-identical on every send.
-fn submit_request(job: JobId, quota_entity: QuotaEntityId) -> dto::SubmitJobRequest {
-    dto::SubmitJobRequest {
+fn submit_request(job: JobId, quota_entity: QuotaEntityId) -> dto::JobSubmission {
+    dto::JobSubmission {
         image: "registry/img:latest".to_string(),
         requests: dto::Resources {
             cpu_millis: 1000,
@@ -191,10 +197,10 @@ async fn retried_submission_across_leader_change_creates_one_job() {
             cluster_id,
         );
         let first = cp
-            .submit_job(request.clone(), actor())
+            .submit_jobs(batch(vec![request.clone()]), actor())
             .await
             .expect("first submission accepted");
-        assert_eq!(first.job, job);
+        assert_eq!(first.jobs, vec![JobOutcome::submitted(job)]);
         // ... and here the client never receives `first`.
     }
 
@@ -212,7 +218,7 @@ async fn retried_submission_across_leader_change_creates_one_job() {
             nodes[follower].views(),
             cluster_id,
         );
-        let redirected = cp.submit_job(request.clone(), actor()).await;
+        let redirected = cp.submit_jobs(batch(vec![request.clone()]), actor()).await;
         assert!(
             matches!(redirected, Err(ApiError::NotLeader { .. })),
             "follower must redirect, got {redirected:?}"
@@ -226,23 +232,31 @@ async fn retried_submission_across_leader_change_creates_one_job() {
         cluster_id,
     ));
     let retried = cp
-        .submit_job(request.clone(), actor())
+        .submit_jobs(batch(vec![request.clone()]), actor())
         .await
         .expect("retry after unknown outcome must succeed");
     assert_eq!(
-        retried.job, job,
-        "the retry must resolve to the original client-minted job id"
+        retried.jobs,
+        vec![JobOutcome::already_submitted(job)],
+        "the retry must resolve to the original client-minted job, already submitted"
     );
     assert!(retried.log_index > 0);
 
     // Reusing the id with a different payload is a distinct intent: rejected.
     let mut mutated = request.clone();
     mutated.image = "registry/other:latest".into();
-    let mismatch = cp.submit_job(mutated, actor()).await;
-    assert!(
-        matches!(mismatch, Err(ApiError::Rejected(_))),
-        "id reuse with a different spec must reject, got {mismatch:?}"
+    let mismatch = cp
+        .submit_jobs(batch(vec![mutated]), actor())
+        .await
+        .expect("a submission with a refused job is still answered");
+    assert_eq!(mismatch.jobs.len(), 1, "{mismatch:?}");
+    assert_eq!(mismatch.jobs[0].job, job);
+    assert_eq!(
+        mismatch.jobs[0].status,
+        JobStatus::Refused,
+        "id reuse with a different spec must refuse that job, got {mismatch:?}"
     );
+    assert_eq!(mismatch.jobs[0].code.as_deref(), Some("REJECTED"));
 
     // -- Exactly one job exists on every surviving replica. -----------------
     for &i in &survivors {
@@ -257,6 +271,74 @@ async fn retried_submission_across_leader_change_creates_one_job() {
         let jobs = &view.state().jobs;
         assert_eq!(jobs.len(), 1, "exactly one job must exist");
         assert!(jobs.contains_key(&job));
+    }
+
+    // -- A submission larger than one command, through real Raft (ADR 0048):
+    // -- the leader splits it, apply judges each job, and the outcomes come
+    // -- back in request order. Jobs charging an entity that does not exist
+    // -- pass admission (an id is taken as given there) and are refused by
+    // -- apply — one in each command.
+    let per_command = coppice_core::job::MAX_JOBS_PER_COMMAND;
+    let total = 2 * per_command + 10;
+    let refused_at = [3, per_command + 4, 2 * per_command + 5];
+    let jobs: Vec<_> = (0..total)
+        .map(|i| {
+            let entity = if refused_at.contains(&i) {
+                QuotaEntityId::new()
+            } else {
+                quota_entity
+            };
+            submit_request(JobId::new(), entity)
+        })
+        .collect();
+    let first = cp
+        .submit_jobs(batch(jobs.clone()), actor())
+        .await
+        .expect("a large submission is answered");
+    let statuses = |r: &dto::SubmitJobsResponse| -> Vec<JobStatus> {
+        r.jobs.iter().map(|o| o.status).collect()
+    };
+    let expected = |fresh: JobStatus| -> Vec<JobStatus> {
+        (0..total)
+            .map(|i| {
+                if refused_at.contains(&i) {
+                    JobStatus::Refused
+                } else {
+                    fresh
+                }
+            })
+            .collect()
+    };
+    assert_eq!(statuses(&first), expected(JobStatus::Submitted));
+    assert_eq!(
+        first.jobs.iter().map(|o| o.job).collect::<Vec<_>>(),
+        jobs.iter().map(|j| j.job).collect::<Vec<_>>()
+    );
+    // A resend of the whole submission resolves every job again: committed
+    // ones as repeats, refused ones refused again.
+    let again = cp
+        .submit_jobs(batch(jobs), actor())
+        .await
+        .expect("the resend is answered");
+    assert_eq!(statuses(&again), expected(JobStatus::AlreadySubmitted));
+    for &i in &survivors {
+        let views = nodes[i].views();
+        let min_index = again.log_index;
+        poll(
+            DEADLINE,
+            "survivor applied the large submission",
+            move || {
+                let views = views.clone();
+                async move { views.latest().applied_index() >= min_index }
+            },
+        )
+        .await;
+        let view = nodes[i].views().latest();
+        assert_eq!(
+            view.state().jobs.len(),
+            1 + total - refused_at.len(),
+            "every accepted job exactly once, on every replica"
+        );
     }
 
     for &i in &survivors {
@@ -380,26 +462,35 @@ async fn retried_submission_by_path_dedups_even_after_an_attempted_rename() {
 
     // -- (a) Submit by path, then retry the identical bytes. ----------------
     let job = JobId::new();
-    let submission = format!(
-        r#"{{
-            "image": "registry/img:latest",
-            "command": ["run"],
-            "requests": {{ "cpu_millis": 1000, "memory_bytes": 0, "disk_bytes": 0 }},
-            "max_runtime_seconds": 3600,
-            "job": "{job}",
-            "quota_entity": "acme/eng"
-        }}"#
-    );
+    let job_json = |job: JobId| {
+        format!(
+            r#"{{
+                "image": "registry/img:latest",
+                "command": ["run"],
+                "requests": {{ "cpu_millis": 1000, "memory_bytes": 0, "disk_bytes": 0 }},
+                "max_runtime_seconds": 3600,
+                "job": "{job}",
+                "quota_entity": "acme/eng"
+            }}"#
+        )
+    };
+    let submission = format!(r#"{{ "jobs": [{}] }}"#, job_json(job));
     let (status, first) = post(&router, "/api/v1/jobs", &submission).await;
     assert_eq!(status, StatusCode::OK, "{first}");
-    assert_eq!(first["job"], job.to_string());
+    assert_eq!(
+        first["jobs"],
+        serde_json::json!([{ "job": job.to_string(), "status": "submitted" }])
+    );
     let (status, retried) = post(&router, "/api/v1/jobs", &submission).await;
     assert_eq!(
         status,
         StatusCode::OK,
         "the retry is the dedup success: {retried}"
     );
-    assert_eq!(retried["job"], job.to_string());
+    assert_eq!(
+        retried["jobs"],
+        serde_json::json!([{ "job": job.to_string(), "status": "already_submitted" }])
+    );
 
     // -- (b) An attempted rename, and an attempted move, are refused... -----
     for (parent, name) in [(r#""acme""#, "platform"), ("null", "eng")] {
@@ -426,7 +517,25 @@ async fn retried_submission_by_path_dedups_even_after_an_attempted_rename() {
     // retry still resolves to it and dedups.
     let (status, again) = post(&router, "/api/v1/jobs", &submission).await;
     assert_eq!(status, StatusCode::OK, "{again}");
-    assert_eq!(again["job"], job.to_string());
+    assert_eq!(
+        again["jobs"],
+        serde_json::json!([{ "job": job.to_string(), "status": "already_submitted" }])
+    );
+
+    // -- (c) A resend that overlaps the earlier commit: the already-committed
+    // -- job resolves to its original id and the new one is created. --------
+    let extra = JobId::new();
+    let overlapping = format!(r#"{{ "jobs": [{}, {}] }}"#, job_json(job), job_json(extra));
+    let (status, overlap) = post(&router, "/api/v1/jobs", &overlapping).await;
+    assert_eq!(status, StatusCode::OK, "{overlap}");
+    assert_eq!(
+        overlap["jobs"],
+        serde_json::json!([
+            { "job": job.to_string(), "status": "already_submitted" },
+            { "job": extra.to_string(), "status": "submitted" },
+        ])
+    );
+    let again = overlap;
 
     let views = nodes[0].views();
     let min_index = again["log_index"].as_u64().expect("log_index");
@@ -437,8 +546,13 @@ async fn retried_submission_by_path_dedups_even_after_an_attempted_rename() {
     .await;
     let view = nodes[0].views().latest();
     let state = view.state();
-    assert_eq!(state.jobs.len(), 1, "exactly one job must exist");
+    assert_eq!(
+        state.jobs.len(),
+        2,
+        "the original and the overlap's new job"
+    );
     assert_eq!(state.jobs[&job].spec.quota_entity, eng);
+    assert!(state.jobs.contains_key(&extra));
     assert_eq!(state.quota_entity_path(eng).as_deref(), Some("acme/eng"));
     assert_eq!(state.quota_entities[&eng].quota, CostUnits(2_000_000));
 

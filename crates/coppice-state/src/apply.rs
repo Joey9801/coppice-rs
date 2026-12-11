@@ -16,7 +16,7 @@ use coppice_core::attempt::{
 use coppice_core::entity_ref;
 use coppice_core::env;
 use coppice_core::id::{AllocationId, AttemptId, JobId, NodeId, QuotaEntityId};
-use coppice_core::job::{AbortRequest, Job, JobState};
+use coppice_core::job::{AbortRequest, Job, JobState, MAX_JOBS_PER_COMMAND};
 use coppice_core::metadata::{self, JobMetadata};
 use coppice_core::node::{Drain, Node};
 use coppice_core::preemption;
@@ -27,7 +27,6 @@ use coppice_core::resource::Resources;
 use coppice_core::time::{Duration, Timestamp};
 
 use crate::authz::{self, Actor, Role, Subject, Verb};
-use crate::command::JobMetadataUpdate;
 use crate::command::{
     AbortJob, BindMachineIdentity, BumpClusterVersion, CommitPlacements, ConfigureQuotaEntity,
     ConfirmKeyPossession, ConfirmStagedKeyPossession, DeclareNodeLost, DispatchAttempt, EvictNodes,
@@ -35,13 +34,14 @@ use crate::command::{
     RecordAttemptExited, RecordAttemptNotified, RecordAttemptOutcome, RecordAttemptStarted,
     RecordCaCertificate, RecordEnrolledIdentity, RecordKeyTransferIntent,
     RecordStagedKeyTransferIntent, RegisterNode, RenewIntervalCharges, RetireMachineBinding,
-    RevokeEnrollToken, RevokeIdentity, SetNodeDrain, SetNodeDraining, SubmitJob,
+    RevokeEnrollToken, RevokeIdentity, SetNodeDrain, SetNodeDraining, SubmitJobs,
     UpdateAuthorization, UpdateJobMetadata, UpdatePolicy,
 };
+use crate::command::{JobMetadataUpdate, JobSubmission};
 use crate::preempt::PreemptCheck;
 use crate::{
     Admission, AllocationRecord, Applied, AttemptRecord, CaCertificate, Command, EnrollToken,
-    Event, JobRecord, MachineBinding, NodeHorizon, NodeRecord, QuotaEntity, Rejection,
+    Event, JobOutcome, JobRecord, MachineBinding, NodeHorizon, NodeRecord, QuotaEntity, Rejection,
     RejectionReason, StagedRoot, StateMachine, QUOTA_TREE_DEPTH_CAP,
 };
 
@@ -56,7 +56,7 @@ impl StateMachine {
     /// rejection is itself a (no-op) applied entry.
     pub fn apply(&mut self, command: &Command) -> Result<Applied, RejectionReason> {
         let result = match command {
-            Command::SubmitJob(c) => self.submit_job(c),
+            Command::SubmitJobs(c) => self.submit_jobs(c),
             Command::AbortJob(c) => self.abort_job(c),
             Command::UpdateJobMetadata(c) => self.update_job_metadata(c),
             Command::CommitPlacements(c) => self.commit_placements(c),
@@ -110,8 +110,86 @@ impl StateMachine {
 
     // ---- API-proposed ----
 
-    fn submit_job(&mut self, c: &SubmitJob) -> ApplyResult {
-        if c.job.abort_requested.is_some() {
+    /// Apply one submission command (ADR 0048): judge each job on its own,
+    /// insert every job that passes in payload order, and report a
+    /// [`JobOutcome`] per job. A refused job has zero effects; the others
+    /// still apply. Only the command's shape — empty, or over the per-command
+    /// cap — rejects it as a whole.
+    fn submit_jobs(&mut self, c: &SubmitJobs) -> ApplyResult {
+        // Whole-command shape, the one thing not about any single job. The
+        // leader never proposes either; this is the deterministic backstop,
+        // judged against a constant so every replica agrees.
+        if c.jobs.is_empty() {
+            return Err(RejectionReason::InvalidCommand(
+                "a submission must carry at least one job".into(),
+            ));
+        }
+        if c.jobs.len() > MAX_JOBS_PER_COMMAND {
+            return Err(RejectionReason::InvalidCommand(format!(
+                "a submission command carries {} jobs, more than the {MAX_JOBS_PER_COMMAND} allowed",
+                c.jobs.len()
+            )));
+        }
+
+        // Each job is judged against the state as left by the jobs before it.
+        // No id may appear twice, so in practice no verdict depends on an
+        // earlier job's insert; a repeated id is refused rather than read as
+        // a retry of the job one line up.
+        let mut seen = BTreeSet::new();
+        let mut outcomes = Vec::with_capacity(c.jobs.len());
+        let mut events = Vec::new();
+        for item in &c.jobs {
+            let verdict = if seen.insert(item.job.id) {
+                self.check_submission(item, c.actor.as_ref(), c.submitted_at)
+            } else {
+                Err(RejectionReason::DuplicateJobInSubmission(item.job.id))
+            };
+            outcomes.push(match verdict {
+                // Admission is synchronous in v1, so one apply walks a fresh
+                // job Submitted → Accepted → Queued; the intermediate states
+                // surface as events only.
+                Ok(Some(record)) => {
+                    let job = record.spec.id;
+                    self.jobs.insert(job, record);
+                    events.extend([
+                        Event::JobSubmitted { job },
+                        Event::JobStateChanged {
+                            job,
+                            from: JobState::Submitted,
+                            to: JobState::Accepted,
+                        },
+                        Event::JobStateChanged {
+                            job,
+                            from: JobState::Accepted,
+                            to: JobState::Queued,
+                        },
+                    ]);
+                    JobOutcome::Submitted
+                }
+                // An idempotent repeat of a committed submission: the
+                // original commit stands, and this job changes nothing.
+                Ok(None) => JobOutcome::AlreadySubmitted,
+                Err(reason) => JobOutcome::Refused(reason),
+            });
+        }
+        Ok(Applied {
+            events,
+            jobs: outcomes,
+        })
+    }
+
+    /// Judge one item of a submission against the current state, read-only.
+    ///
+    /// `Ok(Some(record))` is a fresh job, ready to insert; `Ok(None)` is an
+    /// accepted idempotent repeat of a committed submission (ADR 0026);
+    /// `Err` is this item's refusal.
+    fn check_submission(
+        &self,
+        item: &JobSubmission,
+        actor: Option<&Actor>,
+        submitted_at: Timestamp,
+    ) -> Result<Option<JobRecord>, RejectionReason> {
+        if item.job.abort_requested.is_some() {
             return Err(RejectionReason::InvalidCommand(
                 "submitted job carries a pre-set abort flag".into(),
             ));
@@ -119,18 +197,18 @@ impl StateMachine {
         // The same re-check `update_job_metadata` makes (ADR 0042): the API
         // validated this at admission, but replicated state must not depend
         // on the proposer having done so.
-        metadata::validate(&c.job.metadata)
+        metadata::validate(&item.job.metadata)
             .map_err(|e| RejectionReason::InvalidJobMetadata(e.to_string()))?;
         // The same re-check for the environment overlay: it is fixed at
         // submission and never edited afterwards, so this one place is
         // enough to keep replicated state inside the limits whatever the
         // proposer did.
-        env::validate(&c.job.env).map_err(|e| RejectionReason::InvalidJobEnv(e.to_string()))?;
+        env::validate(&item.job.env).map_err(|e| RejectionReason::InvalidJobEnv(e.to_string()))?;
         // ADR 0044 §1: a job that declares no notice is given the policy
         // floor, resolved here from the replicated policy at this command's
         // log position so every replica stores the same concrete value.
-        let mut submitted = c.job.clone();
-        if let Some(existing) = self.jobs.get(&c.job.id) {
+        let mut submitted = item.job.clone();
+        if let Some(existing) = self.jobs.get(&item.job.id) {
             // The job id is the submission's idempotency identity (ADR 0026):
             // a client retry after an unknown outcome, or a re-proposal across
             // a leader change, re-commits the same client-minted id. When the
@@ -154,7 +232,7 @@ impl StateMachine {
                 submitted.preemption.notice = existing.spec.preemption.notice;
             }
             if !same_submission(&existing.spec, &submitted) {
-                return Err(RejectionReason::SubmitSpecMismatch(c.job.id));
+                return Err(RejectionReason::SubmitSpecMismatch(item.job.id));
             }
             // Even the accepted no-op re-checks authority at its own log
             // position (ADR 0023): a retry racing a revocation rejects rather
@@ -162,19 +240,19 @@ impl StateMachine {
             // a principal with no submit authority is refused as such and
             // learns nothing about whose job the id names.
             self.authorize(
-                c.actor.as_ref(),
+                actor,
                 Verb::Submit {
-                    entity: &c.job.quota_entity,
+                    entity: &item.job.quota_entity,
                 },
             )?;
             // The original commit — and its `submitted_by` — stands either way.
-            let same_submitter = c.actor.as_ref().is_none_or(|actor| {
+            let same_submitter = actor.is_none_or(|actor| {
                 existing.spec.submitted_by.as_deref() == Some(actor.principal.as_str())
             });
             return if same_submitter {
-                Ok(Applied::default())
+                Ok(None)
             } else {
-                Err(RejectionReason::SubmitSpecMismatch(c.job.id))
+                Err(RejectionReason::SubmitSpecMismatch(item.job.id))
             };
         }
         // A fresh submission's id must be a UUIDv7 minted within the
@@ -183,9 +261,9 @@ impl StateMachine {
         // carries, never a clock, so every replica reaches the same verdict.
         // The API checks the same rule at admission; this is the backstop
         // for a proposer that skipped it.
-        c.job
+        item.job
             .id
-            .check_fresh(c.submitted_at)
+            .check_fresh(submitted_at)
             .map_err(RejectionReason::InvalidJobId)?;
         // A fresh submission resolves an unset notice to the current floor.
         let notice = preemption::resolve_notice(
@@ -203,51 +281,30 @@ impl StateMachine {
             self.policy.preemption_notice_cap,
         )
         .map_err(|e| RejectionReason::InvalidJobPreemption(e.to_string()))?;
-        if !self.quota_entities.contains_key(&c.job.quota_entity) {
-            return Err(RejectionReason::UnknownQuotaEntity(c.job.quota_entity));
+        if !self.quota_entities.contains_key(&item.job.quota_entity) {
+            return Err(RejectionReason::UnknownQuotaEntity(item.job.quota_entity));
         }
         self.authorize(
-            c.actor.as_ref(),
+            actor,
             Verb::Submit {
-                entity: &c.job.quota_entity,
+                entity: &item.job.quota_entity,
             },
         )?;
-        let job = c.job.id;
         let mut spec = submitted;
         // Ownership is stamped from the *verified* actor, never from what the
         // client put in the payload (ADR 0023).
-        if let Some(actor) = c.actor.as_ref() {
+        if let Some(actor) = actor {
             spec.submitted_by = Some(actor.principal.clone());
         }
-        self.jobs.insert(
-            job,
-            JobRecord {
-                spec,
-                state: JobState::Queued,
-                multiplier: c.multiplier,
-                submitted_at: c.submitted_at,
-                terminal_at: None,
-                retries_used: 0,
-                attempts: Vec::new(),
-            },
-        );
-        // Admission is synchronous in v1: one apply walks Submitted →
-        // Accepted → Queued; the intermediate states surface as events only.
-        Ok(Applied {
-            events: vec![
-                Event::JobSubmitted { job },
-                Event::JobStateChanged {
-                    job,
-                    from: JobState::Submitted,
-                    to: JobState::Accepted,
-                },
-                Event::JobStateChanged {
-                    job,
-                    from: JobState::Accepted,
-                    to: JobState::Queued,
-                },
-            ],
-        })
+        Ok(Some(JobRecord {
+            spec,
+            state: JobState::Queued,
+            multiplier: item.multiplier,
+            submitted_at,
+            terminal_at: None,
+            retries_used: 0,
+            attempts: Vec::new(),
+        }))
     }
 
     fn abort_job(&mut self, c: &AbortJob) -> ApplyResult {
@@ -315,7 +372,10 @@ impl StateMachine {
             // Terminal jobs already returned above.
             _ => {}
         }
-        Ok(Applied { events })
+        Ok(Applied {
+            events,
+            jobs: Vec::new(),
+        })
     }
 
     /// Replace or patch a job's metadata (ADR 0042).
@@ -381,6 +441,7 @@ impl StateMachine {
         // moved straight onto the event.
         let previous = std::mem::replace(&mut record.spec.metadata, next);
         Ok(Applied {
+            jobs: Vec::new(),
             events: vec![Event::JobMetadataUpdated {
                 job: c.job,
                 previous,
@@ -705,7 +766,10 @@ impl StateMachine {
                 });
             }
         }
-        Ok(Applied { events })
+        Ok(Applied {
+            events,
+            jobs: Vec::new(),
+        })
     }
 
     /// Validate one placement; on success, the drain cutoff its attempt
@@ -924,7 +988,10 @@ impl StateMachine {
         }
         let mut events = Vec::new();
         self.attempt_transition(c.attempt, AttemptState::Dispatching, &mut events);
-        Ok(Applied { events })
+        Ok(Applied {
+            events,
+            jobs: Vec::new(),
+        })
     }
 
     // ---- Agent ingestion ----
@@ -939,7 +1006,10 @@ impl StateMachine {
         }
         let mut events = Vec::new();
         self.mark_attempt_running(c.attempt, c.observed_at, &mut events);
-        Ok(Applied { events })
+        Ok(Applied {
+            events,
+            jobs: Vec::new(),
+        })
     }
 
     fn record_attempt_exited(&mut self, c: &RecordAttemptExited) -> ApplyResult {
@@ -955,7 +1025,10 @@ impl StateMachine {
         // attempt is Finalizing (ADR 0030 — no job-level Finalizing). It
         // resolves atomically once the attempt reaches Terminal.
         self.attempt_transition(c.attempt, AttemptState::Finalizing, &mut events);
-        Ok(Applied { events })
+        Ok(Applied {
+            events,
+            jobs: Vec::new(),
+        })
     }
 
     fn record_attempt_outcome(&mut self, c: &RecordAttemptOutcome) -> ApplyResult {
@@ -990,7 +1063,10 @@ impl StateMachine {
             &mut events,
             None,
         );
-        Ok(Applied { events })
+        Ok(Applied {
+            events,
+            jobs: Vec::new(),
+        })
     }
 
     fn record_attempt_notified(&mut self, c: &RecordAttemptNotified) -> ApplyResult {
@@ -1059,6 +1135,7 @@ impl StateMachine {
             a.preemption = Some(next);
         }
         Ok(Applied {
+            jobs: Vec::new(),
             events: vec![Event::AttemptNotified {
                 attempt: c.attempt,
                 job,
@@ -1158,7 +1235,10 @@ impl StateMachine {
                 );
             }
         }
-        Ok(Applied { events })
+        Ok(Applied {
+            events,
+            jobs: Vec::new(),
+        })
     }
 
     // ---- Node lifecycle ----
@@ -1222,7 +1302,10 @@ impl StateMachine {
         }
         // Capacity may have grown; fund waiting accruals.
         self.pledge_node(c.node, &mut events, None);
-        Ok(Applied { events })
+        Ok(Applied {
+            events,
+            jobs: Vec::new(),
+        })
     }
 
     fn declare_node_lost(&mut self, c: &DeclareNodeLost) -> ApplyResult {
@@ -1274,7 +1357,10 @@ impl StateMachine {
                 None,
             );
         }
-        Ok(Applied { events })
+        Ok(Applied {
+            events,
+            jobs: Vec::new(),
+        })
     }
 
     fn set_node_drain(&mut self, c: &SetNodeDrain) -> ApplyResult {
@@ -1411,7 +1497,10 @@ impl StateMachine {
                 },
             });
         }
-        Ok(Applied { events })
+        Ok(Applied {
+            events,
+            jobs: Vec::new(),
+        })
     }
 
     fn evict_nodes(&mut self, c: &EvictNodes) -> ApplyResult {
@@ -1587,6 +1676,7 @@ impl StateMachine {
             }
             e.updated_at = c.updated_at;
             return Ok(Applied {
+                jobs: Vec::new(),
                 events: vec![Event::QuotaEntityConfigured { entity: c.entity }],
             });
         }
@@ -1637,6 +1727,7 @@ impl StateMachine {
             },
         );
         Ok(Applied {
+            jobs: Vec::new(),
             events: vec![Event::QuotaEntityConfigured { entity: c.entity }],
         })
     }
@@ -1694,6 +1785,7 @@ impl StateMachine {
         // decay re-times from each entity's next touch (ADR 0019).
         self.policy = c.policy.clone();
         Ok(Applied {
+            jobs: Vec::new(),
             events: vec![Event::PolicyUpdated],
         })
     }
@@ -1763,6 +1855,7 @@ impl StateMachine {
             self.policy.groups_claim = claim.clone();
         }
         Ok(Applied {
+            jobs: Vec::new(),
             events: vec![Event::AuthorizationUpdated],
         })
     }
@@ -1777,6 +1870,7 @@ impl StateMachine {
         self.authorize(c.actor.as_ref(), Verb::BumpClusterVersion)?;
         self.cluster_version = c.to;
         Ok(Applied {
+            jobs: Vec::new(),
             events: vec![Event::ClusterVersionBumped { to: c.to }],
         })
     }

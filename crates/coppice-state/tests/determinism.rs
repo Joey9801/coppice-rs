@@ -36,7 +36,7 @@ use coppice_state::command::{
     BumpClusterVersion, ConfigureQuotaEntity, DeclareNodeLost, EvictNodes, EvictTerminalJobs,
     Eviction, EvictionRule, IntervalRenewal, JobMetadataUpdate, LostAttempt, ReconcileNode,
     RecordAttemptNotified, RegisterNode, RenewIntervalCharges, SetNodeDrain, SetNodeDraining,
-    UpdateAuthorization, UpdateJobMetadata,
+    SubmitJobs, UpdateAuthorization, UpdateJobMetadata,
 };
 use coppice_state::{Command, StateMachine};
 use proptest::prelude::*;
@@ -198,9 +198,7 @@ fn arb_job_chain(i: u64) -> impl Strategy<Value = Vec<Command>> {
                 );
                 // Classes vary so a preempting placement (below, in the
                 // global commands) can find outranked victims.
-                if let Command::SubmitJob(c) = &mut submit {
-                    c.job.priority = PriorityClass(priority);
-                }
+                job_mut(&mut submit).priority = PriorityClass(priority);
                 let mut chain = vec![
                     submit,
                     place_cmd(
@@ -247,6 +245,34 @@ fn arb_job_chain(i: u64) -> impl Strategy<Value = Vec<Command>> {
 /// and some reject — both must be deterministic.
 fn arb_global() -> impl Strategy<Value = Command> {
     prop_oneof![
+        // A submission of several jobs (ADR 0048), judged per job: some ids
+        // are the chains' own jobs (idempotent repeats or mismatches,
+        // depending on what the chain has applied by then), some are
+        // fresh, some repeat within the command, and some charge an entity
+        // that does not exist — so apply's per-job outcomes, and the partial
+        // application they make, must also converge on every replica.
+        proptest::collection::vec((0u128..8, any::<bool>(), 1_000u64..8_000), 1..6).prop_map(
+            |items| {
+                let jobs = items
+                    .into_iter()
+                    .map(|(n, bad_entity, cpu_millis)| {
+                        let id = if n < 5 { 1_000 + n } else { 5_000 + n };
+                        let mut cmd =
+                            submit_cmd(jid(id), cpu(cpu_millis), Some(60), RetryPolicy::default());
+                        let mut item = submit_mut(&mut cmd).jobs.remove(0);
+                        if bad_entity {
+                            item.job.quota_entity = qid(404);
+                        }
+                        item
+                    })
+                    .collect();
+                Command::SubmitJobs(SubmitJobs {
+                    jobs,
+                    submitted_at: base_ts(),
+                    actor: None,
+                })
+            }
+        ),
         (
             0usize..NODES as usize,
             4_000u64..32_000,

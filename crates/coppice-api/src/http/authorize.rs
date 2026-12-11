@@ -40,9 +40,6 @@ use crate::{Consistency, ControlPlane, ReadOptions};
 /// that arm, so it names the job and [`precheck`] resolves it.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Intent<'a> {
-    /// `POST /api/v1/jobs`. The entity as the client named it (ADR 0045):
-    /// [`precheck`] resolves a path against its own eventual view.
-    Submit { entity: &'a QuotaEntityRef },
     /// `POST /api/v1/jobs/{job}/abort`.
     Abort { job: JobId },
     /// `PUT` and `POST /api/v1/jobs/{job}/metadata` (ADR 0042). Resolved
@@ -61,8 +58,10 @@ pub(super) enum Intent<'a> {
     /// verb (ADR 0041: removal is the end of the drain, not a further
     /// authority).
     RemoveNode,
-    /// `POST /api/v1/quota-entities`. `parent` as the client named it, like
-    /// [`Submit`](Intent::Submit)'s entity.
+    /// `POST /api/v1/quota-entities`. `parent` as the client named it
+    /// (ADR 0045): [`precheck`] resolves a path against its own eventual
+    /// view. (A submission is not pre-checked here: its authority is judged
+    /// per job on the leader, ADR 0048.)
     ConfigureQuotaEntity {
         entity: &'a QuotaEntityId,
         parent: Option<&'a QuotaEntityRef>,
@@ -103,18 +102,8 @@ pub(super) async fn precheck<P: ControlPlane>(
     // decision to the leader, which resolves the path authoritatively, and to
     // apply. Never a 421 and never a 404 from here: this read is eventual
     // precisely so that any replica can run it.
-    let resolved_entity;
     let resolved_parent;
     let verb = match intent {
-        Intent::Submit { entity } => {
-            let Some(id) = state.resolve_quota_entity_ref(entity) else {
-                return Ok(());
-            };
-            resolved_entity = id;
-            Verb::Submit {
-                entity: &resolved_entity,
-            }
-        }
         // One arm for the two job verbs: the lookup, the ownership
         // derivation and the skip-on-unknown reasoning below are identical,
         // and only the verb constructed from them differs.

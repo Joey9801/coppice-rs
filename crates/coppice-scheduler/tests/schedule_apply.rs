@@ -15,7 +15,7 @@ use coppice_core::job::Job;
 use coppice_core::quota::{PriorityClass, PriorityMultiplier};
 use coppice_core::resource::Resources;
 use coppice_core::time::{Duration, Timestamp};
-use coppice_state::command::SubmitJob;
+use coppice_state::command::{JobSubmission, SubmitJobs};
 use coppice_state::{Command, RejectionReason, StateMachine};
 
 use coppice_scheduler::{HeuristicScheduler, PlacementProposal, Scheduler, SchedulerConfig};
@@ -170,7 +170,7 @@ fn build_state(s: &Scenario) -> StateMachine {
     for (i, job) in s.jobs.iter().enumerate() {
         let job_id = jid((i + 1) as u128);
         let multiplier = PriorityMultiplier(job.multiplier_n << 32);
-        let Command::SubmitJob(mut submit) = submit_cmd_with(
+        let Command::SubmitJobs(mut submit) = submit_cmd_with(
             job_id,
             job.requests,
             job.max_runtime_s,
@@ -181,10 +181,10 @@ fn build_state(s: &Scenario) -> StateMachine {
                 ..Default::default()
             },
         ) else {
-            unreachable!("submit_cmd_with builds a SubmitJob");
+            unreachable!("submit_cmd_with builds a SubmitJobs");
         };
-        submit.job.priority = PriorityClass(job.priority);
-        apply_ok(&mut sm, Command::SubmitJob(submit));
+        submit.jobs[0].job.priority = PriorityClass(job.priority);
+        apply_ok(&mut sm, Command::SubmitJobs(submit));
         // Seeding stops at a node's first accrual: a second would break the
         // per-node ceiling, making the seeding command itself illegal. The
         // seed is also skipped where apply would refuse it: work that is not
@@ -390,9 +390,11 @@ fn stale_proposal_is_rejected_then_a_fresh_one_applies() {
     };
     apply_ok(
         &mut sm,
-        Command::SubmitJob(SubmitJob {
-            job,
-            multiplier: PriorityMultiplier::ONE,
+        Command::SubmitJobs(SubmitJobs {
+            jobs: vec![JobSubmission {
+                job,
+                multiplier: PriorityMultiplier::ONE,
+            }],
             submitted_at: base_ts(),
             actor: None,
         }),

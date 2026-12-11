@@ -630,7 +630,7 @@ mod tests {
     use coppice_state::{AttemptRecord, JobRecord, NodeRecord, StateMachine};
 
     use crate::http::dto::AbortJobRequest;
-    use crate::http::dto::SubmitJobResponse;
+    use crate::http::dto::SubmitJobsResponse;
     use crate::{
         ApiError, CoordinatorSummary, JobTimelineWindow, LogChunk, LogPage, MetricsFetchError,
         MetricsFetchOutcome, MetricsFetchRequest, QueueWindow, ReadOptions, ReadView,
@@ -705,11 +705,11 @@ mod tests {
             // this plane exists for the fetch walk and never reaches here.
             Err(ApiError::Unavailable("no event fanout".into()))
         }
-        async fn submit_job(
+        async fn submit_jobs(
             &self,
-            _req: crate::http::dto::SubmitJobRequest,
+            _req: crate::http::dto::SubmitJobsRequest,
             _actor: coppice_state::Actor,
-        ) -> Result<SubmitJobResponse, ApiError> {
+        ) -> Result<SubmitJobsResponse, ApiError> {
             unimplemented!("logs tests never submit")
         }
         async fn abort_job(

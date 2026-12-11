@@ -23,7 +23,7 @@ use coppice_core::metadata::JobMetadata;
 use coppice_core::quota::{CostUnits, PriorityClass, PriorityMultiplier};
 use coppice_core::resource::Resources;
 use coppice_core::time::Timestamp;
-use coppice_state::command::{ConfigureQuotaEntity, SubmitJob};
+use coppice_state::command::{ConfigureQuotaEntity, JobSubmission, SubmitJobs};
 use coppice_state::Command;
 
 use common::{poll, Ca, RunningCoordinator};
@@ -186,35 +186,37 @@ async fn submit(coord: &RunningCoordinator, job: JobId, entity: QuotaEntityId, t
     }
     let applied = coord
         .consensus()
-        .propose(Command::SubmitJob(SubmitJob {
-            job: Job {
-                id: job,
-                image: "registry/img:latest".into(),
-                command: vec!["run".into()],
-                entrypoint: None,
-                env: Default::default(),
-                requests: Resources {
-                    cpu_millis: 1_000,
-                    ..Default::default()
+        .propose(Command::SubmitJobs(SubmitJobs {
+            jobs: vec![JobSubmission {
+                job: Job {
+                    id: job,
+                    image: "registry/img:latest".into(),
+                    command: vec!["run".into()],
+                    entrypoint: None,
+                    env: Default::default(),
+                    requests: Resources {
+                        cpu_millis: 1_000,
+                        ..Default::default()
+                    },
+                    priority: PriorityClass(0),
+                    max_runtime: None,
+                    quota_entity: entity,
+                    retry: Default::default(),
+                    abort_requested: None,
+                    submitted_by: None,
+                    metadata,
+                    preemption: Default::default(),
                 },
-                priority: PriorityClass(0),
-                max_runtime: None,
-                quota_entity: entity,
-                retry: Default::default(),
-                abort_requested: None,
-                submitted_by: None,
-                metadata,
-                preemption: Default::default(),
-            },
-            multiplier: PriorityMultiplier::ONE,
+                multiplier: PriorityMultiplier::ONE,
+            }],
             submitted_at: Timestamp::now(),
             actor: None,
         }))
         .await
-        .expect("propose SubmitJob");
+        .expect("propose SubmitJobs");
     assert!(
         applied.outcome.is_ok(),
-        "SubmitJob rejected: {:?}",
+        "SubmitJobs rejected: {:?}",
         applied.outcome
     );
     applied.log_index

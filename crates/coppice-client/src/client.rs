@@ -22,17 +22,18 @@ use crate::follow::{FollowOptions, LogFollower};
 use crate::id::{JobId, NodeId};
 use crate::pagination::{JobPager, LogPager, TimelinePager, UsagePager};
 use crate::paths;
+use crate::submit::{submission_chunks, ChunkedSubmitError};
 use crate::time::Timestamp;
 use crate::types::{
     AbortJobRequest, AbortJobResponse, ConfigureQuotaEntityRequest, ConfigureQuotaEntityResponse,
     DrainNodeResponse, GetAuthConfigResponse, GetAuthorizationResponse, GetClusterOverviewResponse,
     GetCoordinatorStatusResponse, GetJobLogsResponse, GetJobTimelineResponse, GetJobUsageResponse,
     GetNodeResponse, GetNodeUtilizationResponse, GetQuotaEntityResponse, GetSessionResponse,
-    HealthzResponse, JobDetail, JobFilter, ListJobsParams, ListJobsResponse, ListNodesResponse,
-    ListQuotaEntitiesResponse, LogsParams, QueueStats, RemoveNodeResponse,
-    ReplaceJobMetadataRequest, ReplaceJobMetadataResponse, SubmitJobRequest, SubmitJobResponse,
+    HealthzResponse, JobDetail, JobFilter, JobSubmission, ListJobsParams, ListJobsResponse,
+    ListNodesResponse, ListQuotaEntitiesResponse, LogsParams, QueueStats, RemoveNodeResponse,
+    ReplaceJobMetadataRequest, ReplaceJobMetadataResponse, SubmitJobsRequest, SubmitJobsResponse,
     TimelineParams, UpdateAuthorizationRequest, UpdateAuthorizationResponse,
-    UpdateJobMetadataRequest, UpdateJobMetadataResponse, UsageParams,
+    UpdateJobMetadataRequest, UpdateJobMetadataResponse, UsageParams, MAX_SUBMISSION_BODY,
 };
 
 /// The port a coordinator's client API listens on unless configured
@@ -135,15 +136,15 @@ pub enum Consistency {
 /// scoped clone rather than mutating anything:
 ///
 /// ```no_run
-/// # async fn go(client: &coppice_client::Client, request: &coppice_client::SubmitJobRequest)
+/// # async fn go(client: &coppice_client::Client, job: &coppice_client::JobSubmission)
 /// #     -> coppice_client::Result<()> {
 /// use coppice_client::ReadOptions;
 ///
 /// // Read-your-writes: pair the write's log index with the next read.
-/// let submitted = client.submit_job(request).await?;
+/// let submitted = client.submit_job(job).await?;
 /// let detail = client
 ///     .with_read_options(ReadOptions::at_least(submitted.log_index))
-///     .job(submitted.job)
+///     .job(job.job)
 ///     .await?;
 /// # let _ = detail; Ok(()) }
 /// ```
@@ -757,18 +758,83 @@ impl Client {
         JobPager::new(self.clone(), params)
     }
 
-    /// `POST /api/v1/jobs` — submit a job.
+    /// `POST /api/v1/jobs` — submit up to
+    /// [`MAX_JOBS_PER_SUBMISSION`](crate::types::MAX_JOBS_PER_SUBMISSION) jobs
+    /// in one round trip.
     ///
-    /// The id in `request` is the submission's idempotency identity: retrying
-    /// after a timeout, a connection loss, or a leader change with the
-    /// identical request resolves to the same job rather than a second one.
-    /// Mint a fresh [`JobId`] per logical submission, and reuse it verbatim on
-    /// every retry.
-    pub async fn submit_job(&self, request: &SubmitJobRequest) -> Result<SubmitJobResponse> {
-        request
-            .validate()
-            .map_err(|e| Error::InvalidRequest(e.to_string()))?;
+    /// **Not atomic**: the cluster judges each job on its own, and the answer
+    /// carries one [`JobOutcome`](crate::JobOutcome) per job. A refused job is
+    /// an outcome, not an error — an `Ok` does not mean every job was
+    /// submitted, so check
+    /// [`all_submitted`](SubmitJobsResponse::all_submitted), look at
+    /// [`refused`](SubmitJobsResponse::refused), or use
+    /// [`ensure_all_submitted`](SubmitJobsResponse::ensure_all_submitted).
+    /// `Err` is for problems with the request as a whole (malformed, too big,
+    /// not the leader, unavailable).
+    ///
+    /// Each job's id is its own idempotency identity: resending the identical
+    /// request after a timeout, a connection loss, a leader change, or an
+    /// `unknown` outcome is always safe — jobs that already committed come back
+    /// `already_submitted`. Mint a fresh [`JobId`] per logical job, and reuse
+    /// it verbatim on every retry.
+    ///
+    /// For more jobs than one submission may carry, see
+    /// [`submit_jobs_in_chunks`](Self::submit_jobs_in_chunks).
+    pub async fn submit_jobs(&self, request: &SubmitJobsRequest) -> Result<SubmitJobsResponse> {
+        request.validate().map_err(Error::InvalidRequest)?;
+        let body = serde_json::to_vec(request)
+            .map_err(|e| Error::InvalidRequest(format!("encoding the submission: {e}")))?;
+        if body.len() > MAX_SUBMISSION_BODY {
+            return Err(Error::InvalidRequest(format!(
+                "the submission encodes to {} bytes, more than the {MAX_SUBMISSION_BODY} one \
+                 request may carry; split it (see `submit_jobs_in_chunks`)",
+                body.len()
+            )));
+        }
         self.post_json(paths::JOBS, request).await
+    }
+
+    /// `POST /api/v1/jobs` — submit one job: a submission of one.
+    pub async fn submit_job(&self, job: &JobSubmission) -> Result<SubmitJobsResponse> {
+        self.submit_jobs(&SubmitJobsRequest::new([job.clone()]))
+            .await
+    }
+
+    /// Submit any number of jobs as consecutive submissions, each within the
+    /// server's job-count and body-size limits (see [`submission_chunks`]).
+    ///
+    /// **Per-job outcomes, not atomic.** Each chunk is a non-atomic
+    /// submission, so a refused job shows up as an outcome in that chunk's
+    /// response, not as an error; the returned responses are in chunk order.
+    /// An `Err` means a chunk failed as a whole (a whole-request error):
+    /// [`ChunkedSubmitError::committed`] holds the responses of the chunks
+    /// that were answered and [`ChunkedSubmitError::failed`] the job indexes
+    /// of the chunk that was not. Resending everything is safe, since each
+    /// job's id is its idempotency identity.
+    pub async fn submit_jobs_in_chunks(
+        &self,
+        jobs: &[JobSubmission],
+    ) -> std::result::Result<Vec<SubmitJobsResponse>, ChunkedSubmitError> {
+        let chunks = submission_chunks(jobs).map_err(|error| ChunkedSubmitError {
+            committed: Vec::new(),
+            failed: 0..jobs.len(),
+            error,
+        })?;
+        let mut committed = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let request = SubmitJobsRequest::new(jobs[chunk.clone()].iter().cloned());
+            match self.submit_jobs(&request).await {
+                Ok(response) => committed.push(response),
+                Err(error) => {
+                    return Err(ChunkedSubmitError {
+                        committed,
+                        failed: chunk,
+                        error,
+                    })
+                }
+            }
+        }
+        Ok(committed)
     }
 
     /// `GET /api/v1/jobs/{job}` — one job in full.

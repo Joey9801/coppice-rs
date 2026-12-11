@@ -267,7 +267,7 @@ service RaftAdminService {
   //
   // Single hop by construction: a receiver that is not the leader answers
   // with the NotLeader outcome rather than forwarding again.
-  rpc ForwardSubmitJob(ForwardSubmitJobRequest) returns (ForwardSubmitJobResponse);
+  rpc ForwardSubmitJobs(ForwardSubmitJobsRequest) returns (ForwardSubmitJobsResponse);
   rpc ForwardAbortJob(ForwardAbortJobRequest) returns (ForwardAbortJobResponse);
   rpc ForwardConfigureQuotaEntity(ForwardConfigureQuotaEntityRequest)
       returns (ForwardConfigureQuotaEntityResponse);
@@ -500,36 +500,14 @@ message ForwardWriteOutcome {
   }
 }
 
-// A follower's forwarding of `POST /api/v1/jobs`. Mirrors the JSON write
-// body field for field, deliberately: what crosses the hop is the client's
+// A follower's forwarding of `POST /api/v1/jobs` (ADR 0048). Mirrors the
+// JSON write body, deliberately: what crosses the hop is the client's
 // request, not a decision derived from it.
-message ForwardSubmitJobRequest {
+message ForwardSubmitJobsRequest {
   bytes history_id = 1; // 16-byte stamped history id (ADR 0016, ADR 0037 §3).
-  // Client-minted job identity (ADR 0024), and the submission's idempotency
-  // identity (ADR 0026): it is what makes retrying an unknown forwarding
-  // outcome safe.
-  coppice.core.v1.JobId job = 8;
-  string image = 9;
-  // Required non-empty, enforced by the leader (Job.command's rule).
-  repeated string command = 10;
-  // Absent runs the image's own entrypoint; present must be non-empty.
-  coppice.core.v1.Entrypoint entrypoint = 11;
-  coppice.core.v1.Resources requests = 12;
-  // Raw, as the client sent it: the leader resolves it through *its own*
-  // view of the replicated multiplier table (ADR 0019), and a priority with
-  // no configured multiplier is invalid there, not here.
-  sint32 priority = 13;
-  // Whole seconds, as the JSON body spells it, not the domain's µs: the
-  // range check belongs to the leader's validation, so the value it checks
-  // must be the one the client wrote.
-  optional int64 max_runtime_seconds = 14;
-  // Was the resolved QuotaEntityId, back when the originating replica
-  // resolved a path before forwarding — a state read a follower must not
-  // make (ADR 0038, ADR 0045).
-  reserved 15;
-  reserved "quota_entity";
-  // Absent = the platform default policy.
-  coppice.core.v1.RetryPolicy retry = 16;
+  // In request order. The leader checks the count, the ids' uniqueness and
+  // every job's shape again, exactly as for a direct submission.
+  repeated ForwardJobSubmission jobs = 2;
   // Who asked (ADR 0022/0023), as the *originating* replica's
   // authentication layer resolved it from the client's verified credential.
   //
@@ -539,30 +517,49 @@ message ForwardSubmitJobRequest {
   // over mTLS and unreachable by any client — a peer that could forge an
   // actor here could already propose the command itself. Absent means an
   // actorless proposal, which no client write ever is.
-  coppice.core.v1.Actor actor = 17;
+  coppice.core.v1.Actor actor = 3;
+}
+
+// One job of a forwarded submission, spelled as the JSON body spells it.
+message ForwardJobSubmission {
+  // Client-minted job identity (ADR 0024), and the job's idempotency
+  // identity (ADR 0026): it is what makes retrying an unknown forwarding
+  // outcome safe.
+  coppice.core.v1.JobId job = 1;
+  string image = 2;
+  // Required non-empty, enforced by the leader (Job.command's rule).
+  repeated string command = 3;
+  // Absent runs the image's own entrypoint; present must be non-empty.
+  coppice.core.v1.Entrypoint entrypoint = 4;
+  coppice.core.v1.Resources requests = 5;
+  // Raw, as the client sent it: the leader resolves it through *its own*
+  // view of the replicated multiplier table (ADR 0019), and a priority with
+  // no configured multiplier is invalid there, not here.
+  sint32 priority = 6;
+  // Whole seconds, as the JSON body spells it, not the domain's µs: the
+  // range check belongs to the leader's validation, so the value it checks
+  // must be the one the client wrote.
+  optional int64 max_runtime_seconds = 7;
+  // Absent = the platform default policy.
+  coppice.core.v1.RetryPolicy retry = 8;
   // User-owned annotations (ADR 0042); absent/empty is the empty map. The
   // leader re-checks the same limits this replica already applied at
   // admission, so a forwarded submission is bound by exactly the rules a
   // direct one is.
-  coppice.core.v1.MetadataMap metadata = 18;
+  coppice.core.v1.MetadataMap metadata = 9;
   // The submitted environment overlay; an empty list is the empty map. Part
-  // of the submission's identity (ADR 0026), so dropping it here would turn
-  // a forwarded retry into a payload mismatch against the direct original.
-  // The leader re-checks the same limits this replica already applied at
-  // admission.
-  repeated coppice.core.v1.EnvVar env = 19;
+  // of the job's identity (ADR 0026), so dropping it here would turn a
+  // forwarded retry into a payload mismatch against the direct original.
+  repeated coppice.core.v1.EnvVar env = 10;
   // The quota entity to charge, exactly as the client named it (ADR 0045):
   // a `quota-<uuid>` id or a path. Unresolved, because resolving a path reads
   // replicated state: the leader resolves it against *its own* view, inside
-  // the write path it runs for a direct request — the latest view first,
-  // and on a miss a view caught up to a read barrier — and answers an
-  // unresolvable path with the Rejected outcome (UNKNOWN_QUOTA_ENTITY).
-  string quota_entity_ref = 20;
+  // the write path it runs for a direct request.
+  string quota_entity_ref = 11;
   // The `[preemption]` table as the client wrote it (ADR 0044 §1); absent
   // when the client sent none. Raw, like `priority`: the leader checks the
-  // notice against *its own* view of the policy bounds and resolves the
-  // defaults, exactly as it does for a direct submission.
-  ForwardPreemption preemption = 21;
+  // notice against *its own* view of the policy bounds.
+  ForwardPreemption preemption = 12;
 }
 
 // A forwarded submission's `[preemption]` table, spelled as the JSON body
@@ -576,8 +573,32 @@ message ForwardPreemption {
   optional string notice_signal = 3;
 }
 
-message ForwardSubmitJobResponse {
+// The leader's answer to a forwarded submission. `outcome` says whether the
+// request was understood at all; when it is `applied`, `jobs` carries one
+// outcome per job in request order (ADR 0048) and `applied.log_index` the
+// submission's read-your-writes cursor. A refused job is one of those
+// outcomes, never a request-level refusal.
+message ForwardSubmitJobsResponse {
   ForwardWriteOutcome outcome = 1;
+  repeated ForwardJobOutcome jobs = 2;
+}
+
+// What became of one job of a forwarded submission, as the JSON response
+// spells it.
+message ForwardJobOutcome {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_SUBMITTED = 1;
+    STATUS_ALREADY_SUBMITTED = 2;
+    STATUS_REFUSED = 3;
+    STATUS_UNKNOWN = 4;
+  }
+  coppice.core.v1.JobId job = 1;
+  Status status = 2;
+  // For refused and unknown: the wire error code the outcome carries
+  // (INVALID_ARGUMENT, PERMISSION_DENIED, REJECTED, UNAVAILABLE), and why.
+  optional string code = 3;
+  optional string message = 4;
 }
 
 // A follower's forwarding of `POST /api/v1/jobs/{job}/abort`. The job id is
@@ -586,7 +607,7 @@ message ForwardAbortJobRequest {
   bytes history_id = 1; // 16-byte stamped history id (ADR 0016, ADR 0037 §3).
   coppice.core.v1.JobId job = 8;
   optional string reason = 9;
-  // As ForwardSubmitJobRequest.actor. Load-bearing beyond the role check
+  // As ForwardSubmitJobsRequest.actor. Load-bearing beyond the role check
   // here: ADR 0023's ownership grant compares this principal to the job's
   // submitted_by, so a lost actor would turn an owner's abort into a 403.
   coppice.core.v1.Actor actor = 10;
@@ -608,10 +629,10 @@ message ForwardConfigureQuotaEntityRequest {
   reserved "parent";
   string name = 10;
   uint64 quota_ucu = 11; // soft quota as a stock in µCU (ADR 0019).
-  // As ForwardSubmitJobRequest.actor.
+  // As ForwardSubmitJobsRequest.actor.
   coppice.core.v1.Actor actor = 12;
   // The parent as the client named it — an id or a path (ADR 0045) —
-  // unresolved, like ForwardSubmitJobRequest.quota_entity_ref. Absent roots
+  // unresolved, like ForwardJobSubmission.quota_entity_ref. Absent roots
   // the entity. A parent the leader cannot find, even at a read barrier,
   // comes back as the Rejected outcome above (UNKNOWN_QUOTA_ENTITY), as does
   // apply's refusal of one differing from an existing entity's stored parent.
@@ -640,7 +661,7 @@ message ForwardUpdateAuthorizationRequest {
   // Absent leaves PolicyConfig.groups_claim alone. Present, it rides the
   // single UpdateAuthorization command the leader proposes.
   optional string groups_claim = 9;
-  // As ForwardSubmitJobRequest.actor. This verb takes an unscoped admin
+  // As ForwardSubmitJobsRequest.actor. This verb takes an unscoped admin
   // binding, so the actor is the entire authorization input.
   coppice.core.v1.Actor actor = 10;
   // The whole list, replacing whatever is there, with each scope as the
@@ -701,7 +722,7 @@ message ForwardSetNodeDrainRequest {
   // retried forward safe after a lost answer. The follower stamps
   // `requested_at_us` from its clock, as it would `updated_at_us`.
   coppice.core.v1.Drain drain = 9;
-  // As ForwardSubmitJobRequest.actor. Verb::Drain is a cluster verb, so the
+  // As ForwardSubmitJobsRequest.actor. Verb::Drain is a cluster verb, so the
   // actor is the entire authorization input.
   coppice.core.v1.Actor actor = 10;
 }
@@ -720,7 +741,7 @@ message ForwardEvictNodesRequest {
   // Ids the leader must evict. Missing ids are skipped by apply, so a
   // retried forward after a lost answer succeeds rather than 404ing.
   repeated coppice.core.v1.NodeId nodes = 8;
-  // As ForwardSubmitJobRequest.actor.
+  // As ForwardSubmitJobsRequest.actor.
   coppice.core.v1.Actor actor = 9;
 }
 
@@ -745,7 +766,7 @@ message ForwardUpdateJobMetadataRequest {
     // wire.
     coppice.command.v1.MetadataPatch patch = 10;
   }
-  // As ForwardSubmitJobRequest.actor. Load-bearing beyond the role check
+  // As ForwardSubmitJobsRequest.actor. Load-bearing beyond the role check
   // here: ADR 0023's ownership grant compares this principal to the job's
   // submitted_by (the same rule as abort), so a lost actor would turn an
   // owner's metadata edit into a 403.

@@ -1,10 +1,10 @@
 # 26. Client-minted job ids make submission idempotent
 
 > **Amended by [ADR 0048](0048-batched-job-submission.md).** A submission is
-> now a list of jobs committed as one all-or-nothing `SubmitJobs` command.
-> Idempotency is unchanged and still per job id: each item resolves as a
-> fresh insert, an accepted no-op, or a mismatch exactly as below, and any
-> refused item refuses the whole submission. The text below is as accepted.
+> now a list of jobs, each judged on its own. Idempotency is unchanged and
+> still per job id: each job resolves as a fresh insert, an accepted no-op
+> (reported `already_submitted`), or a mismatch exactly as below, and a
+> refused job does not affect the others. The text below is as accepted.
 
 - **Status:** Accepted
 - **Date:** 2026-07-10

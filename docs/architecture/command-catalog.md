@@ -66,7 +66,9 @@ contract:
   organized as a read-only validation phase that either produces a
   rejection or a plan whose application is infallible. There is no partial
   application: a rejected command has zero effects, including inside
-  batches.
+  batches. The one command judged per item is `SubmitJobs` (ADR 0048): there
+  each job is validated and applied on its own, a refused job has zero
+  effects, and the command reports an outcome per job.
 
 Proposers are expected to pre-validate (the API rejects bad submissions
 synchronously; the leader's ingestion layer drops stale agent reports), so
@@ -86,7 +88,7 @@ state version" rule in
   node accepting placements, allocation still `Accruing`, ids fresh, capacity sane,
   accrual cap respected). If every item passes, the batch commits even if
   `version` has advanced past `expected_version`. Rationale: `version`
-  bumps on *every* command, including `SubmitJob`s that cannot invalidate a
+  bumps on *every* command, including `SubmitJobs` that cannot invalidate a
   placement; strict equality would starve the scheduler on any busy cluster.
   [scheduling-model.md](../scheduling/scheduling-model.md) says failed
   proposals are normal — it does not say all proposals fail. A rejection
@@ -282,7 +284,7 @@ Replay safety follows from purity plus explicit idempotency points:
 - *Re-proposal* (the same logical fact proposed twice, e.g. across a leader
   change) is absorbed by monotonicity: duplicate attempt-progress commands
   reject as `StaleAttemptState`; duplicate `EvictTerminalJobs` entries skip
-  already-evicted ids; a duplicate `SubmitJob` with the identical spec is an
+  already-evicted ids; a duplicate job in `SubmitJobs` with the identical spec is an
   accepted no-op — the job id is client-minted and is the submission's
   idempotency identity (ADR 0026), so this same point also absorbs a
   *client retry* after an unknown outcome, not just command re-proposal.
@@ -334,7 +336,7 @@ carries the system's own authority and skips the check entirely. Apply
 re-checks the actor's authority against the replicated bindings and job
 ownership in its read-only validation phase — a pure lookup, rejecting
 `PermissionDenied` — so authorization races resolve in log order. The
-actor-carrying commands are `SubmitJob`, `AbortJob`, `UpdateJobMetadata`,
+actor-carrying commands are `SubmitJobs`, `AbortJob`, `UpdateJobMetadata`,
 `SetNodeDrain`, `EvictNodes`, `ConfigureQuotaEntity`, `UpdatePolicy`,
 `UpdateAuthorization`, and `BumpClusterVersion`; internal proposers
 (scheduler, ingestion, node lifecycle, housekeeping) carry no actor and their command types are not
@@ -342,15 +344,15 @@ reachable through the API.
 
 ### API-proposed
 
-#### `SubmitJob`
+#### `SubmitJobs`
 
 | | |
 | --- | --- |
-| Proposer | API layer, after synchronous admission checks |
-| Payload | `job: Job` (id — **client-minted**, the submission's idempotency identity per ADR 0026 —, image, `requests: Resources`, `priority: PriorityClass` (an `int32` on the wire), `max_runtime_us: optional uint64`, `quota_entity: QuotaEntityId`, `retry: RetryPolicy { max_retries: u32, retry_user_errors: bool }`, `env: JobEnv` — an immutable `BTreeMap<String, String>` set only at submission, written on the wire as `repeated EnvVar { name, value }` in ascending name order, never a proto `map`; `preemption: PreemptionSpec { preemptible: bool, notice_us: optional uint64, notice_signal: NoticeSignal }` — ADR 0044 §1, absent = all defaults, the signal a closed enum of `SIGHUP`/`SIGINT`/`SIGUSR1`/`SIGUSR2`/`SIGTERM`), `multiplier: PriorityMultiplier` (Q32.32 — the API resolves the user's `priority` through the replicated multiplier table at proposal time; apply never sees the raw class in arithmetic, per ADR 0019), `actor: Actor`, `submitted_at_us` |
-| Validation | `abort_requested` unset; `env` satisfies `coppice_core::env::validate` (at most 64 variables, POSIX portable names none of which starts with the reserved `COPPICE_` prefix — ADR 0044 §2, UTF-8 values, and a 32 KiB total-bytes bound). An absent `preemption.notice_us` resolves to the replicated `preemption_notice_floor` before anything else, so the stored job always carries a concrete notice (ADR 0044 §1). If `job.id` is already in state (including terminal jobs not yet evicted): identical client-supplied spec, `env` included, from the original submitter → **accepted no-op** (idempotent resubmission, no events — the retryer observes success and the original job; the no-op still re-checks the actor's submit authority at its own log position, per the revocation guarantee, but never changes `submitted_by`); different spec → `SubmitSpecMismatch` (the comparison uses the resolved notice, so a retry that again omits it matches); identical spec from an authorized actor whose principal is not the job's `submitted_by` → `SubmitSpecMismatch` (ADR 0026 amendment; authority is checked first, so an unauthorized actor gets `PermissionDenied`). A retry is never subject to the id-window check below. Otherwise `job.id` is a UUIDv7 whose timestamp lies at most `JOB_ID_MAX_AGE` (24 h) before and `JOB_ID_MAX_AHEAD` (5 min) after the command's `submitted_at` (ADR 0026 amendment), the notice satisfies `preemption_notice_floor ≤ notice ≤ preemption_notice_cap` (re-checked here because policy may have moved since the API checked it), `quota_entity` exists and the actor holds `submitter` (or higher) over it (ADR 0023). |
-| Apply effects | Insert the job record with `submitted_by = actor.principal`; walk `Submitted → Accepted → Queued` in this one apply (admission is synchronous in v1 — the intermediate states exist for observability and appear as distinct events). No quota charge: cost is charged at placement, not submission. |
-| Rejections | `SubmitSpecMismatch`, `InvalidJobId` (fresh id not a UUIDv7 inside the admission window), `UnknownQuotaEntity`, `InvalidJobEnv`, `InvalidJobPreemption` (notice outside the policy bounds), `InvalidCommand` (pre-set abort flag), `PermissionDenied` |
+| Proposer | API layer (`POST /api/v1/jobs`), after synchronous admission checks — the leader splits a submission's accepted jobs into commands of at most `MAX_JOBS_PER_COMMAND` (128) jobs and 1 MiB encoded, proposed in order (ADR 0048) |
+| Payload | `jobs: [JobSubmission { job, multiplier }]` in request order, plus one `actor: Actor` and one `submitted_at_us` for the whole submission. Each `job: Job` (id — **client-minted**, the job's idempotency identity per ADR 0026 —, image, `requests: Resources`, `priority: PriorityClass` (an `int32` on the wire), `max_runtime_us: optional uint64`, `quota_entity: QuotaEntityId`, `retry: RetryPolicy { max_retries: u32, retry_user_errors: bool }`, `env: JobEnv` — an immutable `BTreeMap<String, String>` set only at submission, written on the wire as `repeated EnvVar { name, value }` in ascending name order, never a proto `map`; `preemption: PreemptionSpec { preemptible: bool, notice_us: optional uint64, notice_signal: NoticeSignal }` — ADR 0044 §1, absent = all defaults, the signal a closed enum of `SIGHUP`/`SIGINT`/`SIGUSR1`/`SIGUSR2`/`SIGTERM`), `multiplier: PriorityMultiplier` (Q32.32 — the API resolves the user's `priority` through the replicated multiplier table at proposal time; apply never sees the raw class in arithmetic, per ADR 0019; per job, since classes may differ within a submission) |
+| Validation | **Whole command:** `jobs` is non-empty and holds at most `MAX_JOBS_PER_COMMAND` jobs, else `InvalidCommand` — the only rejection of the command as a whole. **Per job**, each judged on its own (a job id already seen earlier in `jobs` → `DuplicateJobInSubmission`, so no job's verdict depends on another's insert): `abort_requested` unset; `env` satisfies `coppice_core::env::validate` (at most 64 variables, POSIX portable names none of which starts with the reserved `COPPICE_` prefix — ADR 0044 §2, UTF-8 values, and a 32 KiB total-bytes bound). An absent `preemption.notice_us` resolves to the replicated `preemption_notice_floor` before anything else, so the stored job always carries a concrete notice (ADR 0044 §1). If `job.id` is already in state (including terminal jobs not yet evicted): identical client-supplied spec, `env` included, from the original submitter → **accepted no-op** (idempotent resubmission, no events — the retryer observes success and the original job; the no-op still re-checks the actor's submit authority at its own log position, per the revocation guarantee, but never changes `submitted_by`); different spec → `SubmitSpecMismatch` (the comparison uses the resolved notice, so a retry that again omits it matches); identical spec from an authorized actor whose principal is not the job's `submitted_by` → `SubmitSpecMismatch` (ADR 0026 amendment; authority is checked first, so an unauthorized actor gets `PermissionDenied`). A retry is never subject to the id-window check below. Otherwise `job.id` is a UUIDv7 whose timestamp lies at most `JOB_ID_MAX_AGE` (24 h) before and `JOB_ID_MAX_AHEAD` (5 min) after the command's `submitted_at` (ADR 0026 amendment), the notice satisfies `preemption_notice_floor ≤ notice ≤ preemption_notice_cap` (re-checked here because policy may have moved since the API checked it), `quota_entity` exists and the actor holds `submitter` (or higher) over it (ADR 0023). |
+| Apply effects | **Per job: a refused job has zero effects** and the others still apply. `Applied.jobs` carries one `JobOutcome` per job in payload order — `Submitted`, `AlreadySubmitted` (an idempotent repeat: nothing changed, nothing emitted), or `Refused(reason)`. In payload order, each fresh job that passes: insert the job record with `submitted_by = actor.principal`; walk `Submitted → Accepted → Queued` in this one apply (admission is synchronous in v1 — the intermediate states exist for observability and appear as distinct events). No quota charge: cost is charged at placement, not submission. |
+| Rejections | Per job, as `JobOutcome::Refused`: `DuplicateJobInSubmission`, `SubmitSpecMismatch`, `InvalidJobId` (fresh id not a UUIDv7 inside the admission window), `UnknownQuotaEntity`, `InvalidJobEnv`, `InvalidJobMetadata`, `InvalidJobPreemption` (notice outside the policy bounds), `InvalidCommand` (pre-set abort flag), `PermissionDenied`. Command-level: `InvalidCommand` (empty, or over the per-command job cap) |
 
 #### `AbortJob`
 
@@ -366,7 +368,7 @@ reachable through the API.
 
 | | |
 | --- | --- |
-| Proposer | API layer (`PUT`/`POST /api/v1/jobs/{job}/metadata`, and `SubmitJobRequest` metadata rides `SubmitJob` instead) |
+| Proposer | API layer (`PUT`/`POST /api/v1/jobs/{job}/metadata`, and a submitted job's metadata rides `SubmitJobs` instead) |
 | Payload | `job: JobId`, `update: oneof { replace: MetadataMap, patch: MetadataPatch { set: MetadataEntry[], unset: string[] } }` — metadata is `repeated MetadataEntry { key, value }` of strings, written in ascending key order and never a proto `map` ([ADR 0042](../decisions/0042-job-metadata.md)); plus `actor: Actor`, `updated_at_us` |
 | Validation | Job exists (terminal included — annotating a finished job is a primary use); actor is the job's `submitted_by` or holds `operator`/`admin` over the job's quota entity, evaluated by the same `Verb` rule as `AbortJob` with ownership re-derived from the stored record; the **resulting** map satisfies every ADR 0042 limit (key 1–64 bytes from `[A-Za-z0-9._\-/:]`, one value ≤ 1024 bytes of UTF-8 with empty allowed, ≤ 64 keys) |
 | Apply effects | Compute the result — `replace` is the whole map, `patch` merges `set` over the stored map and then removes `unset` (a key in both is refused at the API, and apply's fixed order keeps even a command that slipped past deterministic) — then store it and emit `JobMetadataUpdated { job }`. A result equal to the stored map is an **accepted no-op**: no event, no state change, so a retried forward is safe; the authorization check still runs at its own log position, exactly as an idempotent resubmission does. Metadata is descriptive only — the scheduler, admission, quota arithmetic and the executor never read it. |
@@ -543,7 +545,7 @@ reachable through the API.
 | Rejections | `InvalidPolicy`, `PermissionDenied` |
 
 A fresh cluster boots with an **empty** `priority_multipliers` table, so
-every `SubmitJob` fails synchronous validation until the first
+every `SubmitJobs` fails synchronous validation until the first
 `UpdatePolicy` commits. That is deliberate, not a gap: multipliers are a
 pricing decision the operator must make explicitly, and per ADR 0020 no
 node config file may seed replicated policy. Production bootstrap therefore
@@ -704,6 +706,7 @@ key* never appears in any of these payloads or in replicated state (ADR 0037
 | `UnknownJob` / `UnknownNode` / `UnknownAttempt` / `UnknownAllocation` / `UnknownQuotaEntity` | Referenced entity not in state |
 | `DuplicateAttempt` / `DuplicateAllocation` | Proposer-minted id already exists |
 | `SubmitSpecMismatch` | Client-minted job id reused with a different spec, or with the same spec by a different submitter (an identical spec from the original submitter is an accepted no-op, ADR 0026) |
+| `DuplicateJobInSubmission` | The same job id appears more than once in one `SubmitJobs` (ADR 0048); refuses every occurrence after the first |
 | `InvalidJobId` | A fresh submission's client-minted id is not a UUIDv7 within the admission window around its `submitted_at` (ADR 0026 amendment) |
 | `JobTerminal` | Job already reached a terminal state |
 | `JobNotQueued` | Placement target isn't `Queued` |

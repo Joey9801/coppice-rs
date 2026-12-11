@@ -24,9 +24,9 @@ use axum::{Json, Router};
 
 use coppice_client::{
     paths, AbortJobRequest, AttemptId, BearerToken, BoxError, Client, Consistency, Error,
-    ErrorCode, FollowOptions, JobFilter, JobId, JobMetadata, JobPhase, JobStateKind,
+    ErrorCode, FollowOptions, JobFilter, JobId, JobMetadata, JobPhase, JobStateKind, JobSubmission,
     ListJobsParams, LogOrder, LogStreamName, LogsParams, NodeId, QuotaEntityId, ReadOptions,
-    ReplaceJobMetadataRequest, Resources, SubmitJobRequest, Timestamp, TokenProvider,
+    ReplaceJobMetadataRequest, Resources, SubmitJobsRequest, Timestamp, TokenProvider,
     UpdateJobMetadataRequest, UsageParams,
 };
 
@@ -663,7 +663,12 @@ async fn every_write_endpoint_hits_its_exact_path_method_and_body_shape() {
         Router::new()
             .route(
                 "/api/v1/jobs",
-                post(|| async { Json(job_write_response_json(JobId::new(), 1)) }),
+                post(|| async {
+                    Json(serde_json::json!({
+                        "log_index": 1,
+                        "jobs": [{ "job": JobId::new().to_string(), "status": "submitted" }],
+                    }))
+                }),
             )
             .route(
                 "/api/v1/jobs/{job}/abort",
@@ -701,7 +706,7 @@ async fn every_write_endpoint_hits_its_exact_path_method_and_body_shape() {
     let base = spawn(router).await;
     let client = Client::new(&base).unwrap();
 
-    let submit = SubmitJobRequest::new(job, "alpine", ["true"], Resources::default(), quota_id());
+    let submit = JobSubmission::new(job, "alpine", ["true"], Resources::default(), quota_id());
     client.submit_job(&submit).await.unwrap();
     client
         .abort_job(job, &AbortJobRequest::new())
@@ -1128,7 +1133,7 @@ async fn an_unknown_error_code_becomes_other_and_keeps_its_spelling() {
     );
     let base = spawn(router).await;
     let client = Client::new(&base).unwrap();
-    let request = SubmitJobRequest::new(
+    let request = JobSubmission::new(
         JobId::new(),
         "alpine",
         ["true"],
@@ -1597,4 +1602,162 @@ async fn sources_merges_per_attempt_and_latches_truncated() {
     let b = sources.iter().find(|s| s.attempt == attempt_b).unwrap();
     assert!(a.truncated, "truncated must latch true once set");
     assert!(!b.truncated);
+}
+
+/// If this fails, a 200 whose jobs are refused or unknown is mistaken for an
+/// error, or its per-job code and message are dropped, so a caller cannot tell
+/// which jobs of a batch to fix or resend.
+#[tokio::test]
+async fn a_200_carries_refused_and_unknown_outcomes() {
+    let ok = JobId::new();
+    let bad = JobId::new();
+    let lost = JobId::new();
+    let router = Router::new().route(
+        "/api/v1/jobs",
+        post(move || async move {
+            Json(serde_json::json!({
+                "log_index": 12,
+                "jobs": [
+                    { "job": ok.to_string(), "status": "submitted" },
+                    { "job": bad.to_string(), "status": "refused",
+                      "code": "INVALID_ARGUMENT", "message": "no such quota entity" },
+                    { "job": lost.to_string(), "status": "unknown",
+                      "code": "UNAVAILABLE", "message": "leader changed" },
+                ],
+            }))
+        }),
+    );
+    let base = spawn(router).await;
+    let client = Client::new(&base).unwrap();
+    let request =
+        SubmitJobsRequest::new([ok, bad, lost].map(|id| {
+            JobSubmission::new(id, "alpine", ["true"], Resources::default(), quota_id())
+        }));
+    let response = client.submit_jobs(&request).await.unwrap();
+    assert_eq!(response.log_index, 12);
+    assert_eq!(response.ids().collect::<Vec<_>>(), [ok, bad, lost]);
+    assert!(!response.all_submitted());
+
+    let refused: Vec<_> = response.refused().collect();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].job, bad);
+    assert_eq!(refused[0].code, Some(ErrorCode::InvalidArgument));
+    assert_eq!(refused[0].message.as_deref(), Some("no such quota entity"));
+
+    let unknown: Vec<_> = response.unknown().collect();
+    assert_eq!(unknown.len(), 1);
+    assert_eq!(unknown[0].job, lost);
+    assert_eq!(unknown[0].code, Some(ErrorCode::Unavailable));
+
+    match response.ensure_all_submitted() {
+        Err(coppice_client::Error::SubmissionIncomplete {
+            total,
+            refused,
+            unresolved,
+        }) => assert_eq!((total, refused, unresolved), (3, 1, 1)),
+        other => panic!("expected SubmissionIncomplete, got {other:?}"),
+    }
+}
+
+/// A submission over the server's body limit is refused before it is sent,
+/// with a pointer at the chunking helper, rather than spending a round trip
+/// on a guaranteed 400.
+#[tokio::test]
+async fn an_oversized_submission_is_refused_locally() {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    let router = Router::new().route(
+        "/api/v1/jobs",
+        post(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { StatusCode::OK }
+        }),
+    );
+    let base = spawn(router).await;
+    let client = Client::new(&base).unwrap();
+    let huge = "x".repeat(coppice_client::types::MAX_SUBMISSION_BODY); // 16 MiB
+    let request = SubmitJobsRequest::new([JobSubmission::new(
+        JobId::new(),
+        huge,
+        ["true"],
+        Resources::default(),
+        quota_id(),
+    )]);
+    match client.submit_jobs(&request).await {
+        Err(coppice_client::Error::InvalidRequest(m)) => {
+            assert!(m.contains("submit_jobs_in_chunks"), "{m}")
+        }
+        other => panic!("expected a local refusal, got {other:?}"),
+    }
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// More jobs than one submission may carry go out as consecutive
+/// submissions, in order. When one fails as a whole, the error says which
+/// chunks were answered and which jobs were not sent or not answered — and
+/// nothing after the failing chunk is sent.
+#[tokio::test]
+async fn chunked_submission_splits_and_reports_where_it_stopped() {
+    let sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let seen = Arc::clone(&sizes);
+    let router = Router::new().route(
+        "/api/v1/jobs",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let jobs = body["jobs"].as_array().cloned().unwrap_or_default();
+                let call = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(jobs.len());
+                    seen.len()
+                };
+                if call == 2 {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({ "code": "UNAVAILABLE", "message": "no leader" })),
+                    );
+                }
+                let outcomes: Vec<_> = jobs
+                    .iter()
+                    .map(|j| serde_json::json!({ "job": j["job"], "status": "submitted" }))
+                    .collect();
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "log_index": call, "jobs": outcomes })),
+                )
+            }
+        }),
+    );
+    let base = spawn(router).await;
+    let client = Client::new(&base).unwrap();
+    let max = coppice_client::types::MAX_JOBS_PER_SUBMISSION;
+    let jobs: Vec<_> = (0..2 * max + 1)
+        .map(|_| {
+            JobSubmission::new(
+                JobId::new(),
+                "alpine",
+                ["true"],
+                Resources::default(),
+                quota_id(),
+            )
+        })
+        .collect();
+
+    let failure = client
+        .submit_jobs_in_chunks(&jobs)
+        .await
+        .expect_err("the second chunk fails");
+    assert_eq!(failure.committed.len(), 1, "the first chunk was answered");
+    assert_eq!(failure.committed[0].jobs.len(), max);
+    assert_eq!(
+        failure.failed,
+        max..2 * max,
+        "the second chunk is the failed one"
+    );
+    assert!(failure.error.is_retryable());
+    assert_eq!(
+        *sizes.lock().unwrap(),
+        vec![max, max],
+        "the chunk after the failure was never sent"
+    );
 }

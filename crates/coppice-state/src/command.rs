@@ -12,7 +12,7 @@
 //!
 //! # Actor-carrying commands
 //!
-//! Nine commands — [`SubmitJob`], [`AbortJob`], [`UpdateJobMetadata`],
+//! Nine commands — [`SubmitJobs`], [`AbortJob`], [`UpdateJobMetadata`],
 //! [`SetNodeDrain`], [`EvictNodes`], [`ConfigureQuotaEntity`],
 //! [`UpdatePolicy`], [`UpdateAuthorization`], and
 //! [`BumpClusterVersion`] — carry an
@@ -52,7 +52,7 @@ use crate::{CaCertBundle, EnrollRole, PolicyConfig, RevokedIdentity};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     // API-proposed.
-    SubmitJob(SubmitJob),
+    SubmitJobs(SubmitJobs),
     AbortJob(AbortJob),
     UpdateJobMetadata(UpdateJobMetadata),
     // Scheduler-proposed.
@@ -104,7 +104,7 @@ impl Command {
     /// of silently emitting unstamped events.
     pub fn stamped_at(&self) -> Timestamp {
         match self {
-            Command::SubmitJob(c) => c.submitted_at,
+            Command::SubmitJobs(c) => c.submitted_at,
             Command::AbortJob(c) => c.requested_at,
             Command::UpdateJobMetadata(c) => c.updated_at,
             Command::CommitPlacements(c) => c.proposed_at,
@@ -141,20 +141,37 @@ impl Command {
     }
 }
 
-/// Record a newly submitted job.
+/// Record a chunk of one submission of jobs (ADR 0048).
 ///
-/// Admission is synchronous in v1, so one apply walks
-/// `Submitted → Accepted → Queued`. No quota charge here — cost is charged
-/// at placement.
+/// Each job is judged on its own: those that pass are inserted in payload
+/// order, and every job gets a [`JobOutcome`](crate::JobOutcome) in
+/// [`Applied::jobs`](crate::Applied::jobs). A refused job has zero effects;
+/// only an empty command or one over the per-command cap rejects as a whole.
+/// Admission is synchronous in v1, so one apply walks each fresh job
+/// `Submitted → Accepted → Queued`. No quota charge here — cost is charged at
+/// placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubmitJob {
+pub struct SubmitJobs {
+    /// In request order. Non-empty and at most
+    /// [`MAX_JOBS_PER_COMMAND`](coppice_core::job::MAX_JOBS_PER_COMMAND) —
+    /// apply checks both, and refuses any job id after its first occurrence.
+    pub jobs: Vec<JobSubmission>,
+    /// Who asked — see the module note on actor-carrying commands. One actor
+    /// for the whole submission.
+    pub actor: Option<Actor>,
+    /// One stamp for the whole submission: every fresh id's admission window
+    /// (ADR 0026 as amended) is judged against it.
+    pub submitted_at: Timestamp,
+}
+
+/// One job within a [`SubmitJobs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobSubmission {
     pub job: Job,
     /// Resolved by the API from the replicated multiplier table; apply never
-    /// sees the raw `PriorityClass` in arithmetic (ADR 0019).
+    /// sees the raw `PriorityClass` in arithmetic (ADR 0019). Per job, since
+    /// classes may differ within one submission.
     pub multiplier: PriorityMultiplier,
-    /// Who asked — see the module note on actor-carrying commands.
-    pub actor: Option<Actor>,
-    pub submitted_at: Timestamp,
 }
 
 /// Request an abort: sets `abort_requested`, terminates immediately when no

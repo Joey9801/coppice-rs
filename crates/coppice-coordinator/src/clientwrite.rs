@@ -30,8 +30,9 @@
 use std::sync::{Arc, Mutex};
 
 use coppice_api::http::dto::{
-    ConfigureQuotaEntityRequest, ConfigureQuotaEntityResponse, SubmitJobRequest, SubmitJobResponse,
-    UpdateAuthorizationRequest, UpdateAuthorizationResponse,
+    ConfigureQuotaEntityRequest, ConfigureQuotaEntityResponse, JobOutcome, JobStatus,
+    JobSubmission, SubmitJobsRequest, SubmitJobsResponse, UpdateAuthorizationRequest,
+    UpdateAuthorizationResponse,
 };
 use coppice_api::{ApiError, RejectionKind};
 use coppice_consensus::{CoordinatorId, NodeHandle};
@@ -41,7 +42,7 @@ use coppice_core::node::Drain;
 use coppice_core::quota::PriorityClass;
 use coppice_net::admin::Client;
 use coppice_proto::convert::{
-    env_from_pb, env_to_pb, metadata_from_pb, metadata_map_to_pb, metadata_to_pb, ConvertError,
+    env_to_pb, metadata_from_pb, metadata_map_to_pb, metadata_to_pb, ConvertError,
 };
 use coppice_proto::pb::raft::v1 as pb;
 use coppice_state::command::JobMetadataUpdate;
@@ -420,22 +421,27 @@ pub(crate) fn rejection_kind_to_pb(
 }
 
 impl LeaderWrites for AdminForwarder {
-    fn submit_job<'a>(
+    fn submit_jobs<'a>(
         &'a self,
         leader: CoordinatorId,
-        req: &'a SubmitJobRequest,
+        req: &'a SubmitJobsRequest,
         actor: &'a Actor,
-    ) -> BoxFuture<'a, Result<SubmitJobResponse, ApiError>> {
+    ) -> BoxFuture<'a, Result<SubmitJobsResponse, ApiError>> {
         Box::pin(async move {
             let deadline = forward_deadline();
             let (mut client, history_id) = self.dial(leader, deadline, FORWARD_TIMEOUT).await?;
             let wire = submit_to_pb(history_id, req, actor);
-            let response = under_timeout(deadline, client.forward_submit_job(wire)).await?;
+            let response = under_timeout(deadline, client.forward_submit_jobs(wire)).await?;
             let log_index = applied_index(response.outcome)?;
-            Ok(SubmitJobResponse {
-                job: req.job,
-                log_index,
-            })
+            let jobs = job_outcomes_from_pb(response.jobs)?;
+            if jobs.len() != req.jobs.len() {
+                return Err(ApiError::Unavailable(format!(
+                    "the leader answered {} job outcomes for a submission of {}",
+                    jobs.len(),
+                    req.jobs.len()
+                )));
+            }
+            Ok(SubmitJobsResponse { log_index, jobs })
         })
     }
 
@@ -786,20 +792,25 @@ fn actor_from_pb(
 
 /// The client's submission, on the wire.
 ///
-/// `metadata` crosses unvalidated: this replica's own
-/// [`api_server::submit_job_here`] already ran `metadata::validate` before
-/// landing in the `NotLeader` arm that leads here, and the leader re-runs
-/// the whole write path regardless of what this replica verified
-/// (ADR 0042's two-place enforcement).
+/// Every job crosses as the client sent it, unvalidated: a follower checks
+/// only the submission's size before forwarding, and the leader runs the
+/// per-job shape checks itself, refusing a malformed job as that job's
+/// outcome (ADR 0048, and ADR 0042's two-place enforcement).
 pub(crate) fn submit_to_pb(
     history_id: [u8; 16],
-    req: &SubmitJobRequest,
+    req: &SubmitJobsRequest,
     actor: &Actor,
-) -> pb::ForwardSubmitJobRequest {
-    let requests: coppice_core::resource::Resources = req.requests.into();
-    pb::ForwardSubmitJobRequest {
-        actor: Some(actor.into()),
+) -> pb::ForwardSubmitJobsRequest {
+    pb::ForwardSubmitJobsRequest {
         history_id: history_id.to_vec(),
+        jobs: req.jobs.iter().map(job_submission_to_pb).collect(),
+        actor: Some(actor.into()),
+    }
+}
+
+fn job_submission_to_pb(req: &JobSubmission) -> pb::ForwardJobSubmission {
+    let requests: coppice_core::resource::Resources = req.requests.into();
+    pb::ForwardJobSubmission {
         job: Some(req.job.into()),
         image: req.image.clone(),
         command: req.command.clone(),
@@ -834,11 +845,20 @@ pub(crate) fn submit_to_pb(
 /// plausible. Everything the DTO calls *optional* stays optional here — the
 /// leader's validation, not this conversion, decides what is required.
 pub(crate) fn submit_from_pb(
-    req: pb::ForwardSubmitJobRequest,
-) -> Result<(SubmitJobRequest, Actor), ConvertError> {
-    let actor = actor_from_pb(req.actor, "ForwardSubmitJobRequest.actor")?;
+    req: pb::ForwardSubmitJobsRequest,
+) -> Result<(SubmitJobsRequest, Actor), ConvertError> {
+    let actor = actor_from_pb(req.actor, "ForwardSubmitJobsRequest.actor")?;
+    let jobs = req
+        .jobs
+        .into_iter()
+        .map(job_submission_from_pb)
+        .collect::<Result<_, _>>()?;
+    Ok((SubmitJobsRequest { jobs }, actor))
+}
+
+fn job_submission_from_pb(req: pb::ForwardJobSubmission) -> Result<JobSubmission, ConvertError> {
     let requests: coppice_core::resource::Resources =
-        required(req.requests, "ForwardSubmitJobRequest.requests")?.try_into()?;
+        required(req.requests, "ForwardJobSubmission.requests")?.try_into()?;
     let entrypoint = match req.entrypoint {
         // Present-but-empty is not a second spelling of absent: the DTO
         // rejects it and so does `core.v1.Job`'s conversion, so it must
@@ -847,50 +867,133 @@ pub(crate) fn submit_from_pb(
         Some(e) => Some(e.argv),
         None => None,
     };
-    // Absent is the empty map, the same reading `SubmitJobRequest`'s own
+    // Absent is the empty map, the same reading `JobSubmission`'s own
     // `#[serde(default)]` gives it — not a missing-field error, since an
     // empty metadata object is indistinguishable from one that was never
     // set once it has crossed the JSON boundary once already.
+    //
+    // Both maps are decoded *leniently*: an empty key — which the JSON body
+    // can carry, and which the leader's per-job shape check refuses — must
+    // survive the hop as itself, so the leader refuses that one job rather
+    // than the whole forwarded request failing to decode (ADR 0048: a
+    // malformed job is that job's outcome). A repeated key is the one thing a
+    // map-shaped body cannot produce, so it is still a malformed request.
     let metadata = match req.metadata {
-        Some(map) => metadata_from_pb(map.entries, "ForwardSubmitJobRequest.metadata")?,
+        Some(map) => entries_from_pb(
+            map.entries.into_iter().map(|e| (e.key, e.value)),
+            "ForwardJobSubmission.metadata",
+        )?,
         None => coppice_core::metadata::JobMetadata::new(),
     };
     // A plain `repeated`, not a wrapper message like `metadata` above — an
     // empty list is the empty map, with no absent/empty distinction to
     // preserve.
-    let env = env_from_pb(req.env, "ForwardSubmitJobRequest.env")?;
-    Ok((
-        SubmitJobRequest {
-            job: required(req.job, "ForwardSubmitJobRequest.job")?.try_into()?,
-            image: req.image,
-            command: req.command,
-            entrypoint,
-            env,
-            requests: (&requests).into(),
-            priority: PriorityClass(req.priority),
-            max_runtime_seconds: req.max_runtime_seconds,
-            quota_entity: entity_ref_from_pb(
-                &req.quota_entity_ref,
-                "ForwardSubmitJobRequest.quota_entity_ref",
-            )?,
-            metadata,
-            retry: req.retry.map(|r| {
-                let core: coppice_core::job::RetryPolicy = r.into();
-                coppice_api::http::dto::RetryPolicy {
-                    max_retries: core.max_retries,
-                    retry_user_errors: core.retry_user_errors,
-                }
+    let env = entries_from_pb(
+        req.env.into_iter().map(|v| (v.name, v.value)),
+        "ForwardJobSubmission.env",
+    )?;
+    Ok(JobSubmission {
+        job: required(req.job, "ForwardJobSubmission.job")?.try_into()?,
+        image: req.image,
+        command: req.command,
+        entrypoint,
+        env,
+        requests: (&requests).into(),
+        priority: PriorityClass(req.priority),
+        max_runtime_seconds: req.max_runtime_seconds,
+        quota_entity: entity_ref_from_pb(
+            &req.quota_entity_ref,
+            "ForwardJobSubmission.quota_entity_ref",
+        )?,
+        metadata,
+        retry: req.retry.map(|r| {
+            let core: coppice_core::job::RetryPolicy = r.into();
+            coppice_api::http::dto::RetryPolicy {
+                max_retries: core.max_retries,
+                retry_user_errors: core.retry_user_errors,
+            }
+        }),
+        preemption: req
+            .preemption
+            .map(|p| coppice_api::http::dto::PreemptionRequest {
+                preemptible: p.preemptible,
+                notice_seconds: p.notice_seconds,
+                notice_signal: p.notice_signal,
             }),
-            preemption: req
-                .preemption
-                .map(|p| coppice_api::http::dto::PreemptionRequest {
-                    preemptible: p.preemptible,
-                    notice_seconds: p.notice_seconds,
-                    notice_signal: p.notice_signal,
-                }),
-        },
-        actor,
-    ))
+    })
+}
+
+/// A forwarded job's metadata or environment entries as the map the DTO
+/// holds, keys unvalidated — the leader's shape check judges them per job.
+/// Only a repeated key, which no map-shaped request can produce, is refused.
+fn entries_from_pb(
+    entries: impl Iterator<Item = (String, String)>,
+    field: &'static str,
+) -> Result<std::collections::BTreeMap<String, String>, ConvertError> {
+    let mut out = std::collections::BTreeMap::new();
+    for (key, value) in entries {
+        if out.insert(key, value).is_some() {
+            return Err(ConvertError::DuplicateEntry(field));
+        }
+    }
+    Ok(out)
+}
+
+/// A submission's per-job outcomes, as the leader puts them on the wire
+/// (ADR 0048).
+pub(crate) fn job_outcomes_to_pb(outcomes: Vec<JobOutcome>) -> Vec<pb::ForwardJobOutcome> {
+    use pb::forward_job_outcome::Status;
+    outcomes
+        .into_iter()
+        .map(|outcome| pb::ForwardJobOutcome {
+            job: Some(outcome.job.into()),
+            status: match outcome.status {
+                JobStatus::Submitted => Status::Submitted,
+                JobStatus::AlreadySubmitted => Status::AlreadySubmitted,
+                JobStatus::Refused => Status::Refused,
+                JobStatus::Unknown => Status::Unknown,
+            } as i32,
+            code: outcome.code,
+            message: outcome.message,
+        })
+        .collect()
+}
+
+/// The per-job outcomes back as this replica's DTO.
+///
+/// An outcome with no job id or a status this build does not know is a peer
+/// speaking a schema this one does not understand, so the whole answer is
+/// reported as unresolved rather than as outcomes this replica cannot vouch
+/// for.
+fn job_outcomes_from_pb(outcomes: Vec<pb::ForwardJobOutcome>) -> Result<Vec<JobOutcome>, ApiError> {
+    use pb::forward_job_outcome::Status;
+    let malformed = || {
+        ApiError::Unavailable(
+            "the leader answered the forwarded submission with a malformed job outcome".to_string(),
+        )
+    };
+    outcomes
+        .into_iter()
+        .map(|outcome| {
+            let job = outcome
+                .job
+                .and_then(|job| job.try_into().ok())
+                .ok_or_else(malformed)?;
+            let status = match Status::try_from(outcome.status) {
+                Ok(Status::Submitted) => JobStatus::Submitted,
+                Ok(Status::AlreadySubmitted) => JobStatus::AlreadySubmitted,
+                Ok(Status::Refused) => JobStatus::Refused,
+                Ok(Status::Unknown) => JobStatus::Unknown,
+                Ok(Status::Unspecified) | Err(_) => return Err(malformed()),
+            };
+            Ok(JobOutcome {
+                job,
+                status,
+                code: outcome.code,
+                message: outcome.message,
+            })
+        })
+        .collect()
 }
 
 /// A quota-entity reference off the wire (ADR 0045): the client's string,
@@ -1123,8 +1226,23 @@ mod tests {
         }
     }
 
-    fn submit_request() -> SubmitJobRequest {
-        SubmitJobRequest {
+    /// A two-job submission: the fully populated job, then a minimal one.
+    fn submit_request() -> SubmitJobsRequest {
+        let mut minimal = job_submission();
+        minimal.job = JobId::new();
+        minimal.entrypoint = None;
+        minimal.max_runtime_seconds = None;
+        minimal.retry = None;
+        minimal.metadata = Default::default();
+        minimal.env = Default::default();
+        minimal.preemption = None;
+        SubmitJobsRequest {
+            jobs: vec![job_submission(), minimal],
+        }
+    }
+
+    fn job_submission() -> JobSubmission {
+        JobSubmission {
             job: JobId::new(),
             image: "busybox:latest".to_string(),
             command: vec!["sh".to_string(), "-c".to_string(), "true".to_string()],
@@ -1171,23 +1289,25 @@ mod tests {
         // against it, so a principal or a group lost on the hop is a
         // different authorization decision, silently.
         assert_eq!(round_tripped_actor, actor());
-        assert_eq!(round_tripped.job, original.job);
-        assert_eq!(round_tripped.image, original.image);
-        assert_eq!(round_tripped.command, original.command);
-        assert_eq!(round_tripped.entrypoint, original.entrypoint);
-        assert_eq!(round_tripped.requests, original.requests);
-        assert_eq!(round_tripped.priority, original.priority);
-        assert_eq!(
-            round_tripped.max_runtime_seconds,
-            original.max_runtime_seconds
-        );
-        assert_eq!(round_tripped.quota_entity, original.quota_entity);
-        assert_eq!(round_tripped.metadata, original.metadata);
-        assert_eq!(round_tripped.env, original.env);
-        // Raw, so the leader judges the notice and the signal name exactly
-        // as the client wrote them (ADR 0044 §1).
-        assert_eq!(round_tripped.preemption, original.preemption);
-        let retry = round_tripped.retry.expect("retry policy survives");
+        // Every job, in order (ADR 0048).
+        assert_eq!(round_tripped.jobs.len(), original.jobs.len());
+        for (back, sent) in round_tripped.jobs.iter().zip(&original.jobs) {
+            assert_eq!(back.job, sent.job);
+            assert_eq!(back.image, sent.image);
+            assert_eq!(back.command, sent.command);
+            assert_eq!(back.entrypoint, sent.entrypoint);
+            assert_eq!(back.requests, sent.requests);
+            assert_eq!(back.priority, sent.priority);
+            assert_eq!(back.max_runtime_seconds, sent.max_runtime_seconds);
+            assert_eq!(back.quota_entity, sent.quota_entity);
+            assert_eq!(back.metadata, sent.metadata);
+            assert_eq!(back.env, sent.env);
+            // Raw, so the leader judges the notice and the signal name
+            // exactly as the client wrote them (ADR 0044 §1).
+            assert_eq!(back.preemption, sent.preemption);
+            assert_eq!(back.retry.is_some(), sent.retry.is_some());
+        }
+        let retry = round_tripped.jobs[0].retry.expect("retry policy survives");
         assert_eq!(retry.max_retries, 2);
         assert!(retry.retry_user_errors);
     }
@@ -1199,15 +1319,15 @@ mod tests {
         // second is refused by the *leader's* validation, so it has to get
         // there recognizable.
         let mut req = submit_request();
-        req.entrypoint = None;
+        req.jobs[0].entrypoint = None;
         let (absent, _) =
             submit_from_pb(submit_to_pb(HISTORY, &req, &actor())).expect("absent entrypoint");
-        assert_eq!(absent.entrypoint, None);
+        assert_eq!(absent.jobs[0].entrypoint, None);
 
-        req.entrypoint = Some(Vec::new());
+        req.jobs[0].entrypoint = Some(Vec::new());
         let (empty, _) =
             submit_from_pb(submit_to_pb(HISTORY, &req, &actor())).expect("empty entrypoint");
-        assert_eq!(empty.entrypoint, Some(Vec::new()));
+        assert_eq!(empty.jobs[0].entrypoint, Some(Vec::new()));
     }
 
     /// An operator certificate and the open posture are flags on the actor,
@@ -1394,7 +1514,7 @@ mod tests {
     #[test]
     fn a_missing_required_field_is_a_malformed_request_not_a_default() {
         let mut wire = submit_to_pb(HISTORY, &submit_request(), &actor());
-        wire.requests = None;
+        wire.jobs[1].requests = None;
         assert!(submit_from_pb(wire).is_err());
 
         // An entity reference that is neither an id nor a well-formed path —
@@ -1402,7 +1522,7 @@ mod tests {
         // is refused, never read as some entity.
         for raw in ["", "acme//eng", "/acme"] {
             let mut wire = submit_to_pb(HISTORY, &submit_request(), &actor());
-            wire.quota_entity_ref = raw.to_string();
+            wire.jobs[1].quota_entity_ref = raw.to_string();
             assert!(submit_from_pb(wire).is_err(), "{raw:?}");
         }
     }
@@ -1466,6 +1586,63 @@ mod tests {
         // No outcome at all is not a decision, and must not be reported as
         // one.
         assert!(matches!(applied_index(None), Err(ApiError::Unavailable(_))));
+    }
+
+    /// A job the leader will refuse on shape — an empty metadata key or
+    /// environment name, which the JSON body can carry — still crosses the
+    /// hop as itself, so the leader refuses that one job instead of the
+    /// whole forwarded request failing to decode (ADR 0048).
+    #[test]
+    fn a_job_with_an_empty_map_key_survives_the_hop_for_the_leader_to_refuse() {
+        let mut req = submit_request();
+        req.jobs[0].env.insert(String::new(), "x".to_string());
+        req.jobs[1].metadata.insert(String::new(), "y".to_string());
+        let (back, _) =
+            submit_from_pb(submit_to_pb(HISTORY, &req, &actor())).expect("still decodes");
+        assert_eq!(back.jobs[0].env, req.jobs[0].env);
+        assert_eq!(back.jobs[1].metadata, req.jobs[1].metadata);
+
+        // A repeated key is the one thing a map-shaped body cannot produce,
+        // so it is still a malformed request.
+        let mut wire = submit_to_pb(HISTORY, &submit_request(), &actor());
+        let var = wire.jobs[0].env[0].clone();
+        wire.jobs[0].env.push(var);
+        assert!(submit_from_pb(wire).is_err());
+    }
+
+    /// A submission's per-job outcomes cross the hop intact (ADR 0048):
+    /// every id, status, code and reason, in order, so the follower answers
+    /// with exactly what the leader decided.
+    #[test]
+    fn job_outcomes_survive_the_hop() {
+        let (a, b, c, d) = (JobId::new(), JobId::new(), JobId::new(), JobId::new());
+        let sent = vec![
+            JobOutcome::submitted(a),
+            JobOutcome::already_submitted(b),
+            JobOutcome::refused(
+                c,
+                coppice_api::ItemFault::Rejected(RejectionKind::UnknownQuotaEntity),
+                "quota entity acme/nope not found",
+            ),
+            JobOutcome::unknown(d, "leader lost"),
+        ];
+        let back = job_outcomes_from_pb(job_outcomes_to_pb(sent.clone())).expect("well formed");
+        assert_eq!(back, sent);
+
+        // An outcome the peer sent without its job id, or with a status this
+        // build does not know, is not an answer this replica can vouch for.
+        let mut missing_id = job_outcomes_to_pb(sent.clone());
+        missing_id[1].job = None;
+        assert!(matches!(
+            job_outcomes_from_pb(missing_id),
+            Err(ApiError::Unavailable(_))
+        ));
+        let mut unknown_status = job_outcomes_to_pb(sent);
+        unknown_status[0].status = 99;
+        assert!(matches!(
+            job_outcomes_from_pb(unknown_status),
+            Err(ApiError::Unavailable(_))
+        ));
     }
 
     /// The ADR 0040 mark survives the hop in both directions and in both of

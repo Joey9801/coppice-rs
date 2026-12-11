@@ -2,8 +2,8 @@
 
 > **Amended by [ADR 0048](0048-batched-job-submission.md).**
 > `ForwardSubmitJob` is replaced by `ForwardSubmitJobs`, which carries the
-> whole list of jobs under the same single-hop, DTO-shaped rules. The text
-> below is as accepted.
+> whole list of jobs under the same single-hop, DTO-shaped rules and returns
+> the leader's per-job outcomes. The text below is as accepted.
 
 - **Status:** Accepted
 - **Date:** 2026-08-26

@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::entity_ref::QuotaEntityRef;
 use crate::env::JobEnv;
+use crate::error::{Error, ErrorCode};
 use crate::id::{AllocationId, AttemptId, JobId, NodeId, QuotaEntityId};
 use crate::metadata::{JobMetadata, MetadataError};
 use crate::pagination::{JobCursor, TimelineCursor};
@@ -565,19 +566,19 @@ pub struct GetJobTimelineResponse {
 // Writes
 // ---------------------------------------------------------------------------
 
-/// `POST /api/v1/jobs`.
+/// One job of a submission (`POST /api/v1/jobs`).
 ///
-/// The client-minted `job` id is the submission's idempotency identity:
-/// retrying after a timeout, connection loss, or leader change re-sends the
-/// identical request, and a repeat whose first attempt already committed
-/// resolves to the same job — success with the original [`JobId`], never a
-/// second job. Reusing an id with a *different* payload is rejected.
+/// The client-minted `job` id is the job's idempotency identity: retrying
+/// after a timeout, connection loss, or leader change re-sends the identical
+/// job, and a repeat whose first attempt already committed resolves to the
+/// same job — success with the original [`JobId`], never a second job.
+/// Reusing an id with a *different* payload is rejected.
 ///
 /// `#[non_exhaustive]` blocks a struct literal; build one with
-/// [`SubmitJobRequest::new`] and the `with_*` builder methods.
+/// [`JobSubmission::new`] and the `with_*` builder methods.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
-pub struct SubmitJobRequest {
+pub struct JobSubmission {
     /// Client-minted job identity — required. Mint a fresh id per logical
     /// submission; reuse it verbatim on every retry.
     pub job: JobId,
@@ -670,7 +671,7 @@ impl PreemptionRequest {
     }
 }
 
-impl SubmitJobRequest {
+impl JobSubmission {
     /// A minimal request: no entrypoint override, priority 0, unbounded
     /// runtime, default retry policy, empty metadata, empty environment.
     pub fn new(
@@ -679,8 +680,8 @@ impl SubmitJobRequest {
         command: impl IntoIterator<Item = impl Into<String>>,
         requests: Resources,
         quota_entity: impl Into<QuotaEntityRef>,
-    ) -> SubmitJobRequest {
-        SubmitJobRequest {
+    ) -> JobSubmission {
+        JobSubmission {
             job,
             image: image.into(),
             command: command.into_iter().map(Into::into).collect(),
@@ -700,43 +701,43 @@ impl SubmitJobRequest {
     pub fn with_entrypoint(
         mut self,
         entrypoint: impl IntoIterator<Item = impl Into<String>>,
-    ) -> SubmitJobRequest {
+    ) -> JobSubmission {
         self.entrypoint = Some(entrypoint.into_iter().map(Into::into).collect());
         self
     }
 
     /// Set the scheduling priority.
-    pub fn with_priority(mut self, priority: impl Into<PriorityClass>) -> SubmitJobRequest {
+    pub fn with_priority(mut self, priority: impl Into<PriorityClass>) -> JobSubmission {
         self.priority = priority.into();
         self
     }
 
     /// Bound the runtime, and the upfront charge window with it.
-    pub fn with_max_runtime(mut self, max_runtime: Duration) -> SubmitJobRequest {
+    pub fn with_max_runtime(mut self, max_runtime: Duration) -> JobSubmission {
         self.max_runtime = Some(max_runtime);
         self
     }
 
     /// Set a non-default retry policy.
-    pub fn with_retry(mut self, retry: RetryPolicy) -> SubmitJobRequest {
+    pub fn with_retry(mut self, retry: RetryPolicy) -> JobSubmission {
         self.retry = Some(retry);
         self
     }
 
     /// Set the initial metadata map.
-    pub fn with_metadata(mut self, metadata: JobMetadata) -> SubmitJobRequest {
+    pub fn with_metadata(mut self, metadata: JobMetadata) -> JobSubmission {
         self.metadata = metadata;
         self
     }
 
     /// Set the container's environment overlay.
-    pub fn with_env(mut self, env: JobEnv) -> SubmitJobRequest {
+    pub fn with_env(mut self, env: JobEnv) -> JobSubmission {
         self.env = env;
         self
     }
 
     /// Set the `[preemption]` table.
-    pub fn with_preemption(mut self, preemption: PreemptionRequest) -> SubmitJobRequest {
+    pub fn with_preemption(mut self, preemption: PreemptionRequest) -> JobSubmission {
         self.preemption = Some(preemption);
         self
     }
@@ -765,18 +766,225 @@ impl SubmitJobRequest {
     }
 }
 
-/// The answer to a submission: the job id, and the log index at which the
-/// submission took effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The most jobs one submission may carry — the server's limit, mirrored so a
+/// request that cannot succeed is refused before it is sent.
+pub const MAX_JOBS_PER_SUBMISSION: usize = 4096;
+
+/// The most bytes a submission's JSON body may hold — the server's limit,
+/// mirrored for the same reason.
+pub const MAX_SUBMISSION_BODY: usize = 16 * 1024 * 1024;
+
+/// `POST /api/v1/jobs`: one submission of up to [`MAX_JOBS_PER_SUBMISSION`]
+/// jobs.
+///
+/// **Not atomic.** The cluster judges each job on its own: a refused job is an
+/// outcome in the answer ([`SubmitJobsResponse::refused`]), not an error, and
+/// does not stop its neighbours from being submitted. Each job's id is its own
+/// idempotency identity, so resending a whole submission is always safe —
+/// jobs that already committed come back `already_submitted`, and refused ones
+/// are refused again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
-pub struct SubmitJobResponse {
-    /// Echo of the client-minted id from the request.
+pub struct SubmitJobsRequest {
+    /// The jobs, in order: non-empty, at most [`MAX_JOBS_PER_SUBMISSION`], no
+    /// id twice.
+    pub jobs: Vec<JobSubmission>,
+}
+
+impl SubmitJobsRequest {
+    /// A submission of `jobs`, in order.
+    pub fn new(jobs: impl IntoIterator<Item = JobSubmission>) -> SubmitJobsRequest {
+        SubmitJobsRequest {
+            jobs: jobs.into_iter().collect(),
+        }
+    }
+
+    /// Check the whole-request rules the server enforces before spending a
+    /// round trip on a request that cannot succeed: at least one job, and at
+    /// most [`MAX_JOBS_PER_SUBMISSION`]. The body-size limit is checked by
+    /// [`Client::submit_jobs`](crate::Client::submit_jobs) on the encoded
+    /// body, and [`submission_chunks`](crate::submission_chunks) splits by it.
+    ///
+    /// Problems with one job — a malformed spec, an id repeated in the list —
+    /// are deliberately *not* errors here: the server judges each job on its
+    /// own (ADR 0048), refusing only the bad one, and a local check that failed
+    /// the whole request would refuse jobs the server would accept. Call
+    /// [`JobSubmission::validate`] on a job to check it ahead of time.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.jobs.is_empty() {
+            return Err("a submission must carry at least one job".to_string());
+        }
+        if self.jobs.len() > MAX_JOBS_PER_SUBMISSION {
+            return Err(format!(
+                "a submission carries {} jobs, more than the {MAX_JOBS_PER_SUBMISSION} allowed",
+                self.jobs.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The status of one job of a submission.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+#[non_exhaustive]
+pub enum JobStatus {
+    /// Newly submitted and queued.
+    Submitted,
+    /// An identical earlier submission of this id already committed; nothing
+    /// changed.
+    AlreadySubmitted,
+    /// Refused; nothing changed for this job. Resending it unchanged is
+    /// refused again.
+    Refused,
+    /// The submission stopped before this job's outcome was known (a leader
+    /// change or a timeout partway through). It may or may not have
+    /// committed; resend it.
+    Unknown,
+    /// A status this client does not know — a newer server's vocabulary, kept
+    /// verbatim. Treat it as not submitted. See [`super`] for why this carries
+    /// the spelling.
+    #[serde(untagged)]
+    #[strum(default)]
+    Other(String),
+}
+
+/// What became of one job of a submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct JobOutcome {
+    /// The job's client-minted id, echoed.
     pub job: JobId,
-    /// Raft log index at which this request took effect. Pair it with
-    /// `?min_index=` on a subsequent read for read-your-writes. On an
-    /// idempotent repeat this is the repeat's own index — `>=` the
-    /// original, so still a valid cursor.
+    /// What happened to it.
+    pub status: JobStatus,
+    /// For `refused` and `unknown` only: the code a whole request refused for
+    /// the same reason would carry (`INVALID_ARGUMENT`, `PERMISSION_DENIED`,
+    /// `REJECTED`; `UNAVAILABLE` for `unknown`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_code"
+    )]
+    pub code: Option<ErrorCode>,
+    /// For `refused` and `unknown` only: why, for a human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// `Option<ErrorCode>` as the code's wire spelling. `ErrorCode` has no serde
+/// impl of its own; its `FromStr` never fails, so decoding cannot either.
+mod optional_code {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::error::ErrorCode;
+
+    pub fn serialize<S: Serializer>(
+        code: &Option<ErrorCode>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match code {
+            Some(code) => serializer.serialize_some(&code.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<ErrorCode>, D::Error> {
+        Ok(Option::<String>::deserialize(deserializer)?
+            .map(|s| s.parse().expect("ErrorCode::from_str never fails")))
+    }
+}
+
+impl JobOutcome {
+    /// Whether the job is now submitted, newly or by an earlier identical
+    /// submission.
+    pub fn is_submitted(&self) -> bool {
+        matches!(
+            self.status,
+            JobStatus::Submitted | JobStatus::AlreadySubmitted
+        )
+    }
+
+    /// Whether the job was refused.
+    pub fn is_refused(&self) -> bool {
+        self.status == JobStatus::Refused
+    }
+
+    /// Whether the job's outcome is unknown and it should be resent.
+    pub fn is_unknown(&self) -> bool {
+        self.status == JobStatus::Unknown
+    }
+}
+
+/// The answer to a submission: one [`JobOutcome`] per job, and the log index
+/// at which the server judged it.
+///
+/// A 200 does not mean every job was submitted — check
+/// [`all_submitted`](Self::all_submitted), or turn any shortfall into an error
+/// with [`ensure_all_submitted`](Self::ensure_all_submitted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SubmitJobsResponse {
+    /// Raft log index at which the server judged this submission. Pair it
+    /// with `?min_index=` on a subsequent read for read-your-writes. For an
+    /// idempotent repeat it is still `>=` the original commit, so still a
+    /// valid cursor.
     pub log_index: u64,
+    /// One outcome per submitted job, in request order.
+    pub jobs: Vec<JobOutcome>,
+}
+
+impl SubmitJobsResponse {
+    /// The jobs the server refused. Resending them unchanged is refused again.
+    pub fn refused(&self) -> impl Iterator<Item = &JobOutcome> {
+        self.jobs.iter().filter(|o| o.is_refused())
+    }
+
+    /// The jobs whose outcome is unknown — the server stopped partway. Each
+    /// may or may not have committed; resending is safe.
+    pub fn unknown(&self) -> impl Iterator<Item = &JobOutcome> {
+        self.jobs.iter().filter(|o| o.is_unknown())
+    }
+
+    /// Every job's id, in request order, whatever its outcome.
+    pub fn ids(&self) -> impl Iterator<Item = JobId> + '_ {
+        self.jobs.iter().map(|o| o.job)
+    }
+
+    /// Whether every job is submitted (newly, or already).
+    pub fn all_submitted(&self) -> bool {
+        self.jobs.iter().all(JobOutcome::is_submitted)
+    }
+
+    /// Succeed only if [`all_submitted`](Self::all_submitted); otherwise an
+    /// [`Error::SubmissionIncomplete`] counting the refused and unresolved
+    /// jobs. Inspect the response first if the per-job detail matters.
+    pub fn ensure_all_submitted(self) -> Result<SubmitJobsResponse, Error> {
+        if self.all_submitted() {
+            return Ok(self);
+        }
+        let refused = self.refused().count();
+        let submitted = self.jobs.iter().filter(|o| o.is_submitted()).count();
+        Err(Error::SubmissionIncomplete {
+            total: self.jobs.len(),
+            refused,
+            unresolved: self.jobs.len() - submitted - refused,
+        })
+    }
 }
 
 /// `POST /api/v1/jobs/{job}/abort` — commits a desired-state transition; it
@@ -1157,7 +1365,7 @@ mod tests {
 
     #[test]
     fn submit_job_request_serializes_optionals_as_explicit_null() {
-        let request = SubmitJobRequest::new(
+        let request = JobSubmission::new(
             job(3),
             "ubuntu",
             ["echo", "hi"],
@@ -1182,7 +1390,7 @@ mod tests {
                 "preemption": null,
             })
         );
-        let back: SubmitJobRequest = serde_json::from_value(json).unwrap();
+        let back: JobSubmission = serde_json::from_value(json).unwrap();
         assert_eq!(back, request);
         assert!(request.validate().is_ok());
     }
@@ -1191,7 +1399,7 @@ mod tests {
     #[test]
     fn submit_job_request_accepts_a_path_entity_ref() {
         let path: crate::entity_ref::QuotaEntityPath = "acme/eng".parse().unwrap();
-        let request = SubmitJobRequest::new(
+        let request = JobSubmission::new(
             job(20),
             "ubuntu",
             ["echo", "hi"],
@@ -1208,13 +1416,12 @@ mod tests {
 
     #[test]
     fn submit_job_request_builders_set_the_optional_fields() {
-        let request =
-            SubmitJobRequest::new(job(5), "ubuntu", ["run"], Resources::default(), quota(6))
-                .with_entrypoint(["/bin/sh"])
-                .with_priority(2)
-                .with_max_runtime(Duration::from_secs(60))
-                .with_retry(RetryPolicy::new(3))
-                .with_metadata(JobMetadata::from_iter([("name", "nightly")]));
+        let request = JobSubmission::new(job(5), "ubuntu", ["run"], Resources::default(), quota(6))
+            .with_entrypoint(["/bin/sh"])
+            .with_priority(2)
+            .with_max_runtime(Duration::from_secs(60))
+            .with_retry(RetryPolicy::new(3))
+            .with_metadata(JobMetadata::from_iter([("name", "nightly")]));
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["entrypoint"], serde_json::json!(["/bin/sh"]));
         assert_eq!(json["priority"], serde_json::json!(2));
@@ -1228,7 +1435,7 @@ mod tests {
 
     #[test]
     fn submit_job_request_validate_rejects_empty_command() {
-        let request = SubmitJobRequest::new(
+        let request = JobSubmission::new(
             job(7),
             "ubuntu",
             Vec::<String>::new(),
@@ -1244,7 +1451,7 @@ mod tests {
     #[test]
     fn submit_job_request_validate_rejects_a_non_positive_max_runtime() {
         let request =
-            SubmitJobRequest::new(job(9), "ubuntu", ["run"], Resources::default(), quota(10))
+            JobSubmission::new(job(9), "ubuntu", ["run"], Resources::default(), quota(10))
                 .with_max_runtime(Duration::ZERO);
         assert_eq!(
             request.validate(),
@@ -1507,7 +1714,7 @@ mod tests {
 
     #[test]
     fn a_submit_request_carries_the_preemption_table_or_null() {
-        let request = SubmitJobRequest::new(
+        let request = JobSubmission::new(
             JobId::new(),
             "alpine",
             ["true"],
@@ -1555,5 +1762,130 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(view.kind, TrueUpKind::Unknown("clawback".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod submit_tests {
+    use super::*;
+
+    fn id(n: u128) -> JobId {
+        format!("job-00000000-0000-0000-0000-{n:012}")
+            .parse()
+            .unwrap()
+    }
+
+    fn outcomes(json: serde_json::Value) -> SubmitJobsResponse {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn a_response_decodes_all_four_statuses_and_a_future_one() {
+        let r = outcomes(serde_json::json!({
+            "log_index": 9,
+            "jobs": [
+                { "job": id(1), "status": "submitted" },
+                { "job": id(2), "status": "already_submitted" },
+                { "job": id(3), "status": "refused", "code": "REJECTED", "message": "no" },
+                { "job": id(4), "status": "unknown", "code": "UNAVAILABLE", "message": "lost" },
+                { "job": id(5), "status": "deferred", "code": "SOMETHING_NEW" },
+            ],
+        }));
+        assert_eq!(r.log_index, 9);
+        let statuses: Vec<_> = r.jobs.iter().map(|o| o.status.clone()).collect();
+        assert_eq!(
+            statuses,
+            vec![
+                JobStatus::Submitted,
+                JobStatus::AlreadySubmitted,
+                JobStatus::Refused,
+                JobStatus::Unknown,
+                JobStatus::Other("deferred".to_string()),
+            ]
+        );
+        assert_eq!(r.jobs[2].code, Some(ErrorCode::Rejected));
+        assert_eq!(r.jobs[2].message.as_deref(), Some("no"));
+        assert_eq!(r.jobs[3].code, Some(ErrorCode::Unavailable));
+        assert_eq!(
+            r.jobs[4].code,
+            Some(ErrorCode::Other("SOMETHING_NEW".to_string()))
+        );
+        assert_eq!(r.jobs[0].code, None);
+        // Round trip keeps the wire spelling.
+        let back: SubmitJobsResponse =
+            serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+    }
+
+    #[test]
+    fn helpers_partition_the_outcomes() {
+        let r = outcomes(serde_json::json!({
+            "log_index": 1,
+            "jobs": [
+                { "job": id(1), "status": "submitted" },
+                { "job": id(2), "status": "refused", "code": "INVALID_ARGUMENT", "message": "x" },
+                { "job": id(3), "status": "unknown", "code": "UNAVAILABLE", "message": "y" },
+                { "job": id(4), "status": "already_submitted" },
+            ],
+        }));
+        assert!(!r.all_submitted());
+        assert_eq!(r.refused().map(|o| o.job).collect::<Vec<_>>(), [id(2)]);
+        assert_eq!(r.unknown().map(|o| o.job).collect::<Vec<_>>(), [id(3)]);
+        assert_eq!(r.ids().collect::<Vec<_>>(), [id(1), id(2), id(3), id(4)]);
+        match r.ensure_all_submitted() {
+            Err(Error::SubmissionIncomplete {
+                total,
+                refused,
+                unresolved,
+            }) => assert_eq!((total, refused, unresolved), (4, 1, 1)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ensure_all_submitted_passes_a_clean_response_through() {
+        let r = outcomes(serde_json::json!({
+            "log_index": 1,
+            "jobs": [
+                { "job": id(1), "status": "submitted" },
+                { "job": id(2), "status": "already_submitted" },
+            ],
+        }));
+        assert!(r.all_submitted());
+        assert_eq!(r.clone().ensure_all_submitted().unwrap(), r);
+    }
+
+    #[test]
+    fn the_limits_mirror_the_server() {
+        assert_eq!(MAX_JOBS_PER_SUBMISSION, 4096);
+        assert_eq!(MAX_SUBMISSION_BODY, 16 * 1024 * 1024);
+    }
+
+    /// Per-job problems are the server's to judge per job (ADR 0048):
+    /// local validation fails only what is wrong with the request as a whole,
+    /// so it never refuses jobs the server would accept.
+    #[test]
+    fn only_whole_request_problems_fail_local_validation() {
+        let j = JobSubmission::new(
+            id(1),
+            "a",
+            ["x"],
+            Resources::default(),
+            QuotaEntityId::new(),
+        );
+        let malformed = JobSubmission::new(
+            id(2),
+            "a",
+            Vec::<String>::new(),
+            Resources::default(),
+            QuotaEntityId::new(),
+        );
+        assert!(malformed.validate().is_err(), "still checkable per job");
+        assert!(SubmitJobsRequest::new([j.clone(), j.clone(), malformed])
+            .validate()
+            .is_ok());
+        assert!(SubmitJobsRequest::new(Vec::new()).validate().is_err());
+        let too_many = (0..=MAX_JOBS_PER_SUBMISSION).map(|_| j.clone());
+        assert!(SubmitJobsRequest::new(too_many).validate().is_err());
     }
 }

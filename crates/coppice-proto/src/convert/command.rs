@@ -16,7 +16,6 @@ use coppice_core::quota::{
 use coppice_core::resource::Resources;
 use coppice_core::time::Duration;
 use coppice_state::authz::{Actor, Binding, Role, Subject};
-use coppice_state::command::JobMetadataUpdate;
 use coppice_state::command::{
     AbortJob, AllocationSpec, BindMachineIdentity, BumpClusterVersion, Command, CommitPlacements,
     ConfigureQuotaEntity, ConfirmKeyPossession, ConfirmStagedKeyPossession, DeclareNodeLost,
@@ -25,9 +24,10 @@ use coppice_state::command::{
     RecordAttemptExited, RecordAttemptNotified, RecordAttemptOutcome, RecordAttemptStarted,
     RecordCaCertificate, RecordEnrolledIdentity, RecordKeyTransferIntent,
     RecordStagedKeyTransferIntent, RegisterNode, RenewIntervalCharges, RetireMachineBinding,
-    RevokeEnrollToken, RevokeIdentity, SetNodeDrain, SetNodeDraining, SubmitJob,
+    RevokeEnrollToken, RevokeIdentity, SetNodeDrain, SetNodeDraining, SubmitJobs,
     UpdateAuthorization, UpdateJobMetadata, UpdatePolicy,
 };
+use coppice_state::command::{JobMetadataUpdate, JobSubmission};
 use coppice_state::{
     CaCertBundle, EnrollRole, PolicyConfig, RevokedIdentity, DEFAULT_DRAIN_CLEANUP_MARGIN,
     DEFAULT_GROUPS_CLAIM, DEFAULT_PREEMPTION_NOTICE_CAP, DEFAULT_PREEMPTION_NOTICE_FLOOR,
@@ -48,7 +48,7 @@ use crate::pb::core::v1 as pbcore;
 /// writing under.
 pub fn command_to_pb(command: &Command, cluster_version: u32) -> pb::Command {
     let body = match command {
-        Command::SubmitJob(c) => Body::SubmitJob(c.into()),
+        Command::SubmitJobs(c) => Body::SubmitJobs(c.into()),
         Command::AbortJob(c) => Body::AbortJob(c.into()),
         Command::UpdateJobMetadata(c) => Body::UpdateJobMetadata(c.into()),
         Command::CommitPlacements(c) => Body::CommitPlacements(c.into()),
@@ -96,7 +96,7 @@ pub fn command_to_pb(command: &Command, cluster_version: u32) -> pb::Command {
 pub fn command_from_pb(command: pb::Command) -> Result<(u32, Command), ConvertError> {
     let command_version = command.version;
     let body = match req(command.body, "Command.body")? {
-        Body::SubmitJob(c) => Command::SubmitJob(c.try_into()?),
+        Body::SubmitJobs(c) => Command::SubmitJobs(c.try_into()?),
         Body::AbortJob(c) => Command::AbortJob(c.try_into()?),
         Body::UpdateJobMetadata(c) => Command::UpdateJobMetadata(c.try_into()?),
         Body::CommitPlacements(c) => Command::CommitPlacements(c.try_into()?),
@@ -137,26 +137,40 @@ pub fn command_from_pb(command: pb::Command) -> Result<(u32, Command), ConvertEr
 
 // ---- API-proposed ----
 
-impl From<&SubmitJob> for pb::SubmitJob {
-    fn from(c: &SubmitJob) -> Self {
-        pb::SubmitJob {
-            job: Some((&c.job).into()),
-            multiplier_q32_32: c.multiplier.0,
-            actor: c.actor.as_ref().map(Into::into),
+impl From<&SubmitJobs> for pb::SubmitJobs {
+    fn from(c: &SubmitJobs) -> Self {
+        pb::SubmitJobs {
+            jobs: c
+                .jobs
+                .iter()
+                .map(|item| pb::JobSubmission {
+                    job: Some((&item.job).into()),
+                    multiplier_q32_32: item.multiplier.0,
+                })
+                .collect(),
             submitted_at_us: c.submitted_at.as_micros(),
+            actor: c.actor.as_ref().map(Into::into),
         }
     }
 }
 
-impl TryFrom<pb::SubmitJob> for SubmitJob {
+impl TryFrom<pb::SubmitJobs> for SubmitJobs {
     type Error = ConvertError;
 
-    fn try_from(c: pb::SubmitJob) -> Result<Self, ConvertError> {
-        Ok(SubmitJob {
-            job: req(c.job, "SubmitJob.job")?.try_into()?,
-            multiplier: PriorityMultiplier(c.multiplier_q32_32),
+    fn try_from(c: pb::SubmitJobs) -> Result<Self, ConvertError> {
+        Ok(SubmitJobs {
+            jobs: c
+                .jobs
+                .into_iter()
+                .map(|item| {
+                    Ok(JobSubmission {
+                        job: req(item.job, "JobSubmission.job")?.try_into()?,
+                        multiplier: PriorityMultiplier(item.multiplier_q32_32),
+                    })
+                })
+                .collect::<Result<_, ConvertError>>()?,
             actor: c.actor.map(Into::into),
-            submitted_at: timestamp(c.submitted_at_us, "SubmitJob.submitted_at_us")?,
+            submitted_at: timestamp(c.submitted_at_us, "SubmitJobs.submitted_at_us")?,
         })
     }
 }

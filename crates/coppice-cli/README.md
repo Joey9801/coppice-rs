@@ -35,7 +35,7 @@ Client verbs against a running cluster's public API
 the same JSON-over-HTTP surface the web UI is built on:
 
 ```
-coppice job --api <URL> submit <spec.toml> [--job <job-id>]
+coppice job --api <URL> submit <spec.toml>... [--job <job-id>]...
 coppice job --api <URL> status <job>
 coppice job --api <URL> logs <job> [--stream stdout|stderr] [--attempt <id>] [--order asc|desc] [--follow]
 coppice job --api <URL> abort <job> [--reason <text>]
@@ -49,10 +49,17 @@ flag can simply be omitted. Both a bare base URL and one ending in `/api/v1` are
 accepted — the `coppice dev` banner prints the latter, so you can paste it
 verbatim.
 
-- **submit** loads and validates the spec, mints a job id (or reuses `--job` for
-  an idempotent resubmission — the client-minted id is the idempotency key,
-  [ADR 0026](../../docs/decisions/0026-client-minted-job-ids-idempotent-submission.md)), POSTs it, and
-  prints the id and the apply log index.
+- **submit** loads the specs, one job per file, mints a job id for each (or
+  takes one `--job` per file, in order, for an idempotent resubmission — the
+  client-minted id is the idempotency key,
+  [ADR 0026](../../docs/decisions/0026-client-minted-job-ids-idempotent-submission.md)),
+  submits them, and prints each file's outcome with its id and the apply log
+  index. Each file is judged on its own
+  ([ADR 0048](../../docs/decisions/0048-batched-job-submission.md)); the command
+  exits non-zero if any was refused or its outcome is unknown, and in the
+  latter case prints the exact re-run line, ids included. Re-running *without*
+  those ids would mint new ones and submit any job that already committed
+  twice.
 - **status** renders the job's current phase, spec, requests, timings, and its
   attempts.
 - **logs** streams the job's output best-effort
@@ -109,6 +116,10 @@ Coppice dev is ready
 # In another shell (the spec above, saved as hello.toml):
 $ coppice job submit hello.toml
 submitted job-… (log index 12)
+
+# Several specs go in one submission; each file is judged on its own, and the
+# command exits non-zero if any is refused:
+$ coppice job submit sweep/*.toml
 
 $ coppice job status job-…
 $ coppice job logs job-… --follow

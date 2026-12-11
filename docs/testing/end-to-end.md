@@ -39,11 +39,15 @@ entity reference (`quota_entity`, the `ListJobs`/subscription filter's
 path (ADR 0045); examples here use the path:
 
 ```
-curl -s -X POST $API/jobs -H 'content-type: application/json' -d '{
+curl -s -X POST $API/jobs -H 'content-type: application/json' -d '{"jobs":[{
   "job":"job-<uuid>","image":"busybox","command":["sleep","600"],
   "requests":{"cpu_millis":2000,"memory_bytes":1073741824,"disk_bytes":0},
-  "quota_entity":"dev"}'
+  "quota_entity":"dev"}]}'
 ```
+
+A submission is a list of jobs, each judged on its own and answered with a
+per-job outcome (ADR 0048); the examples submit one at a time unless a case
+says otherwise.
 
 ## Structure of a case
 
@@ -148,6 +152,18 @@ case pins rather than restating it.
   not implemented yet"}`.
 - **Guards:** stub routes are claimed and honest — a typo'd path 404s
   distinctly instead of hitting the UI fallback.
+
+### E2E-10 — A refused job is its own outcome; the rest are submitted
+
+- **Do:** `POST $API/jobs` with three jobs, the second naming
+  `"quota_entity":"no/such/path"`.
+- **Expect:** `200`, body `{"log_index":n, "jobs":[{"status":"submitted"},
+  {"status":"refused","code":"REJECTED", "message":"…no/such/path…"},
+  {"status":"submitted"}]}` (ids echoed); `GET $API/jobs/<first id>` is `200`.
+  Resending the identical body answers `already_submitted` for the first and
+  third and `refused` again for the second.
+- **Guards:** ADR 0048's per-job outcomes, and that a resend is safe.
+- **State:** mutates (two queued jobs).
 
 ---
 

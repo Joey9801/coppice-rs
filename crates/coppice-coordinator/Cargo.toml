@@ -12,6 +12,8 @@ authors.workspace = true
 [dependencies]
 coppice-core.workspace = true
 coppice-proto.workspace = true
+# Sizing a submission's encoded command before it is proposed (ADR 0048 §4).
+prost.workspace = true
 coppice-net.workspace = true
 coppice-state.workspace = true
 coppice-consensus.workspace = true
