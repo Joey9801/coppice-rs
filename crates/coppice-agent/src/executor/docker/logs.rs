@@ -10,16 +10,18 @@
 //! second is metered by [`AGENT_LOG_RESUME_REPLAYED_CHUNKS_TOTAL`].
 //!
 //! After an exit the drain completes one of two ways (§8.2): the stream EOFs on
-//! its own — immediately, or within [`DIED_EOF_GRACE`] of the confirmed-dead
+//! its own — immediately, or within the [`ExitGrace`] after the confirmed-dead
 //! signal (`died`, fired by `note_container_dead` — never by a mere claim, which
 //! can precede a limit kill) — or the grace runs out first, and the follower
 //! drops the follow stream and runs one `follow=false` [`catch_up`] fetch from
-//! the last forwarded second (some daemons hold a dead container's follow
-//! stream open for 1–2 s past the `die` event, and waiting that out delays
-//! reap). The grace exists because `died` routinely lands a few milliseconds
-//! *before* a prompt daemon's EOF (Podman: 6–12 ms), and the catch-up replays
-//! its boundary second: without it, an uninterrupted collection would store
-//! that second twice on every exit. Either way the
+//! the last forwarded second. The catch-up replays its boundary second, so an
+//! EOF inside the grace is the exactly-once path. The grace scales with host
+//! disk pressure (§9): an exited container waiting on it holds only disk, so
+//! while disk is `Ok` the follower waits a long, configurable grace for even a
+//! slow daemon's close (some hold a dead container's follow stream open for
+//! 1–2 s past the `die` event); under `High` or `Critical` it waits only
+//! [`PRESSURED_EOF_GRACE`], enough for a prompt daemon's EOF, which routinely
+//! lands a few milliseconds *after* `died` (Podman: 6–12 ms). Either way the
 //! follower makes its final flush and signals `drained`, which the session's
 //! `reap` awaits before removing the container. [`catch_up`] is the same
 //! at-least-once drain applied *once* to an already-dead container that reap
@@ -42,6 +44,7 @@ use coppice_core::time::Timestamp;
 
 use super::{api, classify, ContainerIds};
 use crate::executor::ExecutorError;
+use crate::pressure::DiskPressure;
 use crate::telemetry::{FilesystemSink, LogChunk, LogStream, TelemetryHub};
 
 /// Flush the buffer once it reaches this many chunks (docker-executor.md §8.2).
@@ -53,13 +56,55 @@ const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500
 /// reconnecting (docker-executor.md §8.2/§11) — avoids a hot loop against a
 /// flapping daemon; the resync boundary is the real safety net.
 const RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+/// The post-death EOF grace under `High` or `Critical` disk pressure, or once
+/// the agent is shutting down (docker-executor.md §8.2, §9). Sized well above a
+/// prompt daemon's EOF lag (Podman 5.7: 6–12 ms), and short so that an exited
+/// container's disk is reclaimed quickly when disk is scarce. A daemon slower
+/// than this costs a boundary-second replay instead.
+pub(crate) const PRESSURED_EOF_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// How long the follower keeps reading the follow stream after `died` fires,
 /// waiting for the daemon's own EOF, before falling back to the [`catch_up`]
 /// fetch (docker-executor.md §8.2). An EOF inside the window completes the
-/// drain exactly once; the fallback replays the boundary second. Sized well
-/// above a prompt daemon's EOF lag (Podman 5.7: 6–12 ms) and well below the
-/// slow close the fast drain exists to skip (Colima: 1–2 s).
-const DIED_EOF_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+/// drain exactly once; the fallback replays the boundary second.
+///
+/// The window depends on host disk pressure (§9), re-read whenever it changes
+/// so a rise mid-grace shortens the remaining wait: [`Self::ok`] (the
+/// `telemetry.log_eof_grace` setting) while disk is `Ok`, else
+/// [`PRESSURED_EOF_GRACE`]. `expedite` forces the short window too; the
+/// executor sets it when the agent starts shutting down, so a reap waiting on
+/// the drain does not hold the shutdown up.
+#[derive(Debug, Clone)]
+pub(crate) struct ExitGrace {
+    /// The grace while disk pressure is `Ok`.
+    pub(crate) ok: std::time::Duration,
+    /// The shared host disk-pressure signal (§9).
+    pub(crate) pressure: watch::Receiver<DiskPressure>,
+    /// Set once the agent is shutting down.
+    pub(crate) expedite: watch::Receiver<bool>,
+}
+
+impl ExitGrace {
+    /// The grace that applies right now.
+    fn current(&self) -> std::time::Duration {
+        grace_for(self.ok, *self.pressure.borrow(), *self.expedite.borrow())
+    }
+}
+
+/// The post-death EOF grace for a pressure level (docker-executor.md §8.2, §9):
+/// `ok` at `Ok`, [`PRESSURED_EOF_GRACE`] at `High` or `Critical` or when
+/// expedited. Never longer than `ok`, so a short configured grace stays short.
+pub(crate) fn grace_for(
+    ok: std::time::Duration,
+    pressure: DiskPressure,
+    expedite: bool,
+) -> std::time::Duration {
+    if expedite || pressure != DiskPressure::Ok {
+        PRESSURED_EOF_GRACE.min(ok)
+    } else {
+        ok
+    }
+}
 
 /// Floor a µs [`Timestamp`] to the whole second below it (docker-executor.md
 /// §8.2): the logs API's `since` filter only accepts whole seconds, so the
@@ -168,6 +213,7 @@ pub(crate) fn spawn_follower(
     initial_boundary: Option<Timestamp>,
     initial_replay_max: Option<Timestamp>,
     mut died: watch::Receiver<bool>,
+    mut exit_grace: ExitGrace,
     drained_tx: watch::Sender<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -181,6 +227,10 @@ pub(crate) fn spawn_follower(
         // entry was dropped by reap or shutdown): disables the select arm so it
         // cannot spin; the EOF path or the abort still ends the task.
         let mut died_gone = false;
+        // Likewise for the grace inputs: a pressure or expedite sender that
+        // vanished leaves its last value in force and its arm disabled.
+        let mut pressure_gone = false;
+        let mut expedite_gone = false;
         /// How one follow connection ended.
         enum ConnEnd {
             /// EOF: the container stopped and the drain is complete.
@@ -188,7 +238,7 @@ pub(crate) fn spawn_follower(
             /// A stream error: reconnect after re-deriving the boundary.
             Reconnect,
             /// The confirmed-dead signal fired and the stream did not EOF within
-            /// [`DIED_EOF_GRACE`]: switch to the catch-up drain.
+            /// the [`ExitGrace`]: switch to the catch-up drain.
             Died,
         }
         loop {
@@ -239,10 +289,12 @@ pub(crate) fn spawn_follower(
             tokio::pin!(flush);
             let mut flush_armed = false;
             // Armed once `died` fires: the window the daemon's EOF has to land
-            // in before the catch-up fallback ([`DIED_EOF_GRACE`]).
-            let grace = tokio::time::sleep(DIED_EOF_GRACE);
+            // in before the catch-up fallback ([`ExitGrace`]). Measured from
+            // `died_at`, so a pressure change re-aims the same deadline.
+            let grace = tokio::time::sleep(PRESSURED_EOF_GRACE);
             tokio::pin!(grace);
             let mut grace_armed = false;
+            let mut died_at = tokio::time::Instant::now();
 
             let end = loop {
                 tokio::select! {
@@ -300,17 +352,34 @@ pub(crate) fn spawn_follower(
                         }
                     },
                     result = died.wait_for(|dead| *dead), if !died_gone && !grace_armed => match result {
-                        // Death was confirmed: give the daemon's own EOF a short
-                        // grace before switching to the catch-up drain, which
-                        // would replay the boundary second (§8.2).
+                        // Death was confirmed: give the daemon's own EOF the
+                        // pressure-dependent grace before switching to the
+                        // catch-up drain, which would replay the boundary
+                        // second (§8.2, §9).
                         Ok(_) => {
-                            grace.as_mut().reset(tokio::time::Instant::now() + DIED_EOF_GRACE);
+                            died_at = tokio::time::Instant::now();
+                            grace.as_mut().reset(died_at + exit_grace.current());
                             grace_armed = true;
                         }
                         // Sender gone without firing: reap or shutdown dropped
                         // the collector entry. Keep draining to EOF.
                         Err(_) => died_gone = true,
                     },
+                    // Disk pressure or shutdown changed mid-grace: re-aim the
+                    // deadline from `died_at` (a deadline already past fires at
+                    // once), so a rise to `High` cuts the wait short (§9).
+                    result = exit_grace.pressure.changed(), if grace_armed && !pressure_gone => {
+                        match result {
+                            Ok(()) => grace.as_mut().reset(died_at + exit_grace.current()),
+                            Err(_) => pressure_gone = true,
+                        }
+                    }
+                    result = exit_grace.expedite.changed(), if grace_armed && !expedite_gone => {
+                        match result {
+                            Ok(()) => grace.as_mut().reset(died_at + exit_grace.current()),
+                            Err(_) => expedite_gone = true,
+                        }
+                    }
                     _ = flush.as_mut(), if flush_armed => {
                         if !buffer.is_empty() {
                             hub.append_logs(std::mem::take(&mut buffer));
@@ -539,6 +608,42 @@ mod tests {
         Timestamp::from_micros(secs * 1_000_000).expect("in range")
     }
 
+    /// An [`ExitGrace`] of `ok` at `Ok` pressure, with the pressure and expedite
+    /// senders a test can drive. Keep the senders alive for the test's length.
+    fn test_grace(
+        ok: StdDuration,
+    ) -> (ExitGrace, watch::Sender<DiskPressure>, watch::Sender<bool>) {
+        let (pressure_tx, pressure) = watch::channel(DiskPressure::Ok);
+        let (expedite_tx, expedite) = watch::channel(false);
+        (
+            ExitGrace {
+                ok,
+                pressure,
+                expedite,
+            },
+            pressure_tx,
+            expedite_tx,
+        )
+    }
+
+    #[test]
+    fn grace_is_long_only_at_ok_pressure_and_never_above_the_configured_value() {
+        let ok = StdDuration::from_secs(30);
+        assert_eq!(grace_for(ok, DiskPressure::Ok, false), ok);
+        assert_eq!(
+            grace_for(ok, DiskPressure::High, false),
+            PRESSURED_EOF_GRACE
+        );
+        assert_eq!(
+            grace_for(ok, DiskPressure::Critical, false),
+            PRESSURED_EOF_GRACE
+        );
+        assert_eq!(grace_for(ok, DiskPressure::Ok, true), PRESSURED_EOF_GRACE);
+        let short = StdDuration::from_millis(100);
+        assert_eq!(grace_for(short, DiskPressure::Ok, false), short);
+        assert_eq!(grace_for(short, DiskPressure::High, false), short);
+    }
+
     async fn temp_sink(root: std::path::PathBuf) -> FilesystemSink {
         FilesystemSink::new(FilesystemSinkOptions::new(root))
             .await
@@ -739,6 +844,7 @@ mod tests {
         let docker = api::connect(&format!("tcp://127.0.0.1:{port}")).expect("connect");
         let (drained_tx, mut drained_rx) = watch::channel(false);
         let (_died_tx, died_rx) = watch::channel(false);
+        let (exit_grace, _pressure_tx, _expedite_tx) = test_grace(PRESSURED_EOF_GRACE);
         let follower = spawn_follower(
             docker,
             hub.clone(),
@@ -748,6 +854,7 @@ mod tests {
             None,
             None,
             died_rx,
+            exit_grace,
             drained_tx,
         );
 
@@ -972,6 +1079,7 @@ mod tests {
         let docker = api::connect(&format!("tcp://127.0.0.1:{port}")).expect("connect");
         let (drained_tx, mut drained_rx) = watch::channel(false);
         let (died_tx, died_rx) = watch::channel(false);
+        let (exit_grace, _pressure_tx, _expedite_tx) = test_grace(PRESSURED_EOF_GRACE);
         let follower = spawn_follower(
             docker,
             hub.clone(),
@@ -981,6 +1089,7 @@ mod tests {
             None,
             None,
             died_rx,
+            exit_grace,
             drained_tx,
         );
 
@@ -1071,11 +1180,31 @@ mod tests {
 
     /// §8.2 died-path grace: `died` fires a few milliseconds *before* the
     /// daemon's own EOF (what Podman 5.7 does on every exit: 6–12 ms). Inside
-    /// [`DIED_EOF_GRACE`] the follower keeps reading, takes the EOF, and ends
-    /// the drain there — every line stored exactly once, no catch-up fetch, so
-    /// no boundary-second replay.
+    /// the pressured 250 ms grace the follower keeps reading, takes the EOF,
+    /// and ends the drain there — every line stored exactly once, no catch-up
+    /// fetch, so no boundary-second replay.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn eof_inside_the_died_grace_completes_the_drain_without_a_catch_up() {
+        eof_after_death_is_stored_exactly_once(StdDuration::from_millis(10), PRESSURED_EOF_GRACE)
+            .await;
+    }
+
+    /// §8.2/§9: a slow daemon (Colima holds a dead container's stream 1–2 s)
+    /// still drains exactly once while disk pressure is `Ok`, because the
+    /// long `Ok` grace outlasts its close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_eof_inside_the_ok_grace_is_stored_exactly_once() {
+        eof_after_death_is_stored_exactly_once(
+            StdDuration::from_millis(1_500),
+            StdDuration::from_secs(30),
+        )
+        .await;
+    }
+
+    /// The daemon closes the follow stream `eof_delay` after death is
+    /// confirmed, inside an `Ok`-pressure grace of `ok_grace`: every line is
+    /// stored once and no catch-up connection is made.
+    async fn eof_after_death_is_stored_exactly_once(eof_delay: StdDuration, ok_grace: StdDuration) {
         let base = 1_600_000_000i64;
         let (t1, t2, t3) = (base + 1, base + 2, base + 3);
 
@@ -1092,8 +1221,8 @@ mod tests {
         let name = "cont-grace".to_string();
 
         // One follow connection: two lines, then held until `release` fires,
-        // then one last line and a clean EOF 10 ms later — the daemon's close
-        // landing just after the agent has confirmed death.
+        // then one last line and a clean EOF `eof_delay` later — the daemon's
+        // close landing after the agent has confirmed death.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1119,7 +1248,7 @@ mod tests {
                 }
                 sock.flush().await.expect("flush");
                 let _ = release_rx.await;
-                tokio::time::sleep(StdDuration::from_millis(10)).await;
+                tokio::time::sleep(eof_delay).await;
                 sock.write_all(&frame_chunk(t3, STDOUT, "line-3"))
                     .await
                     .expect("write tail");
@@ -1132,6 +1261,7 @@ mod tests {
         let docker = api::connect(&format!("tcp://127.0.0.1:{port}")).expect("connect");
         let (drained_tx, mut drained_rx) = watch::channel(false);
         let (died_tx, died_rx) = watch::channel(false);
+        let (exit_grace, _pressure_tx, _expedite_tx) = test_grace(ok_grace);
         let follower = spawn_follower(
             docker,
             hub.clone(),
@@ -1141,6 +1271,7 @@ mod tests {
             None,
             None,
             died_rx,
+            exit_grace,
             drained_tx,
         );
 
@@ -1151,7 +1282,7 @@ mod tests {
         assert_eq!(parse_follow(&first), Some(true));
         wait_for_stored(&sink, ids, 2).await;
 
-        // Death is confirmed first; the daemon's EOF follows 10 ms later.
+        // Death is confirmed first; the daemon's EOF follows `eof_delay` later.
         died_tx.send(true).expect("follower listens");
         release_tx.send(()).expect("stub waits");
 
@@ -1229,6 +1360,7 @@ mod tests {
         // fired it in place (the guarantee this test pins is that no follow
         // stream is ever opened).
         let (_died_tx, died_rx) = watch::channel(true);
+        let (exit_grace, _pressure_tx, _expedite_tx) = test_grace(PRESSURED_EOF_GRACE);
         let follower = spawn_follower(
             docker,
             hub.clone(),
@@ -1238,6 +1370,7 @@ mod tests {
             None,
             None,
             died_rx,
+            exit_grace,
             drained_tx,
         );
 
@@ -1280,6 +1413,103 @@ mod tests {
                 .is_err(),
             "exactly one connection; the follow stream is skipped entirely"
         );
+
+        stub.abort();
+        follower.abort();
+    }
+
+    /// §8.2/§9: a rise to `High` pressure mid-grace cuts the remaining wait to
+    /// the pressured grace, and the follower switches to the catch-up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pressure_rise_mid_grace_cuts_the_wait_short() {
+        grace_cut_short(|pressure, _| {
+            pressure.send_replace(DiskPressure::High);
+        })
+        .await;
+    }
+
+    /// §8.2: an agent shutdown mid-grace (`expedite_drains`) cuts the wait the
+    /// same way, so a reap in flight does not hold the shutdown up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expediting_mid_grace_cuts_the_wait_short() {
+        grace_cut_short(|_, expedite| {
+            expedite.send_replace(true);
+        })
+        .await;
+    }
+
+    /// The follow stream is held open past death under a 30 s `Ok` grace;
+    /// `cut` then changes the grace inputs. The catch-up connection must follow
+    /// within a few seconds, not after the 30 s grace.
+    async fn grace_cut_short(cut: impl FnOnce(&watch::Sender<DiskPressure>, &watch::Sender<bool>)) {
+        let t1 = 1_600_000_001i64;
+        let root = tempfile::TempDir::new().unwrap();
+        let sink = temp_sink(root.path().join("tel")).await;
+        let hub = TelemetryHub::new(
+            vec![HubSink {
+                sink: SinkInstance::Filesystem(sink.clone()),
+                kinds: vec![SinkKind::Logs],
+            }],
+            64,
+        );
+        let ids = ids();
+        let name = "cont-cut".to_string();
+        let conns = vec![
+            (vec![frame_chunk(t1, STDOUT, "line-1")], false),
+            (vec![frame_chunk(t1, STDOUT, "line-1")], true),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (evt_tx, mut evt_rx) = mpsc::unbounded_channel();
+        let stub = tokio::spawn(stub_server_held(listener, name.clone(), conns, evt_tx));
+
+        let docker = api::connect(&format!("tcp://127.0.0.1:{port}")).expect("connect");
+        let (drained_tx, mut drained_rx) = watch::channel(false);
+        let (died_tx, died_rx) = watch::channel(false);
+        let (exit_grace, pressure_tx, expedite_tx) = test_grace(StdDuration::from_secs(30));
+        let follower = spawn_follower(
+            docker,
+            hub.clone(),
+            Some(sink.clone()),
+            ids,
+            name,
+            None,
+            None,
+            died_rx,
+            exit_grace,
+            drained_tx,
+        );
+
+        let (_, _, follow1, _) = tokio::time::timeout(StdDuration::from_secs(10), evt_rx.recv())
+            .await
+            .expect("connection 1 arrives")
+            .expect("event");
+        assert_eq!(follow1, Some(true));
+        wait_for_stored(&sink, ids, 1).await;
+
+        died_tx.send(true).expect("follower listens");
+        // Inside the 30 s grace, no catch-up yet.
+        assert!(
+            tokio::time::timeout(StdDuration::from_millis(500), evt_rx.recv())
+                .await
+                .is_err(),
+            "the Ok grace holds the follow stream past 250 ms"
+        );
+        cut(&pressure_tx, &expedite_tx);
+
+        let (idx2, _, follow2, _) = tokio::time::timeout(StdDuration::from_secs(5), evt_rx.recv())
+            .await
+            .expect("the cut grace switches to the catch-up promptly")
+            .expect("event");
+        assert_eq!(idx2, 2);
+        assert_eq!(follow2, Some(false));
+        tokio::time::timeout(StdDuration::from_secs(10), async {
+            while !*drained_rx.borrow_and_update() {
+                drained_rx.changed().await.expect("drained sender lives");
+            }
+        })
+        .await
+        .expect("the follower signals drained after the catch-up");
 
         stub.abort();
         follower.abort();

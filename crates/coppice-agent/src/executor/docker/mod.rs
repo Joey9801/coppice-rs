@@ -186,6 +186,10 @@ pub struct TelemetryWiring {
     /// The forced-drain backstop: past this age since exit-claim, reap proceeds
     /// without the follower's drain, metering the tail loss (§8.2).
     pub drain_force_after: std::time::Duration,
+    /// How long a log follower waits for a dead container's stream to close
+    /// while disk pressure is `Ok` (§8.2, §9); see
+    /// [`TelemetryConfig::log_eof_grace`](crate::config::TelemetryConfig::log_eof_grace).
+    pub log_eof_grace: std::time::Duration,
 }
 
 /// One allocation's slot in [`ExecutorState::collectors`] (docker-executor.md
@@ -502,6 +506,9 @@ pub(crate) struct Inner {
     /// The shared host disk-pressure signal (§9); `start` refuses under
     /// `Critical`.
     pub(crate) pressure: watch::Receiver<DiskPressure>,
+    /// Set by [`Executor::expedite_drains`] when the agent starts shutting
+    /// down; every log follower then shortens its exit grace (§8.2).
+    pub(crate) expedite_drains: watch::Sender<bool>,
     /// Whole-core allocator, absent when `whole_core_affinity = false`.
     pub(crate) cpuset: Option<Arc<AsyncMutex<cpuset::Allocator>>>,
     /// Serializes the cpuset plan/create boundary so a fractional allocation
@@ -690,6 +697,7 @@ impl DockerExecutor {
                 pids_limit: config.pids_limit,
                 node,
                 pressure,
+                expedite_drains: watch::channel(false).0,
                 cpuset,
                 cpu_start: AsyncMutex::new(()),
                 state,
@@ -1127,6 +1135,14 @@ impl Executor for DockerExecutor {
     /// are live but none has a reading fresher than `2 × metrics_interval` (a
     /// stalled sampler). An executor with **no** live containers answers
     /// `Some(Resources::ZERO)` — an idle node's usage is measured, and zero.
+    /// Shorten every log follower's exit grace to the pressured value
+    /// (docker-executor.md §8.2), so reaps still in flight at shutdown finish
+    /// within the reaper's shutdown budget. Never cleared: the executor does
+    /// not outlive the shutdown.
+    fn expedite_drains(&self) {
+        self.inner.expedite_drains.send_replace(true);
+    }
+
     fn sample_usage(&self) -> Option<coppice_core::resource::Resources> {
         let interval = self.inner.telemetry.as_ref()?.metrics_interval;
         let interval_us = i64::try_from(interval.as_micros()).unwrap_or(i64::MAX);
@@ -1351,6 +1367,11 @@ pub(crate) async fn spawn_collectors(
             boundary,
             replay_max,
             died_rx,
+            logs::ExitGrace {
+                ok: telemetry.log_eof_grace,
+                pressure: inner.pressure.clone(),
+                expedite: inner.expedite_drains.subscribe(),
+            },
             drained_tx,
         );
         (Some(follower), drained_rx)

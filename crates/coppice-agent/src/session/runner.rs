@@ -56,10 +56,15 @@ use coppice_net::session::Client;
 const LEADER_HINT: &str = "x-coppice-leader-hint";
 /// Bound on the outbound report channel — reports are small and infrequent.
 const OUTBOUND_CAPACITY: usize = 64;
-/// Bound on concurrently-running deferred reaps: each reap can spend seconds
-/// in the telemetry drain barrier plus Docker and store work, so a burst of
-/// exits must not fan out into unbounded daemon requests.
-const MAX_CONCURRENT_REAPS: usize = 4;
+/// Bound on concurrently-running deferred reaps, so a burst of exits does not
+/// fan out into unbounded daemon requests. Most of a slow reap is spent
+/// waiting, not on the daemon: it awaits the log follower's exit grace (up to
+/// `telemetry.log_eof_grace`, 30 s by default while disk pressure is `Ok`,
+/// docker-executor.md §8.2), and the follower sends no requests during it. A
+/// small bound would let a burst of slow-closing exits hold every slot for
+/// that long and queue the rest behind them, so the bound is set by how many
+/// remove requests the daemon can take at once, not by the wait.
+const MAX_CONCURRENT_REAPS: usize = 32;
 /// Bound on deferred reaps queued for a worker slot. Overflow is dropped with
 /// a warning — the janitor sweep reclaims anything dropped.
 const REAP_QUEUE_CAPACITY: usize = 256;
@@ -319,6 +324,10 @@ where
     // reporting has nowhere to go, and the journal is the durable record
     // either way (ADR 0009).
     drop(reap_tx);
+    // Reaps still in flight may be waiting out a long log-follower exit
+    // grace (docker-executor.md §8.2); shorten it so they finish inside
+    // TASK_DRAIN instead of being dropped at its deadline.
+    session.executor().expedite_drains();
     // Dropping the background machinery aborts any start or stop still in
     // flight: the loop that would journal its result is gone. A journaled
     // tombstone re-runs a stop on the next start; a start cut short is
