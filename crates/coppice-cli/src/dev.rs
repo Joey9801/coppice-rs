@@ -657,6 +657,7 @@ pub async fn run(args: DevArgs) -> Result<()> {
                     log_store: telemetry.log_store.clone(),
                     metrics_interval: agent_config.telemetry.metrics_interval,
                     drain_force_after: agent_config.telemetry.drain_force_after,
+                    log_eof_grace: agent_config.telemetry.log_eof_grace,
                 }
             });
             let executor = DockerExecutor::new(

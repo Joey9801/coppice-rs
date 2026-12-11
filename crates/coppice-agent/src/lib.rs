@@ -407,6 +407,7 @@ pub async fn run_daemon_with_shutdown(
             log_store: telemetry.log_store.clone(),
             metrics_interval: config.telemetry.metrics_interval,
             drain_force_after: config.telemetry.drain_force_after,
+            log_eof_grace: config.telemetry.log_eof_grace,
         });
     let docker_executor = executor::DockerExecutor::new(
         docker,

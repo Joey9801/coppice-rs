@@ -896,10 +896,20 @@ fn report(ids: ContainerIds, state: ContainerState) -> ObservedContainer {
 
 // ---- reap (docker-executor.md §5, §8.2/§8.4) ----------------------------
 
+/// Reap's allowance, on top of the follower's exit grace, for the catch-up
+/// fetch and final flush (docker-executor.md §8.2). See [`reap_drain_wait`].
+const REAP_DRAIN_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long reap awaits a live follower's drain before failing retryably
-/// (docker-executor.md §8.2). Short: the follower drains an EOF stream in
-/// milliseconds; a genuinely wedged one is caught by `drain_force_after`.
-const REAP_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// (docker-executor.md §8.2): the longest exit grace the follower can be in
+/// (`log_eof_grace`, the `Ok`-pressure value) plus [`REAP_DRAIN_MARGIN`]. A
+/// shorter wait would fail every slow-closing drain's reap and leave the
+/// container for the janitor's much later sweep. Most drains end in
+/// milliseconds, so the bound is rarely reached; a genuinely wedged follower
+/// is caught by `drain_force_after`.
+fn reap_drain_wait(log_eof_grace: std::time::Duration) -> std::time::Duration {
+    log_eof_grace.saturating_add(REAP_DRAIN_MARGIN)
+}
 
 /// How long reap awaits the hub flush before failing retryably (docker-executor.md
 /// §8.4): "hub drained" must be ordered before the attempt-ended marker, but a
@@ -1007,7 +1017,7 @@ enum DrainVerdict {
     Force,
     /// The follower is not drained and the force clock has not elapsed (or no
     /// exit was ever claimed, so there is no force clock): wait, bounded by
-    /// [`REAP_DRAIN_WAIT`], and fail retryably on timeout.
+    /// [`reap_drain_wait`], and fail retryably on timeout.
     Wait,
 }
 
@@ -1036,7 +1046,7 @@ fn drain_verdict(
 /// The §8.2/§8.4 telemetry drain barrier reap runs before removing a container.
 ///
 /// Steps, in order: (1) snapshot the collector entry; (2) await the live
-/// follower's drain, bounded by [`REAP_DRAIN_WAIT`], forcing past
+/// follower's drain, bounded by [`reap_drain_wait`], forcing past
 /// `drain_force_after` per [`drain_verdict`]; (3) with no entry, catch-up drain a
 /// still-dead container; (4) flush the hub, bounded by [`REAP_FLUSH_TIMEOUT`]; (5)
 /// persist the attempt-ended marker on every store. Steps 2 and 4 return retryable
@@ -1158,20 +1168,22 @@ async fn drain_telemetry(
                         // catch-up await: `wait_for` resolves to a `watch::Ref` guard,
                         // and awaiting while it is still the match scrutinee would hold
                         // that non-Send guard across the await (§11).
-                        let closed =
-                            match tokio::time::timeout(REAP_DRAIN_WAIT, drained.wait_for(|d| *d))
-                                .await
-                            {
-                                Ok(Ok(_)) => false,
-                                // The sender dropped without `true` (the follower panicked
-                                // or was aborted mid-wait): recover the tail via catch-up.
-                                Ok(Err(_)) => true,
-                                Err(_elapsed) => {
-                                    return Err(ExecutorError::Other(format!(
+                        let closed = match tokio::time::timeout(
+                            reap_drain_wait(telemetry.log_eof_grace),
+                            drained.wait_for(|d| *d),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => false,
+                            // The sender dropped without `true` (the follower panicked
+                            // or was aborted mid-wait): recover the tail via catch-up.
+                            Ok(Err(_)) => true,
+                            Err(_elapsed) => {
+                                return Err(ExecutorError::Other(format!(
                                     "log drain still in flight for {allocation}; reap will retry"
                                 )));
-                                }
-                            };
+                            }
+                        };
                         if closed {
                             catch_up_lost_follower(inner, telemetry, ids, name).await?;
                         }

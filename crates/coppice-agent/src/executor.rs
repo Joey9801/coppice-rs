@@ -497,6 +497,12 @@ pub trait Executor: Send + Sync + 'static {
     fn sample_usage(&self) -> Option<Resources> {
         None
     }
+
+    /// The agent is shutting down: finish exit drains quickly rather than
+    /// thoroughly, so a reap in flight does not hold the shutdown up. Freely
+    /// ignorable, so the default is a no-op; sync for the same reason as the
+    /// hint methods above.
+    fn expedite_drains(&self) {}
 }
 
 // ---- FakeExecutor -------------------------------------------------------

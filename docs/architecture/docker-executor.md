@@ -765,22 +765,41 @@ accepts the same options but ignores `max-file` and empties its single
 can leave catch-up only the few lines written since the last truncation.
 
 After an exit, the follower drains before the session's `reap` removes
-the container — but it does not wait for the daemon to close the follow
-stream. Some daemons hold a dead container's `follow=true` response open
-for 1–2 s past the `die` event, which would delay reap and finalization
-by that much on every exit. Instead, **confirmation of death** — a `die`
+the container. How long it waits for the daemon to close the follow
+stream depends on host disk pressure (§9). Some daemons hold a dead
+container's `follow=true` response open for 1–2 s past the `die` event
+(Colima), and a prompt one may still close a few milliseconds after it.
+**Confirmation of death** — a `die`
 event, a resync listing showing it ended (`exited`, `dead`, or Podman's
 `stopped`; filtered client-side, see §2), or terminal exit
 evidence from an inspect (a stop's evidence paths, a limit kill's
 post-kill evidence) — fires a per-container signal that the follower
-races against the stream. The signal opens a short grace (250 ms): a
-prompt daemon's EOF usually lands just *after* death is confirmed
-(Podman 5.7: 6–12 ms), and taking it ends the drain with every line
-stored exactly once. Only if the grace runs out does the follower drop
-the follow stream and run one `follow=false` catch-up fetch from the
-last forwarded chunk's second — the same at-least-once boundary rule as
-recovery, so nothing already forwarded is dropped and at most the
-boundary second replays — then signal drained. A mere exit *claim* never fires it: the disk
+races against the stream. The signal opens a grace: an EOF inside it
+ends the drain with every line stored exactly once. Only if the grace
+runs out does the follower drop the follow stream and run one
+`follow=false` catch-up fetch from the last forwarded chunk's second —
+the same at-least-once boundary rule as recovery, so nothing already
+forwarded is dropped and at most the boundary second replays — then
+signal drained.
+
+The grace is long while disk pressure is `Ok` (`telemetry.log_eof_grace`,
+default 30 s) and 250 ms under `High` or `Critical`. Waiting is cheap:
+by the time death is confirmed the container's CPU, memory, cgroup,
+network and cpuset are already released, the allocation has left the
+executor's running set, and the terminal report is queued ahead of the
+reap. An exited, unreaped container holds only disk — its writable
+layer, daemon log file and anonymous volumes — plus its image pin, and
+none of that can be freed before the container is removed. So while disk
+is plentiful, the follower waits out even a slow daemon's close and
+stores the tail exactly once. Under pressure it waits only long enough
+for a prompt daemon (Podman 5.7: 6–12 ms) and accepts the
+boundary-second replay from slower ones, so the disk is reclaimed
+quickly. The follower re-reads the level whenever it changes, so a rise
+mid-grace shortens the remaining wait. When the agent starts shutting
+down, the executor's `expedite_drains` forces the short grace on every
+follower, so reaps still in flight finish inside the reaper's shutdown
+budget. A daemon that never closes within the grace still takes the
+catch-up and replays the boundary second. A mere exit *claim* never fires it: the disk
 enforcer claims before its SIGKILL is attempted, and draining then would
 end a still-running container's log collection early (and could not be
 undone if the kill failed). The signal channel is created with the
@@ -789,7 +808,10 @@ death confirmed at any instant after the reservation — before or after
 the follower task spawns — fires the same channel the follower polls; a
 dead-at-spawn container is drained the same way without ever opening a
 follow stream. Reap awaits
-the drain with a bounded timeout, and on timeout **fails retryably,
+the drain for the longest grace (`log_eof_grace`) plus a 2 s margin for
+the catch-up, so a slow but healthy drain does not fail its reap; most
+drains end in milliseconds. The session's reaper runs up to 32 reaps at
+once, since a slow reap is mostly this passive wait. On timeout reap **fails retryably,
 leaving the container intact** — the session's periodic sweep simply
 retries later, so a slow drain never costs tail logs in healthy
 operation. The backstop for a genuinely wedged follower is forced: past
@@ -938,7 +960,9 @@ watch channel:
 enum DiskPressure { Ok, High, Critical }   // default thresholds: 85% / 95% used
 ```
 
-Consumers, in escalation order: telemetry retention sweeps early under
+Consumers, in escalation order: log followers cut their post-exit EOF
+grace from `log_eof_grace` to 250 ms under `High`, so exited containers'
+disk is freed sooner (§8.2) → telemetry retention sweeps early under
 `High` (§8.4) → image cache evicts ahead of TTL under `High` (§7) →
 under `Critical`, both sweep to floor and the agent refuses new `StartJob`s
 with platform `StartError` ("disk critical") rather than wedging the node.
@@ -1012,6 +1036,7 @@ The complete list of changes outside the new modules:
    [telemetry]
    metrics_interval     = "10s"
    drain_force_after    = "10m"       # §8.2; forced tail loss is metered
+   log_eof_grace        = "30s"       # §8.2/§9; 250 ms under High/Critical
    segment_max          = "256MiB"    # §8.4
    segment_max_age      = "6h"
    live_retention       = "24h"

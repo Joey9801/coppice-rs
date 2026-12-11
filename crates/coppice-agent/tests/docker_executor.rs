@@ -610,6 +610,7 @@ mod harness {
             log_store: Some(sink.clone()),
             metrics_interval: StdDuration::from_secs(1),
             drain_force_after: StdDuration::from_secs(600),
+            log_eof_grace: StdDuration::from_secs(30),
         };
         let (tx, rx) = watch::channel(DiskPressure::Ok);
         let exec = DockerExecutor::new(
@@ -947,6 +948,7 @@ mod harness {
             log_store: telemetry.log_store.clone(),
             metrics_interval: config.metrics_interval,
             drain_force_after: config.drain_force_after,
+            log_eof_grace: config.log_eof_grace,
         }
     }
 
@@ -2979,9 +2981,10 @@ async fn daemon_log_rotation_bounds_catchup() {
 
 // ---- 24. drain completes before reap removes the container (§8.2, §12) ----
 
-/// The healthy drain-before-reap ordering: after a stop, reap rides out the 2s
-/// `REAP_DRAIN_WAIT` for the follower's EOF drain, so the very last line the
-/// daemon returned is preserved in the store and the attempt is marked ended.
+/// The healthy drain-before-reap ordering: after a stop, reap rides out its
+/// drain wait (`log_eof_grace` plus a margin) for the follower's EOF drain, so
+/// the very last line the daemon returned is preserved in the store and the
+/// attempt is marked ended.
 /// (The forced-drain retry path against a healthy daemon is unreachable here and
 /// is covered by the Part-1 `drain_verdict` unit matrix.)
 #[tokio::test]
@@ -3010,7 +3013,7 @@ async fn drain_completes_before_reap_removes_the_container() {
             .last()
             .cloned()
             .ok_or_else(|| anyhow!("the daemon returned no lines to tail"))?;
-        exec.reap(alloc).await?; // Ok proves the drain rode out within REAP_DRAIN_WAIT
+        exec.reap(alloc).await?; // Ok proves the drain rode out within the reap drain wait
 
         let stored = harness::stored_chunks(&sink, job, attempt).await;
         let stored_lines = harness::chunk_lines(&stored);

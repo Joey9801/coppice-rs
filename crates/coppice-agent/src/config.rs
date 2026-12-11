@@ -429,6 +429,17 @@ pub struct TelemetryConfig {
     #[serde(default = "default_drain_force_after", with = "humantime_serde")]
     pub drain_force_after: Duration,
 
+    /// How long a log follower waits for the daemon to close a dead
+    /// container's log stream while host disk pressure is `Ok`
+    /// (docker-executor.md §8.2, §9). A close inside this window stores every
+    /// line exactly once; past it the follower switches to a catch-up fetch
+    /// that stores the last second's lines twice. Waiting holds only the exited
+    /// container's disk, so under `High` or `Critical` pressure the follower
+    /// waits just 250 ms instead (or this value, if shorter). Must be nonzero
+    /// and below `drain_force_after`. Default 30s.
+    #[serde(default = "default_log_eof_grace", with = "humantime_serde")]
+    pub log_eof_grace: Duration,
+
     /// Segment size at which the filesystem sink rolls to a fresh segment
     /// (docker-executor.md §8.4) — retention deletes whole segments, never rows,
     /// so this bounds the delete granularity. Must be nonzero. Default 256 MiB.
@@ -471,6 +482,7 @@ impl Default for TelemetryConfig {
         TelemetryConfig {
             metrics_interval: default_metrics_interval(),
             drain_force_after: default_drain_force_after(),
+            log_eof_grace: default_log_eof_grace(),
             segment_max: default_segment_max(),
             segment_max_age: default_segment_max_age(),
             live_retention: default_live_retention(),
@@ -492,6 +504,14 @@ impl TelemetryConfig {
         }
         if self.drain_force_after.is_zero() {
             anyhow::bail!("telemetry.drain_force_after must be greater than zero (§8.2)");
+        }
+        if self.log_eof_grace.is_zero() {
+            anyhow::bail!("telemetry.log_eof_grace must be greater than zero (§8.2)");
+        }
+        if self.log_eof_grace >= self.drain_force_after {
+            anyhow::bail!(
+                "telemetry.log_eof_grace must be below telemetry.drain_force_after (§8.2)"
+            );
         }
         if self.segment_max.is_zero() {
             anyhow::bail!("telemetry.segment_max must be greater than zero (§8.4)");
@@ -880,6 +900,10 @@ fn default_drain_force_after() -> Duration {
     Duration::from_secs(10 * 60)
 }
 
+fn default_log_eof_grace() -> Duration {
+    Duration::from_secs(30)
+}
+
 fn default_segment_max() -> ByteSize {
     ByteSize::from_mib(256)
 }
@@ -1024,6 +1048,7 @@ max_concurrent_pulls = 3
 [telemetry]
 metrics_interval = "5s"
 drain_force_after = "15m"
+log_eof_grace = "45s"
 segment_max = "512MiB"
 segment_max_age = "3h"
 live_retention = "12h"
@@ -1195,6 +1220,7 @@ token_path = "/etc/coppice/enroll-token"
             config.telemetry.drain_force_after,
             Duration::from_secs(15 * 60)
         );
+        assert_eq!(config.telemetry.log_eof_grace, Duration::from_secs(45));
         assert_eq!(config.telemetry.segment_max, ByteSize::from_mib(512));
         assert_eq!(
             config.telemetry.segment_max_age,
@@ -1358,6 +1384,7 @@ token_path = "/etc/coppice/enroll-token"
             config.telemetry.drain_force_after,
             Duration::from_secs(10 * 60)
         );
+        assert_eq!(config.telemetry.log_eof_grace, Duration::from_secs(30));
         assert_eq!(config.telemetry.segment_max, default_segment_max());
         assert_eq!(config.telemetry.segment_max, ByteSize::from_mib(256));
         assert_eq!(config.telemetry.segment_max_age, default_segment_max_age());
@@ -1812,6 +1839,23 @@ token_path = "/etc/coppice/enroll-token"
         let (_guard, path) = write_config(&bad);
         let err = load(&path).expect_err("a zero drain backstop should be rejected");
         assert!(format!("{err:#}").contains("telemetry.drain_force_after"));
+    }
+
+    #[test]
+    fn zero_log_eof_grace_is_a_config_error() {
+        let bad = minimal_with("[telemetry]\nlog_eof_grace = \"0s\"\n");
+        let (_guard, path) = write_config(&bad);
+        let err = load(&path).expect_err("a zero EOF grace should be rejected");
+        assert!(format!("{err:#}").contains("telemetry.log_eof_grace"));
+    }
+
+    #[test]
+    fn log_eof_grace_must_sit_below_the_drain_backstop() {
+        let bad =
+            minimal_with("[telemetry]\nlog_eof_grace = \"10m\"\ndrain_force_after = \"10m\"\n");
+        let (_guard, path) = write_config(&bad);
+        let err = load(&path).expect_err("a grace reaching the backstop should be rejected");
+        assert!(format!("{err:#}").contains("telemetry.log_eof_grace"));
     }
 
     #[test]
