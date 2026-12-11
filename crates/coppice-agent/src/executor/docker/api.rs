@@ -18,6 +18,53 @@ use crate::executor::ExecutorError;
 /// rather than inventing a new one.
 const DOCKER_TIMEOUT: u64 = 120;
 
+/// The first Podman release whose Docker-compatible logs API stamps lines
+/// with sub-second precision (containers/podman#27696). Earlier releases stamp
+/// whole seconds.
+const PODMAN_SUBSECOND_LOGS: (u64, u64) = (5, 8);
+
+/// Warn once at startup if the daemon is a Podman release older than 5.8
+/// (docker-executor.md §8.2). Those releases stamp log lines with whole
+/// seconds over the Docker-compatible API. When a dead container's log stream
+/// does not close within the follower's exit grace, the catch-up fetch then
+/// stores the lines from the last second before the exit twice. Never fails:
+/// a version query error is only logged at debug level.
+pub async fn warn_on_old_podman(docker: &Docker) {
+    let version = match docker.version().await {
+        Ok(version) => version,
+        Err(err) => {
+            tracing::debug!(error = %err, "querying the daemon version failed; skipping the Podman check");
+            return;
+        }
+    };
+    let components = version.components.unwrap_or_default();
+    if let Some(version) = old_podman_version(
+        components
+            .iter()
+            .map(|c| (c.name.as_str(), c.version.as_str())),
+    ) {
+        tracing::warn!(
+            podman_version = version,
+            "Podman before 5.8 stamps log lines with whole seconds; lines from the last \
+             second before a container exits may be stored twice (§8.2). Upgrade to \
+             Podman 5.8 or later to avoid this"
+        );
+    }
+}
+
+/// The version of a `Podman Engine` component older than 5.8, if the daemon
+/// reports one. Unparseable versions are treated as current: the warning is
+/// advisory, and a false alarm is worse than a missed one.
+fn old_podman_version<'a>(
+    mut components: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<&'a str> {
+    let (_, version) = components.find(|(name, _)| *name == "Podman Engine")?;
+    let mut parts = version.split(['.', '-', '+']);
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    ((major, minor) < PODMAN_SUBSECOND_LOGS).then_some(version)
+}
+
 /// Resolve the Docker daemon endpoint the executor should dial, filling in a
 /// sensible default when `[executor] docker_host` is left unset.
 ///
@@ -436,6 +483,23 @@ mod tests {
             status_code,
             message: message.to_string(),
         }
+    }
+
+    #[test]
+    fn old_podman_is_flagged_below_5_8_only() {
+        let check = |name: &'static str, version: &'static str| {
+            old_podman_version([("Conmon", "conmon version 2.1.13"), (name, version)].into_iter())
+        };
+        assert_eq!(check("Podman Engine", "5.7.0"), Some("5.7.0"));
+        assert_eq!(check("Podman Engine", "4.9.3"), Some("4.9.3"));
+        assert_eq!(check("Podman Engine", "5.8.0"), None);
+        assert_eq!(check("Podman Engine", "5.8.0-rc1"), None);
+        assert_eq!(check("Podman Engine", "6.2.1"), None);
+        assert_eq!(check("Podman Engine", "5.10.0"), None);
+        // Docker reports an `Engine` component, never `Podman Engine`.
+        assert_eq!(check("Engine", "28.0.0"), None);
+        // An unparseable version is not flagged.
+        assert_eq!(check("Podman Engine", "dev"), None);
     }
 
     #[test]
