@@ -30,10 +30,11 @@ use crate::types::{
     GetCoordinatorStatusResponse, GetJobLogsResponse, GetJobTimelineResponse, GetJobUsageResponse,
     GetNodeResponse, GetNodeUtilizationResponse, GetQuotaEntityResponse, GetSessionResponse,
     HealthzResponse, JobDetail, JobFilter, JobSubmission, ListJobsParams, ListJobsResponse,
-    ListNodesResponse, ListQuotaEntitiesResponse, LogsParams, QueueStats, RemoveNodeResponse,
-    ReplaceJobMetadataRequest, ReplaceJobMetadataResponse, SubmitJobsRequest, SubmitJobsResponse,
-    TimelineParams, UpdateAuthorizationRequest, UpdateAuthorizationResponse,
-    UpdateJobMetadataRequest, UpdateJobMetadataResponse, UsageParams, MAX_SUBMISSION_BODY,
+    ListNodesResponse, ListQuotaEntitiesResponse, LogsParams, QueryJobsRequest, QueryJobsResponse,
+    QueueStats, RemoveNodeResponse, ReplaceJobMetadataRequest, ReplaceJobMetadataResponse,
+    SubmitJobsRequest, SubmitJobsResponse, TimelineParams, UpdateAuthorizationRequest,
+    UpdateAuthorizationResponse, UpdateJobMetadataRequest, UpdateJobMetadataResponse, UsageParams,
+    MAX_JOBS_PER_QUERY, MAX_SUBMISSION_BODY,
 };
 
 /// The port a coordinator's client API listens on unless configured
@@ -842,6 +843,38 @@ impl Client {
         self.get(&paths::job(job), &[]).await
     }
 
+    /// `POST /api/v1/jobs/query` — read up to
+    /// [`MAX_JOBS_PER_QUERY`](crate::types::MAX_JOBS_PER_QUERY) jobs in one
+    /// round trip, each with its summary row and attempts, or `not_found`.
+    ///
+    /// A read: this client's [`ReadOptions`] are applied, and the answer is
+    /// [`Versioned`] like any other read. For more ids than one read may name,
+    /// see [`query_jobs_in_chunks`](Self::query_jobs_in_chunks).
+    pub async fn query_jobs(&self, jobs: &[JobId]) -> Result<Versioned<QueryJobsResponse>> {
+        let request = QueryJobsRequest::new(jobs.iter().copied());
+        request.validate().map_err(Error::InvalidRequest)?;
+        self.post_read(paths::JOBS_QUERY, &request).await
+    }
+
+    /// Read any number of jobs as consecutive reads of at most
+    /// [`MAX_JOBS_PER_QUERY`](crate::types::MAX_JOBS_PER_QUERY) ids each,
+    /// returning the answers in chunk order. An empty slice makes no request.
+    ///
+    /// Each chunk is its own read, so different chunks may come from
+    /// different views; pin them with
+    /// [`ReadOptions::at_least`] if that matters. Reads change nothing, so an
+    /// `Err` is safe to retry whole.
+    pub async fn query_jobs_in_chunks(
+        &self,
+        jobs: &[JobId],
+    ) -> Result<Vec<Versioned<QueryJobsResponse>>> {
+        let mut answers = Vec::with_capacity(jobs.len().div_ceil(MAX_JOBS_PER_QUERY));
+        for chunk in jobs.chunks(MAX_JOBS_PER_QUERY) {
+            answers.push(self.query_jobs(chunk).await?);
+        }
+        Ok(answers)
+    }
+
     /// `POST /api/v1/jobs/{job}/abort` — ask for a job to stop.
     ///
     /// This commits a desired-state transition; it does not synchronously stop
@@ -1221,6 +1254,28 @@ impl Client {
         };
         let response = self.send_authed(request).await?;
         Ok(decode(response).await?.0)
+    }
+
+    /// A read carried in a `POST` body (`POST /api/v1/jobs/query`): this
+    /// client's read options ride the query string, as on every GET.
+    async fn post_read<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<Versioned<T>> {
+        let request = self
+            .inner
+            .http
+            .post(self.url(path))
+            .query(&self.read.query_pairs())
+            .json(body);
+        let response = self.send_authed(request).await?;
+        let (value, indexes) = decode(response).await?;
+        Ok(Versioned {
+            value,
+            applied_index: indexes.applied,
+            committed_index: indexes.committed,
+        })
     }
 
     async fn post_json<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {

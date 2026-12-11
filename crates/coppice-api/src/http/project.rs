@@ -1423,6 +1423,49 @@ fn settled_cost(charged_ucu: u64, net: Option<TrueUp>) -> u64 {
     }
 }
 
+/// A job's attempts, oldest first, exactly as `JobDetail` gives them.
+fn job_attempts(state: &StateMachine, record: &JobRecord) -> Vec<dto::AttemptView> {
+    record
+        .attempts
+        .iter()
+        .filter_map(|aid| state.attempts.get(aid))
+        .map(attempt_view)
+        .collect()
+}
+
+/// `POST /api/v1/jobs/query` (ADR 0049): one entry per requested id, in
+/// request order, each the job's summary row and attempts or `not_found`.
+///
+/// Only the parts of `JobDetail` that are a lookup: the queue explainer, the
+/// accrual view and the cost report are what make a detail read expensive,
+/// and a batch of thousands must stay a cheap read.
+pub fn query_jobs(
+    state: &StateMachine,
+    ids: &[JobId],
+    applied_index: u64,
+) -> dto::QueryJobsResponse {
+    dto::QueryJobsResponse {
+        applied_index,
+        jobs: ids
+            .iter()
+            .map(|&job| match state.jobs.get(&job) {
+                Some(record) => dto::JobQueryEntry {
+                    job,
+                    status: dto::JobQueryStatus::Found,
+                    summary: Some(job_summary(state, record)),
+                    attempts: Some(job_attempts(state, record)),
+                },
+                None => dto::JobQueryEntry {
+                    job,
+                    status: dto::JobQueryStatus::NotFound,
+                    summary: None,
+                    attempts: None,
+                },
+            })
+            .collect(),
+    }
+}
+
 /// `GET /api/v1/jobs/{job}`. `None` when the id is not in the view (a 404 at
 /// the handler). `now` is the reader's wall clock, feeding the read-time
 /// entity-usage decay, queue age, and penalty product — never replicated.
@@ -1484,12 +1527,7 @@ pub fn get_job(
                 requested_at: a.requested_at,
             }),
         entity_chain: entity_chain(state, spec.quota_entity, now),
-        attempts: record
-            .attempts
-            .iter()
-            .filter_map(|aid| state.attempts.get(aid))
-            .map(attempt_view)
-            .collect(),
+        attempts: job_attempts(state, record),
         queue: queue_explainer(state, record, now),
         accrual: job_accrual(state, record, view_memos),
         cost: cost_report(state, record),
