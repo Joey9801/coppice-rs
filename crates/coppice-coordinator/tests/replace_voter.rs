@@ -512,10 +512,12 @@ async fn replace_voter_with_a_live_old_succeeds_and_is_idempotent() {
     // form's fixed 20s.
     fourth.await_phase_in(&["learner", "voter"]).await;
 
-    // Genuinely caught up: the light single-mint backlog here replicates in
-    // well under the deadline, and a learner's own `/readyz` reports its own
+    // Caught up as the learner itself sees it: its own `/readyz` reports its
     // lag against what it knows committed regardless of promotion (ADR 0037
-    // §9).
+    // §9). That is not proof the leader has heard from it yet, which
+    // `ReplaceVoter`'s gates need, so the call below goes through
+    // `replace_voter_until_success` rather than being issued once (see the
+    // single-voter case for a leader-side wait).
     poll(
         Duration::from_secs(30),
         "the fourth daemon's learner catches up",
@@ -718,18 +720,51 @@ async fn single_voter_replacement_leaves_a_new_voter_that_provably_holds_the_key
     // and unrelated CPU load can slow any one of them well past the plain
     // form's fixed 20s.
     learner.await_phase_in(&["learner", "voter"]).await;
-    poll(
-        Duration::from_secs(30),
-        "the learner catches up on the founder's light log",
-        || async {
-            let (_, body) = learner.readyz().await;
-            body["replication_lag"].as_u64() == Some(0) && body["leader_contact_stale"] == false
-        },
-    )
-    .await;
 
     let founder_id = node_id_of(&founder).await;
     let learner_id = node_id_of(&learner).await;
+
+    // Wait on the *leader's* record of the learner, not the learner's own
+    // `/readyz`. `ReplaceVoter`'s live-majority postcondition (ADR 0037 §7)
+    // needs the founder to hold a fresh acknowledgement from the learner,
+    // and the learner's view cannot show that: it reports `learner` with
+    // zero lag as soon as it has appended the founder's entries, before its
+    // reply has reached the founder, and in a single-voter cluster its
+    // `leader_contact_stale` is always false. Calling in that window was
+    // refused `quorum-at-risk` (issue #202). The founder's matched index for
+    // the learner only moves on a replication reply, and every such reply is
+    // recorded as contact; heartbeats then keep that contact fresh.
+    //
+    // The learner must also have *applied* everything the founder has
+    // committed, not merely stored it: the key transfer is checked against
+    // the learner's applied state (it verifies the founder's machine binding
+    // there), and is refused `endpoint-unverified` until that entry applies.
+    poll(
+        Duration::from_secs(30),
+        "the founder holds acks from the learner, and the learner has applied the founder's log",
+        || async {
+            let status = founder_client
+                .clone()
+                .cluster_status(pb::ClusterStatusRequest {
+                    history_id: history_id.to_vec(),
+                })
+                .await
+                .expect("read the founder's cluster status")
+                .into_inner();
+            let committed = status.known_committed_index;
+            let acked = status.replication.iter().any(|progress| {
+                progress.node_id == learner_id
+                    && progress.matched_index > 0
+                    && progress.matched_index >= committed
+            });
+            let (_, body) = learner.readyz().await;
+            acked
+                && body["applied_index"]
+                    .as_u64()
+                    .is_some_and(|a| a >= committed)
+        },
+    )
+    .await;
 
     admin::replace_voter(&mut founder_client, history_id, founder_id, learner_id)
         .await
