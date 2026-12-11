@@ -250,7 +250,8 @@ pub struct OpenraftConsensus {
     /// [`crate::node::NodeOptions::learner_expiry`].
     learner_expiry: Duration,
     /// Per-peer contact evidence, written by the Raft network client on every
-    /// AppendEntries round-trip (heartbeats included). The evidence source for
+    /// replication reply (AppendEntries with heartbeats included, and a
+    /// completed snapshot install). The evidence source for
     /// evidence-gated voter removal and stale-learner GC (ADR 0037 §7): a
     /// live-but-idle peer keeps acknowledging heartbeats, so — unlike
     /// matched-index progress — it never goes stale on an idle cluster.
