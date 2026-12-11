@@ -1761,3 +1761,113 @@ async fn chunked_submission_splits_and_reports_where_it_stopped() {
         "the chunk after the failure was never sent"
     );
 }
+
+/// The batched read (ADR 0049) is a read in a `POST` body: the ids ride the
+/// body, the client's read options ride the query string, and the answer
+/// carries the read indexes like any GET.
+#[tokio::test]
+async fn query_jobs_posts_the_ids_and_carries_the_read_options() {
+    let found = JobId::new();
+    let missing = JobId::new();
+    let store = capture_store();
+    let router = with_capture(
+        Router::new().route(
+            "/api/v1/jobs/query",
+            post(move || async move {
+                json_with_headers(
+                    serde_json::json!({
+                        "applied_index": 9,
+                        "jobs": [
+                            {
+                                "job": found.to_string(),
+                                "status": "found",
+                                "summary": job_summary_json(found),
+                                "attempts": []
+                            },
+                            { "job": missing.to_string(), "status": "not_found" }
+                        ]
+                    }),
+                    &[
+                        (coppice_client::APPLIED_INDEX_HEADER, "9"),
+                        (coppice_client::COMMITTED_INDEX_HEADER, "10"),
+                    ],
+                )
+            }),
+        ),
+        store.clone(),
+    );
+    let base = spawn(router).await;
+    let client = Client::new(&base)
+        .unwrap()
+        .with_read_options(ReadOptions::strong().with_min_index(5));
+
+    let answer = client.query_jobs(&[found, missing]).await.unwrap();
+    assert_eq!(answer.applied_index, Some(9));
+    let response = answer.into_inner();
+    assert_eq!(response.applied_index, 9);
+    assert_eq!(
+        response.found().map(|e| e.job).collect::<Vec<_>>(),
+        vec![found]
+    );
+    assert_eq!(response.not_found().collect::<Vec<_>>(), vec![missing]);
+    assert_eq!(response.jobs[0].summary.as_ref().map(|s| s.id), Some(found));
+
+    let captured = store.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].method, Method::POST);
+    assert_eq!(captured[0].path, "/api/v1/jobs/query");
+    let query: HashMap<&str, &str> = captured[0]
+        .query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .collect();
+    assert_eq!(query.get("consistency"), Some(&"strong"));
+    assert_eq!(query.get("min_index"), Some(&"5"));
+    let body: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "jobs": [found.to_string(), missing.to_string()] })
+    );
+}
+
+#[tokio::test]
+async fn query_jobs_in_chunks_splits_at_the_limit_and_refuses_nothing_locally() {
+    let store = capture_store();
+    let router = with_capture(
+        Router::new().route(
+            "/api/v1/jobs/query",
+            post(|| async { Json(serde_json::json!({ "applied_index": 1, "jobs": [] })) }),
+        ),
+        store.clone(),
+    );
+    let base = spawn(router).await;
+    let client = Client::new(&base).unwrap();
+
+    let ids: Vec<JobId> = (0..coppice_client::MAX_JOBS_PER_QUERY + 3)
+        .map(|_| JobId::new())
+        .collect();
+    let answers = client.query_jobs_in_chunks(&ids).await.unwrap();
+    assert_eq!(answers.len(), 2);
+    assert!(client.query_jobs_in_chunks(&[]).await.unwrap().is_empty());
+
+    let sizes: Vec<usize> = store
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let body: serde_json::Value = serde_json::from_slice(&c.body).unwrap();
+            body["jobs"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(sizes, vec![coppice_client::MAX_JOBS_PER_QUERY, 3]);
+
+    // A read over the limit, or of nothing, is refused before it is sent.
+    assert!(matches!(
+        client.query_jobs(&ids).await,
+        Err(Error::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        client.query_jobs(&[]).await,
+        Err(Error::InvalidRequest(_))
+    ));
+}

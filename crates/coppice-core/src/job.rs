@@ -42,6 +42,12 @@ pub const MAX_JOBS_PER_SUBMISSION: usize = 4096;
 /// verdict on every replica.
 pub const MAX_JOBS_PER_COMMAND: usize = 128;
 
+/// The most job ids one batched read may name (ADR 0049).
+///
+/// A product limit on `POST /api/v1/jobs/query`. A client with more ids
+/// sends several reads.
+pub const MAX_JOBS_PER_QUERY: usize = 4096;
+
 /// A job as submitted by a user, plus the metadata needed to schedule it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {

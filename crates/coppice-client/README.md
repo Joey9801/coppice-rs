@@ -31,7 +31,7 @@ this crate is that API in Rust.
 
 | Area | Methods |
 | --- | --- |
-| Jobs | `submit_jobs`, `submit_job`, `submit_jobs_in_chunks`, `job`, `list_jobs`, `abort_job`, `job_timeline`, `replace_job_metadata`, `update_job_metadata` |
+| Jobs | `submit_jobs`, `submit_job`, `submit_jobs_in_chunks`, `job`, `list_jobs`, `query_jobs`, `query_jobs_in_chunks`, `abort_job`, `job_timeline`, `replace_job_metadata`, `update_job_metadata` |
 | Output and usage | `job_logs`, `follow_job_logs`, `job_usage` |
 | Events | `watch_jobs`, `watch_job_events`, `subscribe_job_events` |
 | Nodes | `list_nodes`, `node`, `node_utilization`, `drain_node`, `undrain_node`, `remove_node` |
@@ -165,6 +165,32 @@ Resending is always safe, since every job's id is its idempotency key: after a
 timeout, a lost connection, a leader change, or any `unknown` outcome, send the
 whole set again. Jobs that already committed come back `already_submitted`, and
 refused ones are refused again.
+
+## Reading many jobs at once
+
+`query_jobs` reads up to 4,096 jobs by id in one round trip. Each id gets one
+entry, in request order: `found`, with the job's summary row (as `list_jobs`
+gives it) and its attempts (as `job` gives them), or `not_found`. It is a read,
+so the client's `ReadOptions` apply; pass a submission's `log_index` as
+`min_index` to be sure the jobs it committed are visible.
+
+```rust,no_run
+# async fn go(client: &coppice_client::Client, ids: Vec<coppice_client::JobId>)
+#     -> coppice_client::Result<()> {
+let answer = client.query_jobs(&ids).await?.into_inner();
+for entry in answer.found() {
+    let summary = entry.summary.as_ref().expect("a found job has a summary");
+    let attempts = entry.attempts.as_deref().unwrap_or_default();
+    println!("{} is {} after {} attempt(s)", entry.job, summary.state, attempts.len());
+}
+for missing in answer.not_found() {
+    println!("{missing} not found");
+}
+# Ok(()) }
+```
+
+`query_jobs_in_chunks` reads any number of ids as consecutive reads of at most
+4,096 each.
 
 ## Preemption
 

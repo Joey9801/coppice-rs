@@ -1078,6 +1078,56 @@ pub struct ListJobsResponse {
     pub next_cursor: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// Batched job read (POST /api/v1/jobs/query)
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/jobs/query` (ADR 0049): read up to
+/// [`MAX_JOBS_PER_QUERY`](coppice_core::job::MAX_JOBS_PER_QUERY) jobs by id.
+/// A read, carried in a `POST` body only because the ids do not fit in a
+/// query string; the read options stay query parameters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryJobsRequest {
+    /// Non-empty and at most `MAX_JOBS_PER_QUERY`. An id named twice is
+    /// answered twice.
+    pub jobs: Vec<JobId>,
+}
+
+/// The answer to a batched read: one entry per requested id, in request
+/// order, all from the one view at `applied_index`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryJobsResponse {
+    /// The applied index of the view every entry was read from — the same
+    /// value as the `Coppice-Applied-Index` header.
+    pub applied_index: u64,
+    pub jobs: Vec<JobQueryEntry>,
+}
+
+/// One requested id's answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobQueryEntry {
+    /// The requested id, echoed.
+    pub job: JobId,
+    pub status: JobQueryStatus,
+    /// For `found`: the job's row, exactly as `GET /api/v1/jobs` gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<JobSummary>,
+    /// For `found`: the job's attempts, exactly as `JobDetail` gives them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<Vec<AttemptView>>,
+}
+
+/// Whether a requested id names a job in the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobQueryStatus {
+    Found,
+    /// The view has no such job: never submitted, evicted by retention, or
+    /// (below `strong`) not yet applied on this replica.
+    NotFound,
+}
+
 /// The keyset pagination cursor: the literal `v1:<job-id>`.
 ///
 /// Opaque by contract (the `v1:` version tag lets the format change), so

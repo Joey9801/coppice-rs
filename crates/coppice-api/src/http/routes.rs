@@ -24,11 +24,12 @@ use serde::Deserialize;
 use coppice_authn::ActorExt;
 use coppice_core::entity_ref::{self, QuotaEntityRef};
 use coppice_core::id::{JobId, NodeId};
+use coppice_core::job::MAX_JOBS_PER_QUERY;
 use coppice_core::metadata;
 use coppice_core::time::Timestamp;
 
 use super::dto::{
-    self, AbortJobRequest, AbortJobResponse, ConfigureQuotaEntityRequest,
+    self, AbortJobRequest, AbortJobResponse, ConfigureQuotaEntityRequest, QueryJobsRequest,
     ReplaceJobMetadataRequest, ReplaceJobMetadataResponse, SubmitJobsRequest,
     UpdateJobMetadataRequest, UpdateJobMetadataResponse,
 };
@@ -302,6 +303,13 @@ fn state_routes<P: ControlPlane>() -> Router<Arc<P>> {
             get(list_jobs::<P>)
                 .post(submit_jobs::<P>)
                 .layer(axum::extract::DefaultBodyLimit::max(MAX_SUBMISSION_BODY)),
+        )
+        // The ADR 0049 batched read: a read in a POST body, because the ids
+        // do not fit in a query string. Static segments win over `{job}`, so
+        // this never shadows a job id (which is always `job-…`).
+        .route(
+            "/jobs/query",
+            post(query_jobs::<P>).layer(axum::extract::DefaultBodyLimit::max(MAX_QUERY_BODY)),
         )
         .route("/jobs/{job}", get(get_job::<P>))
         .route("/jobs/{job}/abort", post(abort_job::<P>))
@@ -627,6 +635,56 @@ async fn list_jobs<P: ControlPlane>(
             .map_err(|e| HttpError::invalid(format!("invalid filter: {e}")))?;
     }
     let response = super::project::list_jobs(view.state(), filter.as_ref(), cursor, limit as usize);
+    Ok((
+        ReadIndexes {
+            applied_index: view.applied_index(),
+            committed_index: view.committed_index(),
+        },
+        Json(response),
+    ))
+}
+
+/// The most bytes a batched read's body may hold (ADR 0049): room for
+/// [`MAX_JOBS_PER_QUERY`] ids with plenty to spare.
+pub const MAX_QUERY_BODY: usize = 1024 * 1024;
+
+/// `POST /api/v1/jobs/query` (ADR 0049) — body `QueryJobsRequest`, response
+/// `QueryJobsResponse`: one entry per requested id, in request order, each
+/// the job's summary row and attempts, or `not_found`.
+///
+/// A read like any other: served by this replica, bounded by default, and
+/// honouring `?consistency=` and `?min_index=` from the query string. Only
+/// the list itself can make it fail: empty, over the limit, or a body that
+/// does not parse.
+async fn query_jobs<P: ControlPlane>(
+    State(plane): State<Arc<P>>,
+    ReadQuery(read): ReadQuery,
+    body: Result<Json<QueryJobsRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, HttpError> {
+    let Json(request) = body.map_err(|rejection| {
+        if rejection.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+            HttpError::invalid(format!(
+                "the query body is larger than the {} MiB limit; split the ids into several reads",
+                MAX_QUERY_BODY / (1024 * 1024)
+            ))
+        } else {
+            bad_body(rejection)
+        }
+    })?;
+    if request.jobs.is_empty() {
+        return Err(HttpError::invalid("a query must name at least one job"));
+    }
+    if request.jobs.len() > MAX_JOBS_PER_QUERY {
+        return Err(HttpError::invalid(format!(
+            "a query names {} jobs, more than the {MAX_JOBS_PER_QUERY} allowed; \
+             split the ids into several reads",
+            request.jobs.len()
+        )));
+    }
+    let view = plane
+        .read_state(read.into_options(Consistency::Bounded))
+        .await?;
+    let response = super::project::query_jobs(view.state(), &request.jobs, view.applied_index());
     Ok((
         ReadIndexes {
             applied_index: view.applied_index(),
@@ -3842,6 +3900,116 @@ mod tests {
         assert_eq!(body["cost"]["true_up"], serde_json::Value::Null);
         // state_since falls back to submission time for a queued job.
         assert_eq!(body["state_since"], body["submitted_at"]);
+    }
+
+    // ---- batched job read (POST /api/v1/jobs/query, ADR 0049) ------------
+
+    #[tokio::test]
+    async fn query_jobs_answers_every_id_in_request_order() {
+        let a: JobId = "job-00000000-0000-0000-0000-000000000001".parse().unwrap();
+        let b: JobId = "job-00000000-0000-0000-0000-000000000002".parse().unwrap();
+        let missing = JobId::new();
+        let plane = stub_plane(state_with_jobs(&[a, b]));
+        let body = format!(r#"{{"jobs":["{b}","{missing}","{a}","{b}"]}}"#);
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json("/api/v1/jobs/query", &body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // A read like any other: staleness headers, bounded by default.
+        assert!(response
+            .headers()
+            .contains_key(super::super::COPPICE_APPLIED_INDEX));
+        assert_eq!(
+            *plane.read_consistency.lock().unwrap(),
+            vec![Consistency::Bounded]
+        );
+        let body = body_json(response).await;
+        assert_eq!(body["applied_index"], 1);
+        let jobs = body["jobs"].as_array().unwrap();
+        assert_eq!(
+            jobs.len(),
+            4,
+            "one entry per requested id, repeats included"
+        );
+        let statuses: Vec<_> = jobs
+            .iter()
+            .map(|e| (e["job"].as_str().unwrap().to_string(), e["status"].clone()))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                (b.to_string(), "found".into()),
+                (missing.to_string(), "not_found".into()),
+                (a.to_string(), "found".into()),
+                (b.to_string(), "found".into()),
+            ]
+        );
+        // A found job carries its row and its attempts; a missing one neither.
+        assert_eq!(jobs[0]["summary"]["id"], b.to_string());
+        assert_eq!(jobs[0]["summary"]["state"], "queued");
+        assert_eq!(jobs[0]["attempts"], serde_json::json!([]));
+        assert!(jobs[1].get("summary").is_none());
+        assert!(jobs[1].get("attempts").is_none());
+    }
+
+    #[tokio::test]
+    async fn query_jobs_honours_the_read_options() {
+        let job = JobId::new();
+        let plane = stub_plane(state_with_jobs(&[job]));
+        let response = router(Arc::clone(&plane))
+            .oneshot(post_json(
+                "/api/v1/jobs/query?consistency=strong&min_index=7",
+                &format!(r#"{{"jobs":["{job}"]}}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            *plane.read_consistency.lock().unwrap(),
+            vec![Consistency::Strong]
+        );
+    }
+
+    #[tokio::test]
+    async fn query_jobs_refuses_an_empty_or_oversized_list() {
+        let empty = app(None)
+            .oneshot(post_json("/api/v1/jobs/query", r#"{"jobs":[]}"#))
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(empty).await["code"], "INVALID_ARGUMENT");
+
+        let ids: Vec<String> = (0..=MAX_JOBS_PER_QUERY)
+            .map(|_| format!("\"{}\"", JobId::new()))
+            .collect();
+        let over = app(None)
+            .oneshot(post_json(
+                "/api/v1/jobs/query",
+                &format!(r#"{{"jobs":[{}]}}"#, ids.join(",")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(over.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(over).await;
+        assert_eq!(body["code"], "INVALID_ARGUMENT");
+        assert!(body["message"].as_str().unwrap().contains("4096"));
+    }
+
+    #[tokio::test]
+    async fn query_jobs_refuses_a_body_over_the_limit_by_name() {
+        let padding = "x".repeat(MAX_QUERY_BODY);
+        let response = app(None)
+            .oneshot(post_json(
+                "/api/v1/jobs/query",
+                &format!(r#"{{"jobs":["{padding}"]}}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "INVALID_ARGUMENT");
+        assert!(body["message"].as_str().unwrap().contains("1 MiB"));
     }
 
     // ---- job timeline (GET /api/v1/jobs/{job}/timeline, ADR 0032) --------

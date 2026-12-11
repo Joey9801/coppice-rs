@@ -52,6 +52,12 @@ takes a list of up to 4,096 jobs (16 MiB of body) and judges each on its own
 `unknown` if the submission stopped partway. A resend commits only what had
 not committed, and refuses a refused job again.
 
+`POST /api/v1/jobs/query` reads up to 4,096 jobs by id in one request
+([ADR 0049](../../docs/decisions/0049-batched-job-reads-and-aborts.md)). It is
+a read like any other (bounded by default, `?consistency=` and `?min_index=`
+in the query string), and answers one entry per id: the job's summary row and
+attempts, or `not_found`.
+
 A **new** submission's id must be a `job-<uuidv7>` whose timestamp is at most
 24 h old and at most 5 min in the future when it reaches the leader; anything
 else is `INVALID_ARGUMENT`. A retry of an already-committed submission is

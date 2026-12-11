@@ -766,6 +766,123 @@ impl JobSubmission {
     }
 }
 
+/// The most job ids one batched read may name — the server's limit, mirrored
+/// so a request that cannot succeed is refused before it is sent.
+pub const MAX_JOBS_PER_QUERY: usize = 4096;
+
+/// `POST /api/v1/jobs/query`: read up to [`MAX_JOBS_PER_QUERY`] jobs by id,
+/// each with its summary row and attempts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct QueryJobsRequest {
+    /// The ids, in order: non-empty and at most [`MAX_JOBS_PER_QUERY`]. An id
+    /// named twice is answered twice.
+    pub jobs: Vec<JobId>,
+}
+
+impl QueryJobsRequest {
+    /// A read of `jobs`, in order.
+    pub fn new(jobs: impl IntoIterator<Item = JobId>) -> QueryJobsRequest {
+        QueryJobsRequest {
+            jobs: jobs.into_iter().collect(),
+        }
+    }
+
+    /// Check the rules the server enforces: at least one id, and at most
+    /// [`MAX_JOBS_PER_QUERY`].
+    pub fn validate(&self) -> Result<(), String> {
+        if self.jobs.is_empty() {
+            return Err("a query must name at least one job".to_string());
+        }
+        if self.jobs.len() > MAX_JOBS_PER_QUERY {
+            return Err(format!(
+                "a query names {} jobs, more than the {MAX_JOBS_PER_QUERY} allowed",
+                self.jobs.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether a requested id names a job.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+#[non_exhaustive]
+pub enum JobQueryStatus {
+    /// The job exists; `summary` and `attempts` are present.
+    Found,
+    /// The view has no such job: never submitted, evicted by retention, or
+    /// (below a strong read) not yet applied on the replica that answered.
+    NotFound,
+    /// A status this client does not know — a newer server's vocabulary, kept
+    /// verbatim. See [`super`] for why this carries the spelling.
+    #[serde(untagged)]
+    #[strum(default)]
+    Other(String),
+}
+
+/// One requested id's answer in a [`QueryJobsResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct JobQueryEntry {
+    /// The requested id, echoed.
+    pub job: JobId,
+    /// Whether it was found.
+    pub status: JobQueryStatus,
+    /// For `found`: the job's row, exactly as the job list gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<JobSummary>,
+    /// For `found`: the job's attempts, exactly as [`JobDetail`] gives them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<Vec<AttemptView>>,
+}
+
+impl JobQueryEntry {
+    /// Whether the job was found.
+    pub fn is_found(&self) -> bool {
+        self.status == JobQueryStatus::Found
+    }
+}
+
+/// The answer to a batched read: one [`JobQueryEntry`] per requested id, in
+/// request order, all read from one view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct QueryJobsResponse {
+    /// The applied index of the view every entry was read from.
+    pub applied_index: u64,
+    /// One entry per requested id, in request order.
+    pub jobs: Vec<JobQueryEntry>,
+}
+
+impl QueryJobsResponse {
+    /// The entries for jobs that were found.
+    pub fn found(&self) -> impl Iterator<Item = &JobQueryEntry> {
+        self.jobs.iter().filter(|e| e.is_found())
+    }
+
+    /// The ids that were not found, in request order.
+    pub fn not_found(&self) -> impl Iterator<Item = JobId> + '_ {
+        self.jobs
+            .iter()
+            .filter(|e| e.status == JobQueryStatus::NotFound)
+            .map(|e| e.job)
+    }
+}
+
 /// The most jobs one submission may carry — the server's limit, mirrored so a
 /// request that cannot succeed is refused before it is sent.
 pub const MAX_JOBS_PER_SUBMISSION: usize = 4096;

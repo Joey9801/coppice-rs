@@ -283,6 +283,27 @@ fn job_read_models_round_trip_through_the_client() {
         next_cursor: None,
     });
 
+    round_trip::<dto::QueryJobsResponse, client::QueryJobsResponse>(&dto::QueryJobsResponse {
+        applied_index: 77,
+        jobs: vec![
+            dto::JobQueryEntry {
+                job: jid(1),
+                status: dto::JobQueryStatus::Found,
+                summary: Some(summary.clone()),
+                attempts: Some(vec![
+                    attempt_view(1, dto::AttemptState::Terminal, Some(node_lost)),
+                    attempt_view(2, dto::AttemptState::Running, None),
+                ]),
+            },
+            dto::JobQueryEntry {
+                job: jid(2),
+                status: dto::JobQueryStatus::NotFound,
+                summary: None,
+                attempts: None,
+            },
+        ],
+    });
+
     let spec = dto::JobSpecView {
         image: "ubuntu:22.04".to_string(),
         command: vec!["sleep".to_string(), "60".to_string()],
@@ -1262,6 +1283,17 @@ fn notice_signal_spellings_are_known_to_the_client() {
     }
     let other: client::NoticeSignal = serde_json::from_value(json!("SIGKILL")).unwrap();
     assert!(other.is_unknown());
+}
+
+#[test]
+fn query_jobs_request_decodes_into_the_server_type() {
+    request_round_trip::<client::QueryJobsRequest, dto::QueryJobsRequest>(
+        &client::QueryJobsRequest::new([client::JobId::new(), client::JobId::new()]),
+    );
+    assert_eq!(
+        client::MAX_JOBS_PER_QUERY,
+        coppice_core::job::MAX_JOBS_PER_QUERY
+    );
 }
 
 #[test]

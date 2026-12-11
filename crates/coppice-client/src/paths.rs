@@ -53,6 +53,9 @@ pub const JOBS: &str = "/jobs";
 /// stays open.
 pub const EVENTS: &str = "/events";
 
+/// `POST /jobs/query` — read many jobs by id (a read, in a `POST` body).
+pub const JOBS_QUERY: &str = "/jobs/query";
+
 /// `GET /nodes` — the node list.
 pub const NODES: &str = "/nodes";
 
