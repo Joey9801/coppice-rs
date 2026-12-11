@@ -104,6 +104,25 @@ that the image reference still goes through the mirror.
   transient state only when nothing can move the job past it. Otherwise
   poll for a state that, once reached, stays reached.
 
+- **`interleaved_stdout_stderr_streams_are_tagged`** (issue #196, local
+  rootless Podman only) — the stored stdout was complete but had a repeated
+  tail (`out-10..12` twice), and the strict-ascending order check read that
+  as a reorder. The repeat is the §8.2 stop-path replay. When a dead
+  container's follow stream does not EOF within the follower's
+  `DIED_EOF_GRACE` (250 ms), the follower runs a `follow=false` catch-up from
+  the last forwarded second and re-stores that second's lines. Podman misses
+  the grace often. Docker misses it less often, but can on a loaded runner.
+  A copy keeps its original's daemon timestamp, and the store reads back in
+  `at` order with ties in write order. So the replay's shape depends on the
+  daemon's timestamp precision. Docker stamps nanoseconds, so each copy sits
+  next to its original (`1, 1, 2, 2`). Podman's compat logs API stamps whole
+  seconds (`podman logs -t` shows µs, the API does not), so the copies form a
+  repeated tail (`1, 2, 1, 2`). Fixed in the test: each stream's first
+  occurrences must ascend, the stream may step back to a lower value at most
+  once, and every repeat must be one extra copy inside one boundary second.
+  More generally, any docker-executor test that stops a container and reads
+  its logs back must allow that boundary-second replay, in both shapes.
+
 ## Filing a new flake
 
 If you've confirmed (via fresh dispatch, not a rerun) that a failure is a
