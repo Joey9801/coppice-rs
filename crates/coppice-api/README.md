@@ -6,7 +6,7 @@ UI and CLI are both built on this same surface.
 
 > **Status: early stub.** Today the crate defines only the boundary types — the
 > [`ApiError`](src/lib.rs) taxonomy and the [`ControlPlane`](src/lib.rs) trait
-> with `submit_jobs` / `abort_job`. There is no transport, no read path, no
+> with `submit_jobs` / `abort_jobs`. There is no transport, no read path, no
 > subscription fanout, and no authn/z yet. This README describes the intended
 > role so the shape those additions grow into is on record; the design docs
 > linked throughout are authoritative.
@@ -23,7 +23,7 @@ and enforce it). See
 
 ### Writes route to the leader
 
-Mutating requests (`SubmitJobs`, `AbortJob`, admin/policy commands) resolve to a
+Mutating requests (`SubmitJobs`, `AbortJobs`, admin/policy commands) resolve to a
 Raft command; a follower forwards internally to the current leader. A call
 returns only once its command is **committed and applied** — never merely queued
 or committed — matching `Consensus::propose`'s contract. The error taxonomy
@@ -52,6 +52,14 @@ takes a list of up to 4,096 jobs (16 MiB of body) and judges each on its own
 `unknown` if the submission stopped partway. A resend commits only what had
 not committed, and refuses a refused job again.
 
+`POST /api/v1/jobs/abort` aborts up to 4,096 jobs (1 MiB of body) and answers
+one outcome per job — `accepted` (aborting a job whose abort is already
+pending is accepted and changes nothing), `already_terminal`, `not_found`,
+`refused`, or `unknown` — plus a `log_index`. A request naming a job twice is
+`INVALID_ARGUMENT` as a whole. `POST /api/v1/jobs/{job}/abort` is an abort of one whose outcome
+picks the status: `200`, `404` for an unknown job, `409` for one that has
+already ended. Abort reasons are at most 1,024 bytes (ADR 0049).
+
 `POST /api/v1/jobs/query` reads up to 4,096 jobs by id in one request
 ([ADR 0049](../../docs/decisions/0049-batched-job-reads-and-aborts.md)). It is
 a read like any other (bounded by default, `?consistency=` and `?min_index=`
@@ -64,7 +72,7 @@ else is `INVALID_ARGUMENT`. A retry of an already-committed submission is
 exempt, however old its id. An identical payload resent under someone else's
 job id is `REJECTED`, not a retry: the submitter is part of the identity.
 
-The API is the proposer for the `SubmitJobs`, `AbortJob`, and admin commands
+The API is the proposer for the `SubmitJobs`, `AbortJobs`, and admin commands
 (`SetNodeDrain`, `ConfigureQuotaEntity`, `UpdatePolicy`,
 `BumpClusterVersion`) in the catalog, and pre-validates them so apply-time
 rejections stay a backstop for races.

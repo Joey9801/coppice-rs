@@ -847,7 +847,7 @@ async fn a_client_pointed_at_a_follower_submits_observes_and_aborts() {
     // (f) Observe the abort, again from the follower. `AbortJobResponse`
     // carries no `log_index` to pin a `?min_index=`, so this polls the
     // follower's own bounded read instead — it will catch up once ordinary
-    // raft replication carries the committed `AbortJob` back to it.
+    // raft replication carries the committed `AbortJobs` back to it.
     poll(
         Duration::from_secs(20),
         "the follower's own read shows the job aborted",

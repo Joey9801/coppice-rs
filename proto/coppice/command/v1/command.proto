@@ -47,7 +47,7 @@ message Command {
 
   oneof body {
     SubmitJobs submit_jobs = 11;
-    AbortJob abort_job = 9;
+    AbortJobs abort_jobs = 12;
     UpdateJobMetadata update_job_metadata = 10;
 
     CommitPlacements commit_placements = 16;
@@ -96,6 +96,9 @@ message Command {
   // Was the single-job `SubmitJob`; replaced by SubmitJobs (ADR 0048).
   reserved 8;
   reserved "submit_job";
+  // Was the single-job `AbortJob`; replaced by AbortJobs (ADR 0049).
+  reserved 9;
+  reserved "abort_job";
 }
 
 // Record a chunk of one submission of jobs (ADR 0048). Each job is judged on
@@ -125,15 +128,26 @@ message JobSubmission {
   uint64 multiplier_q32_32 = 2;
 }
 
-// Request an abort: sets the job's abort record, terminates immediately
-// when no agent interaction is needed, otherwise the outcome arrives
-// through ingestion. Legal in every non-terminal state.
-message AbortJob {
-  coppice.core.v1.JobId job = 1;
-  optional string reason = 2;
-  int64 requested_at_us = 3;
+// Request aborts of a chunk of jobs (ADR 0049). For each job: set its abort
+// record, terminate immediately when no agent interaction is needed,
+// otherwise the outcome arrives through ingestion. Each job is judged on its
+// own, legal in every non-terminal state, and a refused job has zero effects;
+// the apply result reports an outcome per job. Only an empty command, or one
+// over MAX_ABORTS_PER_COMMAND, is rejected as a whole. The leader splits an
+// API abort into commands of at most MAX_ABORTS_PER_COMMAND jobs.
+message AbortJobs {
+  // In request order, at most MAX_ABORTS_PER_COMMAND.
+  repeated JobAbort jobs = 1;
+  int64 requested_at_us = 2;
   // Who asked (ADR 0023). Absent on an internal proposal.
-  coppice.core.v1.Actor actor = 4;
+  coppice.core.v1.Actor actor = 3;
+}
+
+// One job within an AbortJobs.
+message JobAbort {
+  coppice.core.v1.JobId job = 1;
+  // At most MAX_ABORT_REASON_BYTES bytes.
+  optional string reason = 2;
 }
 
 // Replace or patch a job's metadata map (ADR 0042). Legal in every state,

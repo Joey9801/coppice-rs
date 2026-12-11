@@ -596,7 +596,7 @@ mod tests {
     use coppice_core::resource::Resources;
     use coppice_state::{AttemptRecord, JobRecord, NodeRecord, StateMachine};
 
-    use crate::http::dto::AbortJobRequest;
+    use crate::http::dto::AbortJobsRequest;
     use crate::http::dto::SubmitJobsResponse;
     use crate::{
         ApiError, CoordinatorSummary, JobTimelineWindow, LogFetchError, LogFetchOutcome,
@@ -685,11 +685,11 @@ mod tests {
         ) -> Result<SubmitJobsResponse, ApiError> {
             unimplemented!("usage tests never submit")
         }
-        async fn abort_job(
+        async fn abort_jobs(
             &self,
-            _req: AbortJobRequest,
+            _req: AbortJobsRequest,
             _actor: coppice_state::Actor,
-        ) -> Result<(), ApiError> {
+        ) -> Result<crate::http::dto::AbortJobsResponse, ApiError> {
             unimplemented!("usage tests never abort")
         }
         async fn update_job_metadata(

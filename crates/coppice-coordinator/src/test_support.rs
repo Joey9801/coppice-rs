@@ -299,9 +299,12 @@ impl FakeConsensus {
 impl Consensus for FakeConsensus {
     async fn propose(&self, command: Command) -> Result<Applied, ConsensusError> {
         // An accepted submission reports every job submitted, as apply would
-        // for fresh jobs (ADR 0048); every other command applies empty.
+        // for fresh jobs (ADR 0048), and an abort every job accepted; every
+        // other command applies empty.
         let jobs = match &command {
             Command::SubmitJobs(c) => vec![coppice_state::JobOutcome::Submitted; c.jobs.len()],
+            // An accepted abort reports every job's abort accepted (ADR 0049).
+            Command::AbortJobs(c) => vec![coppice_state::JobOutcome::AbortAccepted; c.jobs.len()],
             _ => Vec::new(),
         };
         let mut proposed = self.proposed.lock().unwrap();

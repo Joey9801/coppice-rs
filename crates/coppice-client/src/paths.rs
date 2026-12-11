@@ -53,6 +53,9 @@ pub const JOBS: &str = "/jobs";
 /// stays open.
 pub const EVENTS: &str = "/events";
 
+/// `POST /jobs/abort` — abort many jobs.
+pub const JOBS_ABORT: &str = "/jobs/abort";
+
 /// `POST /jobs/query` — read many jobs by id (a read, in a `POST` body).
 pub const JOBS_QUERY: &str = "/jobs/query";
 

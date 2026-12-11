@@ -268,7 +268,7 @@ service RaftAdminService {
   // Single hop by construction: a receiver that is not the leader answers
   // with the NotLeader outcome rather than forwarding again.
   rpc ForwardSubmitJobs(ForwardSubmitJobsRequest) returns (ForwardSubmitJobsResponse);
-  rpc ForwardAbortJob(ForwardAbortJobRequest) returns (ForwardAbortJobResponse);
+  rpc ForwardAbortJobs(ForwardAbortJobsRequest) returns (ForwardAbortJobsResponse);
   rpc ForwardConfigureQuotaEntity(ForwardConfigureQuotaEntityRequest)
       returns (ForwardConfigureQuotaEntityResponse);
   // The fourth: `PUT /api/v1/authorization` (ADR 0023). Unlike the three
@@ -601,20 +601,54 @@ message ForwardJobOutcome {
   optional string message = 4;
 }
 
-// A follower's forwarding of `POST /api/v1/jobs/{job}/abort`. The job id is
-// the one the HTTP layer already resolved from the path.
-message ForwardAbortJobRequest {
+// A follower's forwarding of `POST /api/v1/jobs/abort` and of the
+// single-job `POST /api/v1/jobs/{job}/abort`, which is an abort of one
+// (ADR 0049). Mirrors the JSON write body: what crosses the hop is the
+// client's request, not a decision derived from it.
+message ForwardAbortJobsRequest {
   bytes history_id = 1; // 16-byte stamped history id (ADR 0016, ADR 0037 §3).
-  coppice.core.v1.JobId job = 8;
-  optional string reason = 9;
-  // As ForwardSubmitJobsRequest.actor. Load-bearing beyond the role check
-  // here: ADR 0023's ownership grant compares this principal to the job's
+  // In request order. The leader checks the count, the ids' uniqueness and
+  // each reason's length again, exactly as for a direct abort.
+  repeated ForwardJobAbort jobs = 2;
+  // As ForwardSubmitJobsRequest.actor. Load-bearing beyond the role check:
+  // ADR 0023's ownership grant compares this principal to the job's
   // submitted_by, so a lost actor would turn an owner's abort into a 403.
-  coppice.core.v1.Actor actor = 10;
+  coppice.core.v1.Actor actor = 3;
 }
 
-message ForwardAbortJobResponse {
+// One job of a forwarded abort, spelled as the JSON body spells it.
+message ForwardJobAbort {
+  coppice.core.v1.JobId job = 1;
+  // As the client wrote it; the leader checks its length.
+  optional string reason = 2;
+}
+
+// The leader's answer to a forwarded abort. `outcome` says whether the
+// request was understood at all; when it is `applied`, `jobs` carries one
+// outcome per job in request order and `applied.log_index` the request's
+// read-your-writes cursor.
+message ForwardAbortJobsResponse {
   ForwardWriteOutcome outcome = 1;
+  repeated ForwardAbortOutcome jobs = 2;
+}
+
+// What became of one job of a forwarded abort, as the JSON response spells
+// it.
+message ForwardAbortOutcome {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_ACCEPTED = 1;
+    STATUS_ALREADY_TERMINAL = 2;
+    STATUS_NOT_FOUND = 3;
+    STATUS_REFUSED = 4;
+    STATUS_UNKNOWN = 5;
+  }
+  coppice.core.v1.JobId job = 1;
+  Status status = 2;
+  // For refused and unknown: the wire error code the outcome carries
+  // (INVALID_ARGUMENT, PERMISSION_DENIED, REJECTED, UNAVAILABLE), and why.
+  optional string code = 3;
+  optional string message = 4;
 }
 
 // A follower's forwarding of `POST /api/v1/quota-entities`.

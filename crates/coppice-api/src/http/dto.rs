@@ -2064,6 +2064,169 @@ pub struct AbortJobRequest {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct AbortJobResponse {}
 
+/// `POST /api/v1/jobs/abort` (ADR 0049): abort up to
+/// [`MAX_JOBS_PER_ABORT`](coppice_core::job::MAX_JOBS_PER_ABORT) jobs.
+///
+/// **Not atomic.** Each job is judged on its own, and the response reports
+/// every job's outcome. A repeated abort changes nothing, so resending a
+/// whole request after an unknown outcome is safe.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbortJobsRequest {
+    /// Non-empty, at most `MAX_JOBS_PER_ABORT`, and no job twice: a request
+    /// breaking any of these is malformed as a whole.
+    pub jobs: Vec<JobAbortRequest>,
+}
+
+impl AbortJobsRequest {
+    /// The whole-request rules (ADR 0049): at least one job, at most
+    /// [`MAX_JOBS_PER_ABORT`](coppice_core::job::MAX_JOBS_PER_ABORT), and no
+    /// job id twice. Run at the HTTP edge and again by the leader's write
+    /// path, so a forwarded request is held to the same rules. A breach is
+    /// the text of an `INVALID_ARGUMENT`.
+    pub fn validate(&self) -> Result<(), String> {
+        use coppice_core::job::MAX_JOBS_PER_ABORT;
+        if self.jobs.is_empty() {
+            return Err("an abort must name at least one job".into());
+        }
+        if self.jobs.len() > MAX_JOBS_PER_ABORT {
+            return Err(format!(
+                "an abort names {} jobs, more than the {MAX_JOBS_PER_ABORT} allowed; split the \
+                 jobs into several aborts",
+                self.jobs.len()
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(repeat) = self.jobs.iter().find(|item| !seen.insert(item.job)) {
+            return Err(format!(
+                "job {} appears more than once in this abort; name each job once",
+                repeat.job
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One job within an [`AbortJobsRequest`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobAbortRequest {
+    pub job: JobId,
+    /// Optional reason, recorded on the job, at most
+    /// [`MAX_ABORT_REASON_BYTES`](coppice_core::job::MAX_ABORT_REASON_BYTES).
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The answer to an abort that was understood (ADR 0049): one outcome per
+/// job, in request order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbortJobsResponse {
+    /// A Raft log index at or after every abort this request committed; pair
+    /// it with `?min_index=` for read-your-writes. When nothing was committed
+    /// it is the index the leader judged the request at.
+    pub log_index: u64,
+    /// One per named job, in request order.
+    pub jobs: Vec<AbortOutcome>,
+}
+
+/// What became of one job of an abort.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbortOutcome {
+    /// The job's id, echoed.
+    pub job: JobId,
+    pub status: AbortStatus,
+    /// For `refused` and `unknown`: the error code a whole request refused
+    /// for the same reason would carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// For `refused` and `unknown`: why, for a human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// The status of one job of an abort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbortStatus {
+    /// The job has a committed abort request: newly, or from an earlier
+    /// abort still pending, which stands unchanged.
+    Accepted,
+    /// The job had already ended before this abort; nothing changed.
+    AlreadyTerminal,
+    /// No such job: never submitted, or evicted by retention. Nothing
+    /// changed.
+    NotFound,
+    /// Refused; nothing changed for this job.
+    Refused,
+    /// The request stopped before this job's outcome was known. It may or
+    /// may not have committed; resending is safe.
+    Unknown,
+}
+
+impl AbortOutcome {
+    fn bare(job: JobId, status: AbortStatus) -> Self {
+        AbortOutcome {
+            job,
+            status,
+            code: None,
+            message: None,
+        }
+    }
+
+    pub fn accepted(job: JobId) -> Self {
+        Self::bare(job, AbortStatus::Accepted)
+    }
+
+    pub fn already_terminal(job: JobId) -> Self {
+        Self::bare(job, AbortStatus::AlreadyTerminal)
+    }
+
+    pub fn not_found(job: JobId) -> Self {
+        Self::bare(job, AbortStatus::NotFound)
+    }
+
+    /// Refused for `fault`, with the code a whole request refused the same
+    /// way would carry.
+    pub fn refused(job: JobId, fault: crate::ItemFault, message: impl Into<String>) -> Self {
+        AbortOutcome {
+            job,
+            status: AbortStatus::Refused,
+            code: Some(super::error::item_code(fault).as_str().to_string()),
+            message: Some(message.into()),
+        }
+    }
+
+    /// Unresolved: the request stopped before this job's outcome was known.
+    pub fn unknown(job: JobId, message: impl Into<String>) -> Self {
+        AbortOutcome {
+            job,
+            status: AbortStatus::Unknown,
+            code: Some(super::error::ErrorCode::Unavailable.as_str().to_string()),
+            message: Some(message.into()),
+        }
+    }
+
+    /// The outcome an abort's refusal stands for: an unknown job is
+    /// `not_found`, an ended one `already_terminal`, and anything else
+    /// `refused` with the code the rejection carries.
+    pub fn from_rejection(job: JobId, reason: &coppice_state::RejectionReason) -> Self {
+        use coppice_state::RejectionReason as R;
+        match reason {
+            R::UnknownJob(_) => Self::not_found(job),
+            R::JobTerminal(_) => Self::already_terminal(job),
+            R::InvalidAbortReason(_) | R::DuplicateJobInAbort(_) => {
+                Self::refused(job, crate::ItemFault::Invalid, reason.to_string())
+            }
+            other => Self::refused(
+                job,
+                crate::ItemFault::Rejected(crate::RejectionKind::of(other)),
+                other.to_string(),
+            ),
+        }
+    }
+}
+
 /// `PUT /api/v1/jobs/{job}/metadata` (ADR 0042) — the whole map, replacing
 /// whatever is stored.
 ///

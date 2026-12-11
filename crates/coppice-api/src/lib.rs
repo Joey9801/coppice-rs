@@ -23,9 +23,9 @@ use std::sync::Arc;
 use coppice_core::time::Timestamp;
 use coppice_state::ViewMemos;
 use http::dto::{
-    AbortJobRequest, ConfigureQuotaEntityRequest, ConfigureQuotaEntityResponse, EvictNodeRequest,
-    SetNodeDrainRequest, SubmitJobsRequest, SubmitJobsResponse, UpdateAuthorizationRequest,
-    UpdateAuthorizationResponse, UpdateJobMetadataResponse,
+    AbortJobsRequest, AbortJobsResponse, ConfigureQuotaEntityRequest, ConfigureQuotaEntityResponse,
+    EvictNodeRequest, SetNodeDrainRequest, SubmitJobsRequest, SubmitJobsResponse,
+    UpdateAuthorizationRequest, UpdateAuthorizationResponse, UpdateJobMetadataResponse,
 };
 
 /// The argument of [`ControlPlane::update_job_metadata`] (ADR 0042).
@@ -809,14 +809,24 @@ pub trait ControlPlane: Send + Sync + 'static {
         actor: coppice_state::Actor,
     ) -> impl Future<Output = Result<SubmitJobsResponse, ApiError>> + Send;
 
-    /// Propose the abort on behalf of `actor`; same two-check arrangement as
-    /// [`submit_jobs`](ControlPlane::submit_jobs). Ownership rides along for
-    /// free: apply compares the actor's principal to the job's `submitted_by`.
-    fn abort_job(
+    /// Abort jobs on behalf of `actor` (ADR 0049), judging each on its own:
+    /// the response carries one outcome per job — `accepted`,
+    /// `already_terminal`, `not_found`, `refused` or `unknown`. An `Err` is
+    /// only for what is not about any one job — no leader, the write
+    /// unavailable, a request over the limits.
+    ///
+    /// Authority is judged per job, as for [`submit_jobs`]: the leader's write
+    /// path screens each job against its view (a miss only behind a read
+    /// barrier), and apply re-checks at the command's log position, where
+    /// ownership is compared with the job's `submitted_by`. The single-job
+    /// route is a call of one.
+    ///
+    /// [`submit_jobs`]: ControlPlane::submit_jobs
+    fn abort_jobs(
         &self,
-        req: AbortJobRequest,
+        req: AbortJobsRequest,
         actor: coppice_state::Actor,
-    ) -> impl Future<Output = Result<(), ApiError>> + Send;
+    ) -> impl Future<Output = Result<AbortJobsResponse, ApiError>> + Send;
 
     /// Propose the ADR 0042 metadata write on behalf of `actor` — one method
     /// for both routes, because they are one command: `PUT` carries a
@@ -830,8 +840,7 @@ pub trait ControlPlane: Send + Sync + 'static {
     /// only apply can measure) comes back as
     /// `RejectionReason::InvalidJobMetadata` through
     /// [`ApiError::Rejected`]; an unknown job as `RejectionReason::UnknownJob`
-    /// through the same arm, which is the 409 an abort of an unknown job
-    /// already gives.
+    /// through the same arm, a 409.
     fn update_job_metadata(
         &self,
         req: UpdateJobMetadataCall,

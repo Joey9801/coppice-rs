@@ -31,7 +31,7 @@ this crate is that API in Rust.
 
 | Area | Methods |
 | --- | --- |
-| Jobs | `submit_jobs`, `submit_job`, `submit_jobs_in_chunks`, `job`, `list_jobs`, `query_jobs`, `query_jobs_in_chunks`, `abort_job`, `job_timeline`, `replace_job_metadata`, `update_job_metadata` |
+| Jobs | `submit_jobs`, `submit_job`, `submit_jobs_in_chunks`, `job`, `list_jobs`, `query_jobs`, `query_jobs_in_chunks`, `abort_jobs`, `abort_jobs_in_chunks`, `abort_job`, `job_timeline`, `replace_job_metadata`, `update_job_metadata` |
 | Output and usage | `job_logs`, `follow_job_logs`, `job_usage` |
 | Events | `watch_jobs`, `watch_job_events`, `subscribe_job_events` |
 | Nodes | `list_nodes`, `node`, `node_utilization`, `drain_node`, `undrain_node`, `remove_node` |
@@ -165,6 +165,39 @@ Resending is always safe, since every job's id is its idempotency key: after a
 timeout, a lost connection, a leader change, or any `unknown` outcome, send the
 whole set again. Jobs that already committed come back `already_submitted`, and
 refused ones are refused again.
+
+## Aborting many jobs at once
+
+`abort_jobs` aborts up to 4,096 jobs in one round trip, and answers one outcome
+per job: `accepted`, `already_terminal`, `not_found`, `refused` (with a `code`
+and `message`), or `unknown`. Like a submission it is not atomic, so an `Ok`
+does not mean every job was aborted. Resending the whole request is always
+safe: a job whose abort is pending answers `accepted` again and a job it ended
+answers `already_terminal`, with nothing changed. Each job may appear only once
+per request.
+
+```rust,no_run
+# async fn go(client: &coppice_client::Client, ids: Vec<coppice_client::JobId>)
+#     -> coppice_client::Result<()> {
+use coppice_client::{AbortJobsRequest, JobAbortRequest};
+
+let request = AbortJobsRequest::new(
+    ids.iter().map(|&id| JobAbortRequest::new(id).with_reason("sweep cancelled")),
+);
+let response = client.abort_jobs(&request).await?;
+for refused in response.refused() {
+    eprintln!("{} refused: {}", refused.job, refused.message.as_deref().unwrap_or(""));
+}
+// Accepted, already ended, or not there: none of them will keep running.
+if response.all_settled() {
+    println!("every job is stopping or already gone");
+}
+# Ok(()) }
+```
+
+`abort_jobs_in_chunks` splits any number of jobs into aborts under the limits.
+The single-job `abort_job` tells an unknown job (`404`, `ErrorCode::NotFound`)
+from one that has already ended (`409`, `ErrorCode::Rejected`).
 
 ## Reading many jobs at once
 

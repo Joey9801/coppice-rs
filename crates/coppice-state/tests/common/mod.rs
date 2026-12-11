@@ -14,10 +14,11 @@ use coppice_core::resource::Resources;
 use coppice_core::time::{Duration, Timestamp};
 use coppice_state::authz::{Actor, Binding, Role, Subject};
 use coppice_state::command::{
-    AbortJob, AllocationSpec, BumpClusterVersion, CommitPlacements, ConfigureQuotaEntity,
-    DispatchAttempt, EvictNodes, IntervalRenewal, JobSubmission, Placement, RecordAttemptExited,
-    RecordAttemptOutcome, RecordAttemptStarted, RegisterNode, RenewIntervalCharges, SetNodeDrain,
-    SetNodeDraining, SubmitJobs, UpdateAuthorization, UpdatePolicy,
+    AbortJobs, AllocationSpec, BumpClusterVersion, CommitPlacements, ConfigureQuotaEntity,
+    DispatchAttempt, EvictNodes, IntervalRenewal, JobAbort, JobSubmission, Placement,
+    RecordAttemptExited, RecordAttemptOutcome, RecordAttemptStarted, RegisterNode,
+    RenewIntervalCharges, SetNodeDrain, SetNodeDraining, SubmitJobs, UpdateAuthorization,
+    UpdatePolicy,
 };
 use coppice_state::{Applied, Command, PolicyConfig, StateMachine};
 use uuid::Uuid;
@@ -350,9 +351,11 @@ pub fn renew_cmd(renewals: Vec<(AttemptId, u32)>, at: Timestamp) -> Command {
 }
 
 pub fn abort_cmd(job: JobId, at: Timestamp) -> Command {
-    Command::AbortJob(AbortJob {
-        job,
-        reason: Some("test".into()),
+    Command::AbortJobs(AbortJobs {
+        jobs: vec![JobAbort {
+            job,
+            reason: Some("test".into()),
+        }],
         requested_at: at,
         actor: None,
     })
@@ -414,7 +417,7 @@ pub fn with_actor(command: Command, actor: Actor) -> Command {
             actor: Some(actor),
             ..c
         }),
-        Command::AbortJob(c) => Command::AbortJob(AbortJob {
+        Command::AbortJobs(c) => Command::AbortJobs(AbortJobs {
             actor: Some(actor),
             ..c
         }),

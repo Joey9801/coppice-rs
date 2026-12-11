@@ -12,7 +12,7 @@
 //!
 //! # Actor-carrying commands
 //!
-//! Nine commands — [`SubmitJobs`], [`AbortJob`], [`UpdateJobMetadata`],
+//! Nine commands — [`SubmitJobs`], [`AbortJobs`], [`UpdateJobMetadata`],
 //! [`SetNodeDrain`], [`EvictNodes`], [`ConfigureQuotaEntity`],
 //! [`UpdatePolicy`], [`UpdateAuthorization`], and
 //! [`BumpClusterVersion`] — carry an
@@ -53,7 +53,7 @@ use crate::{CaCertBundle, EnrollRole, PolicyConfig, RevokedIdentity};
 pub enum Command {
     // API-proposed.
     SubmitJobs(SubmitJobs),
-    AbortJob(AbortJob),
+    AbortJobs(AbortJobs),
     UpdateJobMetadata(UpdateJobMetadata),
     // Scheduler-proposed.
     CommitPlacements(CommitPlacements),
@@ -105,7 +105,7 @@ impl Command {
     pub fn stamped_at(&self) -> Timestamp {
         match self {
             Command::SubmitJobs(c) => c.submitted_at,
-            Command::AbortJob(c) => c.requested_at,
+            Command::AbortJobs(c) => c.requested_at,
             Command::UpdateJobMetadata(c) => c.updated_at,
             Command::CommitPlacements(c) => c.proposed_at,
             Command::DispatchAttempt(c) => c.dispatched_at,
@@ -174,18 +174,30 @@ pub struct JobSubmission {
     pub multiplier: PriorityMultiplier,
 }
 
-/// Request an abort: sets `abort_requested`, terminates immediately when no
-/// agent interaction is needed, otherwise emits `StopRequested` and lets the
-/// outcome arrive through ingestion.
+/// Request aborts of a chunk of jobs (ADR 0049): for each job, set
+/// `abort_requested`, terminate immediately when no agent interaction is
+/// needed, otherwise emit `StopRequested` and let the outcome arrive through
+/// ingestion.
 ///
-/// Legal in every non-terminal state.
+/// Each job is judged on its own, legal in every non-terminal state; a
+/// refused job has zero effects. Only an empty command, or one over
+/// [`MAX_ABORTS_PER_COMMAND`](coppice_core::job::MAX_ABORTS_PER_COMMAND), is
+/// rejected as a whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AbortJob {
-    pub job: JobId,
-    pub reason: Option<String>,
+pub struct AbortJobs {
+    /// In request order.
+    pub jobs: Vec<JobAbort>,
     /// Who asked — see the module note on actor-carrying commands.
     pub actor: Option<Actor>,
     pub requested_at: Timestamp,
+}
+
+/// One job within an [`AbortJobs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobAbort {
+    pub job: JobId,
+    /// At most [`MAX_ABORT_REASON_BYTES`](coppice_core::job::MAX_ABORT_REASON_BYTES).
+    pub reason: Option<String>,
 }
 
 /// Replace or patch a job's metadata map (ADR 0042).
@@ -642,7 +654,7 @@ pub struct MintEnrollToken {
 /// Revoke an enrollment token (ADR 0037 §5).
 ///
 /// Unknown token rejects; an already-revoked token is an accepted no-op (first
-/// revocation wins, mirroring `AbortJob`'s idempotency).
+/// revocation wins, mirroring an abort's idempotency).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokeEnrollToken {
     pub token: EnrollTokenId,
@@ -801,9 +813,11 @@ mod tests {
     fn stamped_at_reads_the_proposer_stamp() {
         let ts = |micros| Timestamp::from_micros(micros).expect("in range");
 
-        let abort = Command::AbortJob(AbortJob {
-            job: JobId::new(),
-            reason: None,
+        let abort = Command::AbortJobs(AbortJobs {
+            jobs: vec![JobAbort {
+                job: JobId::new(),
+                reason: None,
+            }],
             requested_at: ts(7),
             actor: None,
         });

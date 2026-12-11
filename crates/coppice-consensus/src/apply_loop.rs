@@ -357,7 +357,7 @@ mod tests {
     async fn scopes_are_resolved_after_apply_and_eviction_carries_before_keys() {
         use coppice_core::id::{JobId, QuotaEntityId};
         use coppice_state::command::{
-            AbortJob, ConfigureQuotaEntity, EvictTerminalJobs, JobSubmission, SubmitJobs,
+            AbortJobs, ConfigureQuotaEntity, EvictTerminalJobs, JobAbort, JobSubmission, SubmitJobs,
         };
 
         let root = QuotaEntityId(uuid::Uuid::from_u128(0xE0));
@@ -403,9 +403,8 @@ mod tests {
             actor: None,
             submitted_at: ts(2),
         });
-        let abort = coppice_state::Command::AbortJob(AbortJob {
-            job,
-            reason: None,
+        let abort = coppice_state::Command::AbortJobs(AbortJobs {
+            jobs: vec![JobAbort { job, reason: None }],
             requested_at: ts(3),
             actor: None,
         });

@@ -22,19 +22,21 @@ use crate::follow::{FollowOptions, LogFollower};
 use crate::id::{JobId, NodeId};
 use crate::pagination::{JobPager, LogPager, TimelinePager, UsagePager};
 use crate::paths;
-use crate::submit::{submission_chunks, ChunkedSubmitError};
+use crate::submit::{abort_chunks, submission_chunks, ChunkedAbortError, ChunkedSubmitError};
 use crate::time::Timestamp;
 use crate::types::{
-    AbortJobRequest, AbortJobResponse, ConfigureQuotaEntityRequest, ConfigureQuotaEntityResponse,
-    DrainNodeResponse, GetAuthConfigResponse, GetAuthorizationResponse, GetClusterOverviewResponse,
+    AbortJobRequest, AbortJobResponse, AbortJobsRequest, AbortJobsResponse,
+    ConfigureQuotaEntityRequest, ConfigureQuotaEntityResponse, DrainNodeResponse,
+    GetAuthConfigResponse, GetAuthorizationResponse, GetClusterOverviewResponse,
     GetCoordinatorStatusResponse, GetJobLogsResponse, GetJobTimelineResponse, GetJobUsageResponse,
     GetNodeResponse, GetNodeUtilizationResponse, GetQuotaEntityResponse, GetSessionResponse,
-    HealthzResponse, JobDetail, JobFilter, JobSubmission, ListJobsParams, ListJobsResponse,
-    ListNodesResponse, ListQuotaEntitiesResponse, LogsParams, QueryJobsRequest, QueryJobsResponse,
-    QueueStats, RemoveNodeResponse, ReplaceJobMetadataRequest, ReplaceJobMetadataResponse,
-    SubmitJobsRequest, SubmitJobsResponse, TimelineParams, UpdateAuthorizationRequest,
-    UpdateAuthorizationResponse, UpdateJobMetadataRequest, UpdateJobMetadataResponse, UsageParams,
-    MAX_JOBS_PER_QUERY, MAX_SUBMISSION_BODY,
+    HealthzResponse, JobAbortRequest, JobDetail, JobFilter, JobSubmission, ListJobsParams,
+    ListJobsResponse, ListNodesResponse, ListQuotaEntitiesResponse, LogsParams, QueryJobsRequest,
+    QueryJobsResponse, QueueStats, RemoveNodeResponse, ReplaceJobMetadataRequest,
+    ReplaceJobMetadataResponse, SubmitJobsRequest, SubmitJobsResponse, TimelineParams,
+    UpdateAuthorizationRequest, UpdateAuthorizationResponse, UpdateJobMetadataRequest,
+    UpdateJobMetadataResponse, UsageParams, MAX_ABORT_BODY, MAX_JOBS_PER_QUERY,
+    MAX_SUBMISSION_BODY,
 };
 
 /// The port a coordinator's client API listens on unless configured
@@ -875,10 +877,70 @@ impl Client {
         Ok(answers)
     }
 
-    /// `POST /api/v1/jobs/{job}/abort` — ask for a job to stop.
+    /// `POST /api/v1/jobs/abort` — abort up to
+    /// [`MAX_JOBS_PER_ABORT`](crate::types::MAX_JOBS_PER_ABORT) jobs in one
+    /// round trip.
+    ///
+    /// **Not atomic**: the answer carries one
+    /// [`AbortOutcome`](crate::AbortOutcome) per job — `accepted`,
+    /// `already_terminal`, `not_found`, `refused` or `unknown` — so an `Ok`
+    /// does not mean every job was aborted. `Err` is for problems with the
+    /// request as a whole. A repeated abort changes nothing, so resending the
+    /// identical request after any failure or `unknown` outcome is safe.
+    pub async fn abort_jobs(&self, request: &AbortJobsRequest) -> Result<AbortJobsResponse> {
+        request.validate().map_err(Error::InvalidRequest)?;
+        let body = serde_json::to_vec(request)
+            .map_err(|e| Error::InvalidRequest(format!("encoding the abort: {e}")))?;
+        if body.len() > MAX_ABORT_BODY {
+            return Err(Error::InvalidRequest(format!(
+                "the abort encodes to {} bytes, more than the {MAX_ABORT_BODY} one request may \
+                 carry; split it (see `abort_jobs_in_chunks`)",
+                body.len()
+            )));
+        }
+        self.post_json(paths::JOBS_ABORT, request).await
+    }
+
+    /// Abort any number of jobs as consecutive aborts, each within the
+    /// server's job-count and body-size limits (see [`abort_chunks`]).
+    ///
+    /// Each chunk is a non-atomic abort, so a refused job is an outcome in
+    /// that chunk's response. An `Err` means a chunk failed as a whole:
+    /// [`ChunkedAbortError::committed`] holds the answered chunks and
+    /// [`ChunkedAbortError::failed`] the job indexes of the one that was not.
+    pub async fn abort_jobs_in_chunks(
+        &self,
+        jobs: &[JobAbortRequest],
+    ) -> std::result::Result<Vec<AbortJobsResponse>, ChunkedAbortError> {
+        let chunks = abort_chunks(jobs).map_err(|error| ChunkedAbortError {
+            committed: Vec::new(),
+            failed: 0..jobs.len(),
+            error,
+        })?;
+        let mut committed = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let request = AbortJobsRequest::new(jobs[chunk.clone()].iter().cloned());
+            match self.abort_jobs(&request).await {
+                Ok(response) => committed.push(response),
+                Err(error) => {
+                    return Err(ChunkedAbortError {
+                        committed,
+                        failed: chunk,
+                        error,
+                    })
+                }
+            }
+        }
+        Ok(committed)
+    }
+
+    /// `POST /api/v1/jobs/{job}/abort` — ask for one job to stop.
     ///
     /// This commits a desired-state transition; it does not synchronously stop
-    /// the container.
+    /// the container. An unknown job is an [`Error::Api`] with
+    /// [`ErrorCode::NotFound`](crate::ErrorCode::NotFound) (404); a job that
+    /// has already ended is [`ErrorCode::Rejected`](crate::ErrorCode::Rejected)
+    /// (409). For many jobs, see [`abort_jobs`](Self::abort_jobs).
     pub async fn abort_job(
         &self,
         job: JobId,

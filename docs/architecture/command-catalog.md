@@ -336,7 +336,7 @@ carries the system's own authority and skips the check entirely. Apply
 re-checks the actor's authority against the replicated bindings and job
 ownership in its read-only validation phase — a pure lookup, rejecting
 `PermissionDenied` — so authorization races resolve in log order. The
-actor-carrying commands are `SubmitJobs`, `AbortJob`, `UpdateJobMetadata`,
+actor-carrying commands are `SubmitJobs`, `AbortJobs`, `UpdateJobMetadata`,
 `SetNodeDrain`, `EvictNodes`, `ConfigureQuotaEntity`, `UpdatePolicy`,
 `UpdateAuthorization`, and `BumpClusterVersion`; internal proposers
 (scheduler, ingestion, node lifecycle, housekeeping) carry no actor and their command types are not
@@ -354,15 +354,15 @@ reachable through the API.
 | Apply effects | **Per job: a refused job has zero effects** and the others still apply. `Applied.jobs` carries one `JobOutcome` per job in payload order — `Submitted`, `AlreadySubmitted` (an idempotent repeat: nothing changed, nothing emitted), or `Refused(reason)`. In payload order, each fresh job that passes: insert the job record with `submitted_by = actor.principal`; walk `Submitted → Accepted → Queued` in this one apply (admission is synchronous in v1 — the intermediate states exist for observability and appear as distinct events). No quota charge: cost is charged at placement, not submission. |
 | Rejections | Per job, as `JobOutcome::Refused`: `DuplicateJobInSubmission`, `SubmitSpecMismatch`, `InvalidJobId` (fresh id not a UUIDv7 inside the admission window), `UnknownQuotaEntity`, `InvalidJobEnv`, `InvalidJobMetadata`, `InvalidJobPreemption` (notice outside the policy bounds), `InvalidCommand` (pre-set abort flag), `PermissionDenied`. Command-level: `InvalidCommand` (empty, or over the per-command job cap) |
 
-#### `AbortJob`
+#### `AbortJobs`
 
 | | |
 | --- | --- |
-| Proposer | API layer (the user command; "abort" is the vocabulary everywhere) |
-| Payload | `job: JobId`, `reason: optional string`, `actor: Actor`, `requested_at_us` |
-| Validation | Job exists and is non-terminal; actor is the job's `submitted_by` or holds `operator`/`admin` over the job's quota entity (ADR 0023) |
-| Apply effects | Set `abort_requested` (first request wins; a second `AbortJob` is an accepted no-op preserving the original). Then by current state: **no live attempt** (`Submitted`/`Accepted`/`Queued`) → job `Aborted` immediately, `terminal_at_us` stamped from `requested_at_us`. **Attempt `Accruing`/`Ready`** → attempt `Terminal(Aborted)` with the full terminal path (allocations released + pledge pass, true-up with actual cost 0, job `Aborted`) — no agent interaction. **Attempt `Dispatching`/`Running`** → flag only, emit `StopRequested { node, allocation }`; the runtime sends `StopJob` (tombstone rule / SIGTERM–grace–SIGKILL per ADR 0013) and the outcome arrives later via `RecordAttemptOutcome`. **Attempt `Finalizing`** → flag only; resolution honors abort-wins-over-retry. |
-| Rejections | `UnknownJob`, `JobTerminal`, `PermissionDenied` |
+| Proposer | API layer (`POST /api/v1/jobs/abort`, and the single-job `POST /api/v1/jobs/{job}/abort` as an abort of one; "abort" is the vocabulary everywhere), after the leader screens each job against its view — the leader splits a request's screened jobs into commands of at most `MAX_ABORTS_PER_COMMAND` (128), proposed in order (ADR 0049) |
+| Payload | `jobs: [JobAbort { job: JobId, reason: optional string }]` in request order, plus one `actor: Actor` and one `requested_at_us` for the whole command |
+| Validation | **Whole command:** `jobs` is non-empty and holds at most `MAX_ABORTS_PER_COMMAND`, else `InvalidCommand` — the only rejection of the command as a whole. **Per job**, in this order: `reason` at most `MAX_ABORT_REASON_BYTES` (1,024) bytes, else `InvalidAbortReason`; job exists, else `UnknownJob`; job is non-terminal, else `JobTerminal`; actor is the job's `submitted_by` or holds `operator`/`admin` over the job's quota entity (ADR 0023), else `PermissionDenied`. Every occurrence of a job after its first in the same command is refused `DuplicateJobInAbort`, whatever the first came to — the API refuses such a request whole, so this is the backstop. |
+| Apply effects | **Per job: a refused job has zero effects** and the others still apply. `Applied.jobs` carries one `JobOutcome` per job in payload order — `AbortAccepted` or `Refused(reason)`. For each job that passes, in payload order: set `abort_requested` (first request wins; a later abort is an accepted no-op preserving the original). Then by current state: **no live attempt** (`Submitted`/`Accepted`/`Queued`) → job `Aborted` immediately, `terminal_at_us` stamped from `requested_at_us`. **Attempt `Accruing`/`Ready`** → attempt `Terminal(Aborted)` with the full terminal path (allocations released + pledge pass, true-up with actual cost 0, job `Aborted`) — no agent interaction; one per-node funded-hold memo is threaded through every such release in the command, so the command costs one allocation scan. **Attempt `Dispatching`/`Running`** → flag only, emit `StopRequested { node, allocation }`; the runtime sends `StopJob` (tombstone rule / SIGTERM–grace–SIGKILL per ADR 0013) and the outcome arrives later via `RecordAttemptOutcome`. **Attempt `Finalizing`** → flag only; resolution honors abort-wins-over-retry. |
+| Rejections | Per job, as `JobOutcome::Refused` (the API reports `UnknownJob` as `not_found` and `JobTerminal` as `already_terminal`): `DuplicateJobInAbort`, `InvalidAbortReason`, `UnknownJob`, `JobTerminal`, `PermissionDenied`. Command-level: `InvalidCommand` (empty, or over the per-command cap) |
 
 #### `UpdateJobMetadata`
 
@@ -370,7 +370,7 @@ reachable through the API.
 | --- | --- |
 | Proposer | API layer (`PUT`/`POST /api/v1/jobs/{job}/metadata`, and a submitted job's metadata rides `SubmitJobs` instead) |
 | Payload | `job: JobId`, `update: oneof { replace: MetadataMap, patch: MetadataPatch { set: MetadataEntry[], unset: string[] } }` — metadata is `repeated MetadataEntry { key, value }` of strings, written in ascending key order and never a proto `map` ([ADR 0042](../decisions/0042-job-metadata.md)); plus `actor: Actor`, `updated_at_us` |
-| Validation | Job exists (terminal included — annotating a finished job is a primary use); actor is the job's `submitted_by` or holds `operator`/`admin` over the job's quota entity, evaluated by the same `Verb` rule as `AbortJob` with ownership re-derived from the stored record; the **resulting** map satisfies every ADR 0042 limit (key 1–64 bytes from `[A-Za-z0-9._\-/:]`, one value ≤ 1024 bytes of UTF-8 with empty allowed, ≤ 64 keys) |
+| Validation | Job exists (terminal included — annotating a finished job is a primary use); actor is the job's `submitted_by` or holds `operator`/`admin` over the job's quota entity, evaluated by the same `Verb` rule as an abort with ownership re-derived from the stored record; the **resulting** map satisfies every ADR 0042 limit (key 1–64 bytes from `[A-Za-z0-9._\-/:]`, one value ≤ 1024 bytes of UTF-8 with empty allowed, ≤ 64 keys) |
 | Apply effects | Compute the result — `replace` is the whole map, `patch` merges `set` over the stored map and then removes `unset` (a key in both is refused at the API, and apply's fixed order keeps even a command that slipped past deterministic) — then store it and emit `JobMetadataUpdated { job }`. A result equal to the stored map is an **accepted no-op**: no event, no state change, so a retried forward is safe; the authorization check still runs at its own log position, exactly as an idempotent resubmission does. Metadata is descriptive only — the scheduler, admission, quota arithmetic and the executor never read it. |
 | Rejections | `UnknownJob`, `InvalidJobMetadata`, `PermissionDenied` |
 
@@ -624,7 +624,7 @@ key* never appears in any of these payloads or in replicated state (ADR 0037
 | Proposer | Enrollment administration (chunk 04) |
 | Payload | `token: EnrollTokenId`, `revoked_at_us` |
 | Validation | Token exists (ADR 0037 §5) |
-| Apply effects | Set `revoked = true`. An already-revoked token is an accepted no-op (first revocation wins, mirroring `AbortJob`). |
+| Apply effects | Set `revoked = true`. An already-revoked token is an accepted no-op (first revocation wins, mirroring an abort). |
 | Rejections | `UnknownEnrollToken` |
 
 #### `RevokeIdentity`
@@ -709,6 +709,8 @@ key* never appears in any of these payloads or in replicated state (ADR 0037
 | `DuplicateJobInSubmission` | The same job id appears more than once in one `SubmitJobs` (ADR 0048); refuses every occurrence after the first |
 | `InvalidJobId` | A fresh submission's client-minted id is not a UUIDv7 within the admission window around its `submitted_at` (ADR 0026 amendment) |
 | `JobTerminal` | Job already reached a terminal state |
+| `InvalidAbortReason` | An abort's reason is over `MAX_ABORT_REASON_BYTES` (ADR 0049) |
+| `DuplicateJobInAbort` | The same job id appears more than once in one `AbortJobs` (ADR 0049); refuses every occurrence after the first |
 | `JobNotQueued` | Placement target isn't `Queued` |
 | `JobNotTerminal` | Eviction listed a live job |
 | `AttemptNotIntervalCharged` | `RenewIntervalCharges` named an attempt whose charge record has no interval (a bounded job) — a proposer bug (ADR 0046) |

@@ -817,7 +817,7 @@ fn observed_set_diff(
             continue;
         };
 
-        // A pending abort's StopJob was routed once, when AbortJob applied,
+        // A pending abort's StopJob was routed once, when AbortJobs applied,
         // and is dropped if this node had no session then. Re-derive it from
         // state on every session open. Like the orphan stop it depends only on
         // current state, so it survives a stale epoch. The ObservedSet follows

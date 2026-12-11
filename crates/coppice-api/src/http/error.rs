@@ -58,6 +58,24 @@ impl ErrorCode {
         }
     }
 
+    /// The code a wire spelling names, if it is one of this vocabulary's —
+    /// how a handler turns a per-item outcome's `code` back into a status.
+    pub fn from_wire(code: &str) -> Option<ErrorCode> {
+        [
+            ErrorCode::InvalidArgument,
+            ErrorCode::Unauthenticated,
+            ErrorCode::PermissionDenied,
+            ErrorCode::NotFound,
+            ErrorCode::Rejected,
+            ErrorCode::NotLeader,
+            ErrorCode::Unavailable,
+            ErrorCode::Unimplemented,
+            ErrorCode::Internal,
+        ]
+        .into_iter()
+        .find(|c| c.as_str() == code)
+    }
+
     pub fn status(self) -> StatusCode {
         match self {
             ErrorCode::InvalidArgument => StatusCode::BAD_REQUEST,
@@ -228,8 +246,9 @@ impl From<ApiError> for HttpError {
     }
 }
 
-/// The code one refused job of a submission carries in its outcome
-/// (ADR 0048): the code a whole request refused the same way would carry.
+/// The code one refused job of a submission or an abort carries in its
+/// outcome (ADR 0048, ADR 0049): the code a whole request refused the same
+/// way would carry.
 pub(crate) fn item_code(fault: ItemFault) -> ErrorCode {
     match fault {
         ItemFault::Invalid => ErrorCode::InvalidArgument,

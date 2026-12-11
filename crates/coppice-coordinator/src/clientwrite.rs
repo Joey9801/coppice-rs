@@ -30,9 +30,9 @@
 use std::sync::{Arc, Mutex};
 
 use coppice_api::http::dto::{
-    ConfigureQuotaEntityRequest, ConfigureQuotaEntityResponse, JobOutcome, JobStatus,
-    JobSubmission, SubmitJobsRequest, SubmitJobsResponse, UpdateAuthorizationRequest,
-    UpdateAuthorizationResponse,
+    AbortJobsRequest, AbortJobsResponse, AbortOutcome, AbortStatus, ConfigureQuotaEntityRequest,
+    ConfigureQuotaEntityResponse, JobAbortRequest, JobOutcome, JobStatus, JobSubmission,
+    SubmitJobsRequest, SubmitJobsResponse, UpdateAuthorizationRequest, UpdateAuthorizationResponse,
 };
 use coppice_api::{ApiError, RejectionKind};
 use coppice_consensus::{CoordinatorId, NodeHandle};
@@ -445,25 +445,27 @@ impl LeaderWrites for AdminForwarder {
         })
     }
 
-    fn abort_job<'a>(
+    fn abort_jobs<'a>(
         &'a self,
         leader: CoordinatorId,
-        job: JobId,
-        reason: Option<&'a str>,
+        req: &'a AbortJobsRequest,
         actor: &'a Actor,
-    ) -> BoxFuture<'a, Result<(), ApiError>> {
+    ) -> BoxFuture<'a, Result<AbortJobsResponse, ApiError>> {
         Box::pin(async move {
             let deadline = forward_deadline();
             let (mut client, history_id) = self.dial(leader, deadline, FORWARD_TIMEOUT).await?;
-            let wire = pb::ForwardAbortJobRequest {
-                history_id: history_id.to_vec(),
-                job: Some(job.into()),
-                reason: reason.map(str::to_string),
-                actor: Some(actor.into()),
-            };
-            let response = under_timeout(deadline, client.forward_abort_job(wire)).await?;
-            applied_index(response.outcome)?;
-            Ok(())
+            let wire = abort_to_pb(history_id, req, actor);
+            let response = under_timeout(deadline, client.forward_abort_jobs(wire)).await?;
+            let log_index = applied_index(response.outcome)?;
+            let jobs = abort_outcomes_from_pb(response.jobs)?;
+            if jobs.len() != req.jobs.len() {
+                return Err(ApiError::Unavailable(format!(
+                    "the leader answered {} abort outcomes for an abort of {}",
+                    jobs.len(),
+                    req.jobs.len()
+                )));
+            }
+            Ok(AbortJobsResponse { log_index, jobs })
         })
     }
 
@@ -1047,16 +1049,104 @@ pub(crate) fn configure_from_pb(
     ))
 }
 
-/// The abort's actor. The abort has no DTO body to rebuild — `job` and
-/// `reason` are read straight off the message by the handler — so only the
-/// actor needs the conversion boundary.
-pub(crate) fn abort_actor_from_pb(
-    actor: Option<coppice_proto::pb::core::v1::Actor>,
-) -> Result<Actor, ConvertError> {
-    actor_from_pb(actor, "ForwardAbortJobRequest.actor")
+/// An abort (ADR 0049), on the wire, as the client wrote it.
+pub(crate) fn abort_to_pb(
+    history_id: [u8; 16],
+    req: &AbortJobsRequest,
+    actor: &Actor,
+) -> pb::ForwardAbortJobsRequest {
+    pb::ForwardAbortJobsRequest {
+        history_id: history_id.to_vec(),
+        jobs: req
+            .jobs
+            .iter()
+            .map(|item| pb::ForwardJobAbort {
+                job: Some(item.job.into()),
+                reason: item.reason.clone(),
+            })
+            .collect(),
+        actor: Some(actor.into()),
+    }
 }
 
-/// A forwarded drain's actor. Like the abort's: the node and the drain are
+/// An abort, back as the DTO the leader's write path takes, with the actor
+/// the originating replica resolved.
+pub(crate) fn abort_from_pb(
+    req: pb::ForwardAbortJobsRequest,
+) -> Result<(AbortJobsRequest, Actor), ConvertError> {
+    let actor = actor_from_pb(req.actor, "ForwardAbortJobsRequest.actor")?;
+    let jobs = req
+        .jobs
+        .into_iter()
+        .map(|item| {
+            Ok(JobAbortRequest {
+                job: required(item.job, "ForwardJobAbort.job")?.try_into()?,
+                reason: item.reason,
+            })
+        })
+        .collect::<Result<_, ConvertError>>()?;
+    Ok((AbortJobsRequest { jobs }, actor))
+}
+
+/// An abort's per-job outcomes, as the leader puts them on the wire
+/// (ADR 0049).
+pub(crate) fn abort_outcomes_to_pb(outcomes: Vec<AbortOutcome>) -> Vec<pb::ForwardAbortOutcome> {
+    use pb::forward_abort_outcome::Status;
+    outcomes
+        .into_iter()
+        .map(|outcome| pb::ForwardAbortOutcome {
+            job: Some(outcome.job.into()),
+            status: match outcome.status {
+                AbortStatus::Accepted => Status::Accepted,
+                AbortStatus::AlreadyTerminal => Status::AlreadyTerminal,
+                AbortStatus::NotFound => Status::NotFound,
+                AbortStatus::Refused => Status::Refused,
+                AbortStatus::Unknown => Status::Unknown,
+            } as i32,
+            code: outcome.code,
+            message: outcome.message,
+        })
+        .collect()
+}
+
+/// The per-job abort outcomes back as this replica's DTO. As for a
+/// submission's, an outcome this build cannot read makes the whole answer
+/// unresolved rather than outcomes this replica cannot vouch for.
+fn abort_outcomes_from_pb(
+    outcomes: Vec<pb::ForwardAbortOutcome>,
+) -> Result<Vec<AbortOutcome>, ApiError> {
+    use pb::forward_abort_outcome::Status;
+    let malformed = || {
+        ApiError::Unavailable(
+            "the leader answered the forwarded abort with a malformed job outcome".to_string(),
+        )
+    };
+    outcomes
+        .into_iter()
+        .map(|outcome| {
+            let job = outcome
+                .job
+                .and_then(|job| job.try_into().ok())
+                .ok_or_else(malformed)?;
+            let status = match Status::try_from(outcome.status) {
+                Ok(Status::Accepted) => AbortStatus::Accepted,
+                Ok(Status::AlreadyTerminal) => AbortStatus::AlreadyTerminal,
+                Ok(Status::NotFound) => AbortStatus::NotFound,
+                Ok(Status::Refused) => AbortStatus::Refused,
+                Ok(Status::Unknown) => AbortStatus::Unknown,
+                Ok(Status::Unspecified) | Err(_) => return Err(malformed()),
+            };
+            Ok(AbortOutcome {
+                job,
+                status,
+                code: outcome.code,
+                message: outcome.message,
+            })
+        })
+        .collect()
+}
+
+/// A forwarded drain's actor. The node and the drain are
 /// read straight off the message by the handler, so only the actor needs a
 /// conversion boundary of its own.
 pub(crate) fn set_node_drain_actor_from_pb(
@@ -1075,7 +1165,7 @@ pub(crate) fn evict_nodes_actor_from_pb(
 /// A forwarded metadata write, back as the job it names, the domain
 /// [`JobMetadataUpdate`] it carries, and the actor that made the request.
 ///
-/// Unlike the abort/drain/eviction actor-only helpers above, this one has a
+/// Unlike the drain/eviction actor-only helpers above, this one has a
 /// body to rebuild: `job` and the `update` oneof, decoded with the same
 /// `coppice_proto::convert` helpers the command log itself uses — a
 /// forwarded write is refused by exactly the same rule a direct one would
@@ -1377,7 +1467,65 @@ mod tests {
         wire.actor = None;
         assert!(configure_from_pb(wire).is_err());
 
-        assert!(abort_actor_from_pb(None).is_err());
+        let mut wire = abort_to_pb(
+            HISTORY,
+            &AbortJobsRequest {
+                jobs: vec![JobAbortRequest {
+                    job: JobId::new(),
+                    reason: None,
+                }],
+            },
+            &actor(),
+        );
+        wire.actor = None;
+        assert!(abort_from_pb(wire).is_err());
+    }
+
+    /// An abort crosses the hop as the client wrote it, and its per-job
+    /// outcomes come back as themselves, every status included.
+    #[test]
+    fn an_abort_and_its_outcomes_survive_the_hop() {
+        let request = AbortJobsRequest {
+            jobs: vec![
+                JobAbortRequest {
+                    job: JobId::new(),
+                    reason: Some("bulk cancel".to_string()),
+                },
+                JobAbortRequest {
+                    job: JobId::new(),
+                    reason: None,
+                },
+            ],
+        };
+        let (back, actor_back) = abort_from_pb(abort_to_pb(HISTORY, &request, &actor())).unwrap();
+        assert_eq!(actor_back, actor());
+        assert_eq!(
+            back.jobs
+                .iter()
+                .map(|j| (j.job, j.reason.clone()))
+                .collect::<Vec<_>>(),
+            request
+                .jobs
+                .iter()
+                .map(|j| (j.job, j.reason.clone()))
+                .collect::<Vec<_>>()
+        );
+
+        let job = JobId::new();
+        let outcomes = vec![
+            AbortOutcome::accepted(job),
+            AbortOutcome::already_terminal(job),
+            AbortOutcome::not_found(job),
+            AbortOutcome::refused(job, coppice_api::ItemFault::Invalid, "reason too long"),
+            AbortOutcome::unknown(job, "leader lost"),
+        ];
+        assert_eq!(
+            abort_outcomes_from_pb(abort_outcomes_to_pb(outcomes.clone())).unwrap(),
+            outcomes
+        );
+        let mut malformed = abort_outcomes_to_pb(vec![AbortOutcome::accepted(job)]);
+        malformed[0].status = 0;
+        assert!(abort_outcomes_from_pb(malformed).is_err());
     }
 
     /// The authorization replacement round-trips through

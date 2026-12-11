@@ -42,7 +42,7 @@ pub use metrics::MetricsEndpoint;
 pub use project::is_accruing;
 pub use read::{Consistency, ReadParams};
 pub use readyz::{HealthVerdict, ReadyzEndpoint, ReadyzPhase, ReadyzReport, ReadyzVoter};
-pub use routes::{closed_router, router};
+pub use routes::{closed_router, router, MAX_ABORT_BODY, MAX_QUERY_BODY, MAX_SUBMISSION_BODY};
 pub use ui::ui_available;
 
 /// Header carrying the applied index of the view a read was served from.

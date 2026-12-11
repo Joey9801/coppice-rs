@@ -31,7 +31,7 @@ reports safe to ignore.
 | Queued | Attempting(id) | Coordinator apply of `CommitPlacements` | Attempt + allocation(s) committed, possibly accruing |
 | Attempting(id) | Succeeded / Failed / Aborted | Coordinator apply (resolution) | The attempt reached `Terminal`; outcome, retry policy, and abort resolved in the same apply |
 | Attempting(id) | Queued | Coordinator apply (resolution) | Retry: the next attempt gets a fresh id via a later `CommitPlacements`; `Revoked` and `Preempted` requeue without consuming retry budget |
-| Submitted / Accepted / Queued | Aborted | Coordinator apply of `AbortJob` | No live attempt — abort is immediate |
+| Submitted / Accepted / Queued | Aborted | Coordinator apply of `AbortJobs` | No live attempt — abort is immediate |
 
 `Attempting` structurally carries the id of the one in-flight attempt: there
 is no live job state without an attempt, and no second slot to fill.
@@ -126,8 +126,9 @@ checked against their projected funding time.
 
 ## Abort
 
-The user command is `AbortJob`; it sets `abort_requested` (who, when, optional
-message), legal in every non-terminal state.
+The user command is `AbortJobs` (one or many jobs, each judged on its own,
+ADR 0049); it sets each job's `abort_requested` (who, when, optional message),
+legal in every non-terminal state.
 
 - No live attempt → `Aborted` immediately.
 - Attempt `Accruing`/`Ready` → allocations released without agent
