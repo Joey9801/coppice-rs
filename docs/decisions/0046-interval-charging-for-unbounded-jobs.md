@@ -173,7 +173,9 @@ full, so requeue stays free by arithmetic (ADR 0019).
   the compare-and-set on the interval count.
 - The job cost report's charge window for an unbounded job is now the
   interval, and its estimate is the cost of one interval rather than of a
-  synthetic day. `cost_ucu` stays gross-only and sums the intervals charged.
+  synthetic day. An attempt's `charged_ucu` sums the intervals charged; a job
+  summary's `cost_ucu` counts a live attempt at that sum and an ended one at
+  what it settled to (ADR 0031).
 - Nothing here gives a never-ending job a scheduler-visible release event:
   ADR 0027's lend-freedom for nodes with unbounded accruals, and issue #35's
   service segregation, are unchanged and remain future work.

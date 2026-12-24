@@ -649,6 +649,11 @@ fn attempt_view(ar: &AttemptRecord) -> dto::AttemptView {
         ended_at: ar.ended_at,
         rate_ucu_per_second: ar.rate_ucu_per_second,
         charged_ucu: ar.charge.amount.0,
+        settled_ucu: attempt_settled_cost(ar),
+        true_up: ar
+            .settlement
+            .and_then(|s| non_zero_true_up(s.true_up))
+            .map(Into::into),
         preemptible: ar.effective_preemptible,
         preemption: ar.preemption.as_ref().map(Into::into),
     }
@@ -970,16 +975,9 @@ fn current_attempt_node(state: &StateMachine, record: &JobRecord) -> Option<Node
     state.attempts.get(&attempt).map(|ar| ar.attempt.node)
 }
 
-/// µCU charged across a job's attempts.
-///
-/// This is the gross placement charge summed over every attempt, both while
-/// the job is live and once terminal. A terminal job's *net* cost — the
-/// charge after the finalization true-up (ADR 0019/0029) — is not
-/// recoverable here: `terminate_attempt` settles the refund/surcharge
-/// against the quota entity's usage accumulator and retains neither the
-/// adjustment nor the actual runtime on the attempt record, so replicated
-/// state has no per-job net figure to project on a live job; the settled
-/// figure is `CostReport::actual_ucu`, once the job is terminal.
+/// Gross µCU charged across a job's attempts: every placement charge and
+/// renewal, before any true-up. What those charges come to once settled is
+/// [`job_cost`].
 fn total_charged(state: &StateMachine, record: &JobRecord) -> u64 {
     record
         .attempts
@@ -987,6 +985,22 @@ fn total_charged(state: &StateMachine, record: &JobRecord) -> u64 {
         .filter_map(|id| state.attempts.get(id))
         .map(|ar| ar.charge.amount.0)
         .fold(0u64, |acc, amount| acc.saturating_add(amount))
+}
+
+/// What a job's charges come to now: each ended attempt at its settled cost,
+/// a live attempt at its charge so far. `None` when an ended attempt's
+/// settlement was not retained — the cost is then unknown, and the gross
+/// charge would overstate it. Once the job is terminal this is the same
+/// figure as `CostReport::actual_ucu`.
+fn job_cost(state: &StateMachine, record: &JobRecord) -> Option<u64> {
+    record.attempts.iter().try_fold(0u64, |acc, id| {
+        let ar = state.attempts.get(id)?;
+        let cost = match ar.attempt.state {
+            AttemptState::Terminal(_) => attempt_settled_cost(ar)?,
+            _ => ar.charge.amount.0,
+        };
+        Some(acc.saturating_add(cost))
+    })
 }
 
 /// The last attempt's terminal outcome, if it has one.
@@ -1031,7 +1045,7 @@ fn job_summary(state: &StateMachine, record: &JobRecord) -> dto::JobSummary {
         node: attempt.map(|ar| ar.attempt.node),
         attempt_state: attempt.map(|ar| (&ar.attempt.state).into()),
         funding_fraction,
-        cost_ucu: total_charged(state, record),
+        cost_ucu: job_cost(state, record),
         outcome: if record.state.is_terminal() {
             last_attempt_outcome(state, record)
         } else {
@@ -1413,8 +1427,27 @@ fn net_true_up(state: &StateMachine, record: &JobRecord) -> NetTrueUp {
     })
 }
 
-/// What a job's charges settled to: the gross charged, less the net refund
-/// or plus the net surcharge — the amount its entity was left holding.
+/// A true-up that adjusted nothing (the attempt ran to its limit) is reported
+/// as none at all, not as a refund of zero.
+fn non_zero_true_up(true_up: TrueUp) -> Option<TrueUp> {
+    let (TrueUp::Refund(amount) | TrueUp::Surcharge(amount)) = true_up;
+    (!amount.is_zero()).then_some(true_up)
+}
+
+/// What one attempt's charge settled to, or `None` when it has no retained
+/// settlement: it has not ended, or it ended before the field existed.
+///
+/// Built from the charge and its true-up rather than
+/// `Settlement::actual_cost`. The two differ whenever part of the unused
+/// charge was retained (ADR 0029) or the refund decayed, and only this one
+/// sums to the job's `CostReport::actual_ucu`.
+fn attempt_settled_cost(ar: &AttemptRecord) -> Option<u64> {
+    ar.settlement
+        .map(|s| settled_cost(ar.charge.amount.0, Some(s.true_up)))
+}
+
+/// What a charge settled to: the gross charged, less the (net) refund or plus
+/// the (net) surcharge — the amount its entity was left holding.
 fn settled_cost(charged_ucu: u64, net: Option<TrueUp>) -> u64 {
     match net {
         Some(TrueUp::Refund(c)) => charged_ucu.saturating_sub(c.0),
@@ -3383,8 +3416,8 @@ mod tests {
         assert_eq!(summary.attempt_state, Some(dto::AttemptState::Accruing));
         assert_eq!(summary.funding_fraction, Some(0.5));
         assert_eq!(summary.outcome, None);
-        // Gross charge from the one attempt (test fixture: 1000 µCU).
-        assert_eq!(summary.cost_ucu, 1000);
+        // The live attempt's charge so far (test fixture: 1000 µCU).
+        assert_eq!(summary.cost_ucu, Some(1000));
     }
 
     #[test]
@@ -3418,6 +3451,157 @@ mod tests {
             Some(dto::AttemptOutcomeKind::MemoryLimitExceeded)
         );
         assert_eq!(summary.terminal_at, Some(ts(5)));
+    }
+
+    // ---- settled cost, per attempt and per job ----------------------------
+
+    /// A job whose attempts (each charged 1000 µCU) ended with the given
+    /// true-ups. `None` is an attempt that ended without a retained
+    /// settlement; `live` appends one more that is still running.
+    fn job_with_true_ups(true_ups: &[Option<TrueUp>], live: bool) -> (StateMachine, JobId) {
+        let node = NodeId::new();
+        let id = job_id(1);
+        let mut state = StateMachine::default();
+        let mut attempts = Vec::new();
+        for true_up in true_ups {
+            let attempt = AttemptId::new();
+            let mut rec = test_attempt(
+                attempt,
+                id,
+                node,
+                AttemptState::Terminal(AttemptOutcome::Exited { code: 0 }),
+            );
+            rec.ended_at = Some(ts(2000));
+            rec.settlement = true_up.map(|true_up| Settlement {
+                // Deliberately not charge − refund: part of the unused charge
+                // is retained, so `actual_cost` is not the settled cost.
+                actual_cost: CostUnits(1),
+                true_up,
+            });
+            state.attempts.insert(attempt, rec);
+            attempts.push(attempt);
+        }
+        let job_state = if live {
+            let attempt = AttemptId::new();
+            state.attempts.insert(
+                attempt,
+                test_attempt(attempt, id, node, AttemptState::Running),
+            );
+            attempts.push(attempt);
+            JobState::Attempting(attempt)
+        } else {
+            JobState::Succeeded
+        };
+        let mut record = test_job(id, job_state, ts(0));
+        record.attempts = attempts;
+        state.jobs.insert(id, record);
+        (state, id)
+    }
+
+    fn summary_cost(state: &StateMachine) -> Option<u64> {
+        list_jobs(state, None, None, 100).jobs[0].cost_ucu
+    }
+
+    fn detail(state: &StateMachine, id: &JobId) -> dto::JobDetail {
+        get_job(state, id, ts(1_000_000), &no_memos()).unwrap()
+    }
+
+    #[test]
+    fn a_settled_attempt_reports_its_charge_less_the_refund() {
+        let (state, id) = job_with_true_ups(&[Some(TrueUp::Refund(CostUnits(990)))], false);
+        let detail = detail(&state, &id);
+        let attempt = &detail.attempts[0];
+        assert_eq!(attempt.charged_ucu, 1000);
+        assert_eq!(attempt.settled_ucu, Some(10));
+        assert_eq!(
+            attempt.true_up,
+            Some(dto::TrueUpView {
+                kind: dto::TrueUpKind::Refund,
+                amount_ucu: 990,
+            })
+        );
+        assert_eq!(summary_cost(&state), Some(10));
+        assert_eq!(detail.cost.actual_ucu, Some(10));
+    }
+
+    #[test]
+    fn a_surcharged_attempt_reports_its_charge_plus_the_surcharge() {
+        let (state, id) = job_with_true_ups(&[Some(TrueUp::Surcharge(CostUnits(50)))], false);
+        let detail = detail(&state, &id);
+        assert_eq!(detail.attempts[0].settled_ucu, Some(1050));
+        assert_eq!(
+            detail.attempts[0].true_up,
+            Some(dto::TrueUpView {
+                kind: dto::TrueUpKind::Surcharge,
+                amount_ucu: 50,
+            })
+        );
+        assert_eq!(summary_cost(&state), Some(1050));
+    }
+
+    /// Settled with nothing to adjust is not the same as unsettled: the cost
+    /// is known, there is just no true-up to show.
+    #[test]
+    fn an_attempt_with_a_zero_true_up_is_settled_with_no_adjustment() {
+        let (state, id) = job_with_true_ups(&[Some(TrueUp::Refund(CostUnits::ZERO))], false);
+        let attempt = &detail(&state, &id).attempts[0];
+        assert_eq!(attempt.settled_ucu, Some(1000));
+        assert_eq!(attempt.true_up, None);
+    }
+
+    /// A retried job counts its ended attempt at what that settled to and the
+    /// live one at its charge so far.
+    #[test]
+    fn a_live_retry_counts_ended_attempts_settled_and_the_live_one_charged() {
+        let (state, id) = job_with_true_ups(&[Some(TrueUp::Refund(CostUnits(900)))], true);
+        let detail = detail(&state, &id);
+        assert_eq!(detail.attempts[0].settled_ucu, Some(100));
+        assert_eq!(detail.attempts[1].charged_ucu, 1000);
+        assert_eq!(detail.attempts[1].settled_ucu, None);
+        assert_eq!(detail.attempts[1].true_up, None);
+        assert_eq!(summary_cost(&state), Some(1100));
+        // The job itself settles only once it is terminal.
+        assert_eq!(detail.cost.actual_ucu, None);
+    }
+
+    /// An ended attempt without a retained settlement makes the job's cost
+    /// unknown, live or terminal — never the gross charge.
+    #[test]
+    fn an_unretained_settlement_leaves_the_cost_unknown() {
+        for live in [false, true] {
+            let (state, id) =
+                job_with_true_ups(&[Some(TrueUp::Refund(CostUnits(900))), None], live);
+            let detail = detail(&state, &id);
+            assert_eq!(detail.attempts[0].settled_ucu, Some(100));
+            assert_eq!(detail.attempts[1].charged_ucu, 1000);
+            assert_eq!(detail.attempts[1].settled_ucu, None);
+            assert_eq!(detail.attempts[1].true_up, None);
+            assert_eq!(summary_cost(&state), None, "live: {live}");
+            assert_eq!(detail.cost.actual_ucu, None);
+        }
+    }
+
+    #[test]
+    fn attempts_settled_costs_sum_to_the_jobs() {
+        let (state, id) = job_with_true_ups(
+            &[
+                Some(TrueUp::Surcharge(CostUnits(100))),
+                Some(TrueUp::Refund(CostUnits::ZERO)),
+                Some(TrueUp::Refund(CostUnits(700))),
+            ],
+            false,
+        );
+        let detail = detail(&state, &id);
+        let sum = detail.attempts.iter().map(|a| a.settled_ucu.unwrap()).sum();
+        assert_eq!(detail.cost.actual_ucu, Some(sum));
+        assert_eq!(summary_cost(&state), Some(sum));
+        assert_eq!(sum, 2400);
+    }
+
+    #[test]
+    fn a_job_with_no_attempts_costs_nothing() {
+        let (state, _) = job_with_true_ups(&[], false);
+        assert_eq!(summary_cost(&state), Some(0));
     }
 
     // ---- job detail (GET /api/v1/jobs/{job}) ------------------------------

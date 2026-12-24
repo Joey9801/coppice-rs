@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::id::{AllocationId, AttemptId, JobId, NodeId};
 use crate::time::Timestamp;
 
+use super::TrueUpView;
+
 /// A quantity of each resource dimension.
 ///
 /// Sizes cross this wire as plain `u64` byte counts rather than humane
@@ -587,8 +589,17 @@ pub struct AttemptView {
     pub ended_at: Option<Timestamp>,
     /// µCU per second while running (cost weights × requested resources).
     pub rate_ucu_per_second: u64,
-    /// The upfront charge for this attempt, trued up at finalization.
+    /// Gross µCU charged for this attempt: the placement charge plus any
+    /// renewals, before the true-up. Unchanged when it ends.
     pub charged_ucu: u64,
+    /// What the charge settled to: `charged_ucu` less the refund, or plus the
+    /// surcharge. `null` until the attempt ends, and `null` on an ended
+    /// attempt whose settlement was not retained: the settled cost is then
+    /// unknown, not the gross.
+    pub settled_ucu: Option<u64>,
+    /// The adjustment between `charged_ucu` and `settled_ucu`; `null` whenever
+    /// `settled_ucu` is, and when nothing was adjusted.
+    pub true_up: Option<TrueUpView>,
     /// The attempt's effective preemptibility, recorded at placement:
     /// the job's `preemptible` and every ancestor entity's switch,
     /// as they stood then. When `true` the charge carries the preemptibility

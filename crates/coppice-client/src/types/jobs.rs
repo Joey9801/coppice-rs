@@ -74,10 +74,12 @@ pub struct JobSummary {
     /// Min funded/requested fraction across dimensions; only while the
     /// current attempt is `accruing`, `null` otherwise.
     pub funding_fraction: Option<f64>,
-    /// Gross µCU charged across the job's attempts so far (the upfront
-    /// placement charges), never the trued-up net — that is the detail's
-    /// `CostReport::actual_ucu`.
-    pub cost_ucu: u64,
+    /// What the job's charges come to now: each ended attempt at its settled
+    /// cost, a live attempt at its charge so far. Provisional until the job
+    /// is terminal, when it equals the detail's `CostReport::actual_ucu`.
+    /// `null` when an ended attempt's settlement was not retained: the cost
+    /// is then unknown, not the gross.
+    pub cost_ucu: Option<u64>,
     /// Outcome of the last attempt; only when the job is terminal.
     pub outcome: Option<AttemptOutcome>,
     /// User-owned annotations — always present, `{}` when empty.
@@ -1638,7 +1640,7 @@ mod tests {
             node: None,
             attempt_state: None,
             funding_fraction: None,
-            cost_ucu: 0,
+            cost_ucu: Some(0),
             outcome: None,
             metadata: JobMetadata::new(),
         };

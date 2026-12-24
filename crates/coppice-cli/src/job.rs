@@ -840,7 +840,11 @@ fn render_job_list(page: &ListJobsResponse) -> String {
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "-".into()),
                     job.submitted_at.to_string(),
-                    job.cost_ucu.to_string(),
+                    // Null means the settled cost was not retained: unknown,
+                    // which must not read as zero.
+                    job.cost_ucu
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "-".into()),
                 ]
             })
             .collect();
@@ -2409,6 +2413,8 @@ EMPTY = ""
             ended_at: None,
             rate_ucu_per_second: 1,
             charged_ucu: 1,
+            settled_ucu: None,
+            true_up: None,
             preemptible: true,
             preemption: None,
         };
@@ -2775,7 +2781,7 @@ EMPTY = ""
             node: None,
             attempt_state: None,
             funding_fraction: None,
-            cost_ucu: 1234,
+            cost_ucu: Some(1234),
             outcome: None,
             metadata: CoreMetadata::new(),
         }
@@ -2905,6 +2911,19 @@ EMPTY = ""
             rendered.contains("acme/default (quota-00000000-0000-0000-0000-000000000001)"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn list_render_shows_an_unknown_cost_as_a_dash() {
+        let mut job = sample_job_summary(CoreJobId::new());
+        job.cost_ucu = None;
+        let page: ListJobsResponse = as_client(dto::ListJobsResponse {
+            jobs: vec![job],
+            next_cursor: None,
+        });
+        let rendered = render_job_list(&page);
+        let row = rendered.lines().last().unwrap().trim_end();
+        assert!(row.ends_with(" -"), "{rendered}");
     }
 
     /// An empty page with a cursor is "more may exist", not "done" — the

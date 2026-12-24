@@ -171,6 +171,15 @@ filter grammar's reserved `label` leaf is **replaced** — not joined — by a
 case-sensitive string equality). Metadata values are plain strings: there is
 no value type and no pattern operator. See ADR 0042 for the limits.)*
 
+*(Settled cost added 2026-12-24: `AttemptView` gains `settled_ucu` and
+`true_up` beside its gross `charged_ucu`, both `null` until the attempt ends.
+`JobSummary`'s `cost_ucu` changes meaning and becomes nullable: it was the
+gross charged across attempts, and is now what those charges come to, with
+each ended attempt at its settled cost and a live one at its charge so far.
+On a terminal job it equals `CostReport`'s `actual_ucu`. `null` means an
+ended attempt's settlement was not retained, so the cost is unknown; the
+gross is never served in its place.)*
+
 A job's environment rides the same surface, but as part of the
 **immutable** spec rather than beside it: `SubmitJobRequest` carries an
 optional `env` object of variable names to string values, and
