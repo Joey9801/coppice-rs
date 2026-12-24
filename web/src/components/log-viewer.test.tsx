@@ -35,13 +35,16 @@ describe('log viewer', () => {
 
   it('wires both boundaries and source controls', () => {
     const logs = controller()
-    render(<LogViewer controller={logs} />)
+    const { rerender } = render(<LogViewer controller={logs} />)
     expect(screen.getByRole('button', { name: 'Tail' })).toHaveAttribute('aria-pressed', 'true')
     fireEvent.click(screen.getByText('Head'))
     expect(logs.setMode).toHaveBeenCalledWith('head')
     fireEvent.click(screen.getByLabelText('Pause log updates'))
     expect(logs.togglePlaying).toHaveBeenCalledOnce()
     fireEvent.click(screen.getByText('Load older lines'))
+    // A followed live tail loads new output itself; paused, the reader asks for it.
+    expect(screen.queryByText('Load newer lines')).not.toBeInTheDocument()
+    rerender(<LogViewer controller={{ ...logs, playing: false }} />)
     fireEvent.click(screen.getByText('Load newer lines'))
     expect(logs.loadOlder).toHaveBeenCalledOnce()
     expect(logs.loadNewer).toHaveBeenCalledOnce()
@@ -73,6 +76,38 @@ describe('log viewer', () => {
     expect(screen.getByText('Log collection is not available for this source.')).toBeVisible()
     expect(screen.getByText('Tail')).toBeDisabled()
     expect(screen.getByLabelText('Verbosity')).toBeDisabled()
+  })
+
+  it('closes the maximized dialog from its backdrop but not its content', () => {
+    render(<LogViewer controller={controller()} />)
+    fireEvent.click(screen.getByLabelText('Maximize log viewer'))
+    expect(document.documentElement.style.overflow).toBe('hidden')
+    fireEvent.click(screen.getByLabelText('Log output'))
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('dialog'))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(document.documentElement.style.overflow).toBe('')
+  })
+
+  it('marks where output moves between attempts and reports only sources with gaps', () => {
+    const [a, b] = ['attempt-aaaaaaaa1111', 'attempt-bbbbbbbb2222']
+    const source = { node: null, truncated: false, reason: null, earliestAvailableAt: null }
+    render(
+      <LogViewer
+        controller={controller({
+          data: logPage([logEntry({ id: '1', attempt: a }), logEntry({ id: '2', attempt: b })], {
+            sources: [
+              { ...source, attempt: a!, availability: 'expired' },
+              { ...source, attempt: b!, availability: 'available' },
+            ],
+          }),
+        })}
+      />,
+    )
+    expect(screen.getByText('attempt-…aaaa1111')).toBeVisible()
+    expect(screen.getByText('attempt-…bbbb2222')).toBeVisible()
+    expect(screen.getByText('attempt-…aaaa1111 · expired')).toBeVisible()
+    expect(screen.queryByText('attempt-…bbbb2222 · available')).not.toBeInTheDocument()
   })
 
   it('follows only at the bottom while playing and preserves prepended scroll position', () => {
