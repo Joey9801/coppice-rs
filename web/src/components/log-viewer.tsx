@@ -1,28 +1,39 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { Clock, Maximize2, Minimize2, Pause, Play, WrapText, type LucideIcon } from 'lucide-react'
 import type { LogController } from '@/api/log-controller'
 import type { LogLevel } from '@/api/types'
-import { formatTimeOfDay } from '@/lib/format'
+import { formatTimeOfDay, shortId } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Button } from './ui/button'
 import { Select } from './ui/select'
 
 export interface LogViewerProps {
   controller: LogController
+  /** Heading in the toolbar, and the maximized dialog's title. */
+  title?: ReactNode
   structured?: boolean
   emptyText?: string
   className?: string
 }
 const severity: Record<LogLevel, number> = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 }
 
-/** Presentation only: fetching and directional history belong to the controller. */
+/**
+ * A log panel: toolbar, output, status line, in one frame. Presentation only:
+ * fetching and directional history belong to the controller.
+ *
+ * While lines can still arrive the output has a fixed height and scrolls, so
+ * they never move the page around it. A finished source shrinks to fit.
+ */
 export function LogViewer({
   controller,
+  title,
   structured = false,
   emptyText = 'No log entries.',
   className,
 }: LogViewerProps) {
   const [timestamps, setTimestamps] = useState(true)
   const [level, setLevel] = useState<LogLevel>('info')
+  const [wrap, setWrap] = useState(true)
   const [maximized, setMaximized] = useState(false)
   const viewport = useRef<HTMLDivElement>(null)
   const dialog = useRef<HTMLDialogElement>(null)
@@ -58,11 +69,14 @@ export function LogViewer({
   }, [data, busy, controller.playing, controller.mode, windowKey])
 
   useEffect(() => {
-    if (maximized) {
-      dialog.current?.showModal()
-      if (viewport.current) viewport.current.scrollTop = scrollTop.current
-    } else {
-      if (viewport.current) viewport.current.scrollTop = scrollTop.current
+    if (maximized) dialog.current?.showModal()
+    if (viewport.current) viewport.current.scrollTop = scrollTop.current
+    if (!maximized) return
+    // A modal dialog blocks clicks on the page behind it, but not scrolling.
+    const overflow = document.documentElement.style.overflow
+    document.documentElement.style.overflow = 'hidden'
+    return () => {
+      document.documentElement.style.overflow = overflow
     }
   }, [maximized])
 
@@ -81,79 +95,36 @@ export function LogViewer({
     following.current = false
     void controller.loadOlder()
   }
+  // While following a live tail, new output arrives by itself; the manual
+  // button is for a reader who has paused or is walking forward from the head.
+  const followingTail =
+    !unsupported && data.live && controller.playing && controller.mode === 'tail'
+  const attempts = new Set(visible.map((entry) => entry.attempt))
+  // A source that answered in full needs no line; one that did not explains a gap.
+  const gaps = unsupported
+    ? []
+    : data.sources.filter((source) => source.availability !== 'available' || source.truncated)
+
   const content = (
     <section
       aria-label="Log viewer"
-      className={cn('min-w-0 rounded-md border bg-background p-3 text-xs', className)}
+      className={cn(
+        'flex min-w-0 flex-col overflow-hidden rounded-lg border text-xs',
+        className,
+        maximized && 'h-full rounded-none border-0 bg-card shadow-none',
+      )}
     >
-      <div className="mb-3 flex flex-wrap items-center gap-3">
-        <Button
-          variant={controller.mode === 'head' ? 'secondary' : 'outline'}
-          size="sm"
-          disabled={unsupported || busy}
-          aria-pressed={controller.mode === 'head'}
-          onClick={() => {
-            if (controller.mode === 'head') return
-            following.current = false
-            controller.setMode('head')
-          }}
-        >
-          Head
-        </Button>
-        <Button
-          variant={controller.mode === 'tail' ? 'secondary' : 'outline'}
-          size="sm"
-          disabled={unsupported || busy}
-          aria-pressed={controller.mode === 'tail'}
-          onClick={() => {
-            if (controller.mode === 'tail') return
-            following.current = true
-            controller.setMode('tail')
-          }}
-        >
-          Tail
-        </Button>
-        <label
-          className="flex items-center gap-2"
-          title="Job output is paged in captured chunks; a chunk may contain multiple lines."
-        >
-          Entries{' '}
-          <Select
-            aria-label="Entries per page"
-            disabled={unsupported || busy}
-            value={controller.limit}
-            onChange={(event) => controller.setLimit(Number(event.target.value))}
-          >
-            {[50, 100, 200, 500, 1000].map((n) => (
-              <option key={n}>{n}</option>
-            ))}
-          </Select>
-        </label>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={unsupported || !controller.hasNewer}
-          onClick={controller.togglePlaying}
-          aria-label={controller.playing ? 'Pause log updates' : 'Resume log updates'}
-        >
-          {controller.playing ? 'Pause' : 'Play'}
-        </Button>
-        <label className="flex items-center gap-1">
-          <input
-            type="checkbox"
-            checked={timestamps}
-            onChange={(event) => setTimestamps(event.target.checked)}
-          />
-          Timestamps
-        </label>
-        {structured && (
-          <label
-            className="flex items-center gap-2"
-            title="Inclusive threshold: warn includes error; info adds info; debug adds debug."
-          >
-            Verbosity{' '}
+      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b px-4 py-2">
+        {title ? <h2 className="text-sm font-semibold tracking-tight">{title}</h2> : null}
+        {unsupported ? null : (
+          <LogStatus busy={busy} live={data.live} playing={controller.playing} />
+        )}
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {structured && (
             <Select
               aria-label="Verbosity"
+              title="Least severe level to show"
+              className="h-7 text-xs"
               disabled={unsupported}
               value={level}
               onChange={(event) => setLevel(event.target.value as LogLevel)}
@@ -162,20 +133,79 @@ export function LogViewer({
               <option value="info">Info and above</option>
               <option value="debug">Debug and above</option>
             </Select>
-          </label>
-        )}
-        <Button
-          variant="outline"
-          size="sm"
-          ref={maximize}
-          onClick={maximized ? restore : toggleMaximize}
-          aria-label={maximized ? 'Restore log viewer' : 'Maximize log viewer'}
-        >
-          {maximized ? 'Restore' : 'Maximize'}
-        </Button>
+          )}
+          <div
+            role="group"
+            aria-label="Read from"
+            className="inline-flex h-7 items-center rounded-md bg-muted p-0.5"
+          >
+            {(['head', 'tail'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                title={mode === 'head' ? 'Read from the start' : 'Follow the latest output'}
+                disabled={unsupported || busy}
+                aria-pressed={controller.mode === mode}
+                onClick={() => {
+                  if (controller.mode === mode) return
+                  following.current = mode === 'tail'
+                  controller.setMode(mode)
+                }}
+                className={cn(
+                  'h-6 rounded px-2.5 font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50',
+                  controller.mode === mode && 'bg-background text-foreground shadow-sm',
+                )}
+              >
+                {mode === 'head' ? 'Head' : 'Tail'}
+              </button>
+            ))}
+          </div>
+          <Select
+            aria-label="Entries per page"
+            title="Job output is paged in captured chunks; a chunk may contain multiple lines."
+            className="h-7 text-xs"
+            disabled={unsupported || busy}
+            value={controller.limit}
+            onChange={(event) => controller.setLimit(Number(event.target.value))}
+          >
+            {[50, 100, 200, 500, 1000].map((n) => (
+              <option key={n} value={n}>
+                {n} entries
+              </option>
+            ))}
+          </Select>
+          <div className="flex items-center gap-0.5">
+            <ToolButton
+              icon={controller.playing ? Pause : Play}
+              label={controller.playing ? 'Pause log updates' : 'Resume log updates'}
+              disabled={unsupported || !controller.hasNewer}
+              onClick={controller.togglePlaying}
+            />
+            <ToolButton
+              icon={Clock}
+              label="Timestamps"
+              pressed={timestamps}
+              onClick={() => setTimestamps((value) => !value)}
+            />
+            <ToolButton
+              icon={WrapText}
+              label="Wrap long lines"
+              pressed={wrap}
+              onClick={() => setWrap((value) => !value)}
+            />
+            <ToolButton
+              ref={maximize}
+              icon={maximized ? Minimize2 : Maximize2}
+              label={maximized ? 'Restore log viewer' : 'Maximize log viewer'}
+              onClick={maximized ? restore : toggleMaximize}
+            />
+          </div>
+        </div>
       </div>
       {unsupported ? (
-        <p role="status">Log collection is not available for this source.</p>
+        <p role="status" className="px-4 py-10 text-center text-muted-foreground">
+          Log collection is not available for this source.
+        </p>
       ) : (
         <>
           <div
@@ -183,8 +213,8 @@ export function LogViewer({
             tabIndex={0}
             aria-label="Log output"
             className={cn(
-              'overflow-auto bg-muted/30 p-2 font-mono leading-relaxed',
-              maximized ? 'h-[70dvh]' : 'max-h-96',
+              'overflow-auto px-4 py-2 font-mono leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
+              maximized ? 'min-h-0 flex-1' : busy || data.live ? 'h-96' : 'max-h-96 min-h-24',
             )}
             onScroll={(event) => {
               const element = event.currentTarget
@@ -193,107 +223,204 @@ export function LogViewer({
             }}
           >
             {controller.hasOlder ? (
-              <Button variant="outline" size="sm" disabled={busy} onClick={older}>
+              <LoadButton disabled={busy} onClick={older}>
                 Load older lines
-              </Button>
-            ) : (
-              <p className="text-muted-foreground">Start of available history</p>
-            )}
+              </LoadButton>
+            ) : visible.length > 0 ? (
+              <Boundary>Start of available history</Boundary>
+            ) : null}
             {visible.length === 0 && !busy && (
-              <p className="py-6 text-center">
+              <p className="py-6 text-center text-muted-foreground">
                 {all.length ? 'No entries match this verbosity.' : emptyText}
               </p>
             )}
-            <ul className="space-y-0.5">
-              {visible.map((entry) => (
-                <li key={entry.id} className="flex flex-wrap gap-x-2 sm:flex-nowrap">
-                  {timestamps && (
-                    <span className="shrink-0 text-muted-foreground">
-                      {formatTimeOfDay(new Date(entry.at))}
-                    </span>
-                  )}
-                  {structured && entry.level && (
+            <ul className={cn('space-y-0.5', !wrap && 'w-max min-w-full')}>
+              {visible.map((entry, i) => (
+                <Fragment key={entry.id}>
+                  {attempts.size > 1 &&
+                  entry.attempt &&
+                  entry.attempt !== visible[i - 1]?.attempt ? (
+                    <li>
+                      <Boundary title={entry.attempt}>{shortId(entry.attempt)}</Boundary>
+                    </li>
+                  ) : null}
+                  <li
+                    className={cn(
+                      '-mx-4 flex gap-x-3 px-4 hover:bg-muted/50',
+                      wrap && 'flex-wrap sm:flex-nowrap',
+                    )}
+                  >
+                    {timestamps && (
+                      <span className="shrink-0 text-muted-foreground select-none" title={entry.at}>
+                        {formatTimeOfDay(new Date(entry.at))}
+                      </span>
+                    )}
+                    {structured && entry.level && (
+                      <span
+                        className={cn(
+                          'w-10 shrink-0 uppercase text-muted-foreground',
+                          entry.level === 'warn' && 'text-amber-600 dark:text-amber-400',
+                          entry.level === 'error' && 'text-destructive',
+                        )}
+                      >
+                        {entry.level}
+                      </span>
+                    )}
                     <span
                       className={cn(
-                        'shrink-0 uppercase',
-                        severity[entry.level] >= 3 && 'text-amber-600',
+                        'max-w-40 shrink-0 truncate text-muted-foreground select-none',
+                        structured && 'sm:w-32',
+                        entry.stream === 'stderr' && 'text-amber-600 dark:text-amber-400',
                       )}
+                      title={entry.attempt ?? entry.target}
                     >
-                      {entry.level}
+                      {entry.stream ?? entry.target}
                     </span>
-                  )}
-                  <span
-                    className="max-w-40 shrink-0 truncate text-muted-foreground"
-                    title={entry.attempt ?? entry.target}
-                  >
-                    {entry.stream ?? entry.target}
-                  </span>
-                  <span className="w-full min-w-0 whitespace-pre-wrap break-words sm:w-auto sm:flex-1">
-                    {entry.message}
-                    {entry.truncated && <em> [output truncated]</em>}
-                  </span>
-                </li>
+                    <span
+                      className={
+                        wrap
+                          ? 'w-full min-w-0 whitespace-pre-wrap break-words sm:w-auto sm:flex-1'
+                          : 'whitespace-pre'
+                      }
+                    >
+                      {entry.message}
+                      {entry.truncated && <em> [output truncated]</em>}
+                    </span>
+                  </li>
+                </Fragment>
               ))}
             </ul>
             {controller.hasNewer ? (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={busy}
-                onClick={() => void controller.loadNewer()}
-              >
-                Load newer lines
-              </Button>
-            ) : (
-              <p className="text-muted-foreground">End of available output</p>
-            )}
+              followingTail ? null : (
+                <LoadButton disabled={busy} onClick={() => void controller.loadNewer()}>
+                  Load newer lines
+                </LoadButton>
+              )
+            ) : visible.length > 0 ? (
+              <Boundary>End of available output</Boundary>
+            ) : null}
           </div>
-          <p role="status" className="mt-2 text-muted-foreground">
-            {busy
-              ? 'Loading logs…'
-              : data.live
-                ? controller.playing
-                  ? 'Live · polling every 2 seconds'
-                  : 'Paused · new output may be available'
-                : 'Source finished'}
-          </p>
-          {controller.error && (
-            <p role="alert">
-              {controller.error}{' '}
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={busy}
-                onClick={() => void controller.retry()}
-              >
-                Retry
-              </Button>
-            </p>
-          )}
-          {data.sources.map((source) => (
-            <p key={source.attempt} className="mt-1 text-muted-foreground">
-              {source.attempt} · {source.availability}
-              {source.truncated ? ' · older output expired' : ''}
-              {source.reason ? ` · ${source.reason}` : ''}
-            </p>
-          ))}
+          {controller.error || gaps.length > 0 ? (
+            <div className="shrink-0 space-y-1 border-t px-4 py-2 text-muted-foreground">
+              {controller.error && (
+                <p role="alert" className="flex flex-wrap items-center gap-2 text-destructive">
+                  {controller.error}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-foreground"
+                    disabled={busy}
+                    onClick={() => void controller.retry()}
+                  >
+                    Retry
+                  </Button>
+                </p>
+              )}
+              {gaps.map((source) => (
+                <p key={source.attempt} title={source.attempt}>
+                  {shortId(source.attempt)} · {source.availability.replaceAll('_', ' ')}
+                  {source.truncated ? ' · older output expired' : ''}
+                  {source.reason ? ` · ${source.reason}` : ''}
+                </p>
+              ))}
+            </div>
+          ) : null}
         </>
       )}
     </section>
   )
   return maximized ? (
-    <dialog
-      ref={dialog}
-      aria-label="Maximized log viewer"
-      className="m-auto w-[96vw] max-w-none bg-background p-2 text-foreground backdrop:bg-black/50"
-      onCancel={(event) => {
-        event.preventDefault()
-        restore()
-      }}
-    >
-      {content}
-    </dialog>
+    <>
+      {/* Holds the panel's place, so the page behind the dialog stays put. */}
+      <div aria-hidden className="h-[27rem] rounded-lg border border-dashed" />
+      <dialog
+        ref={dialog}
+        aria-label="Maximized log viewer"
+        className="m-auto h-[92dvh] max-h-none w-[96vw] max-w-none overflow-hidden rounded-xl border bg-card p-0 text-foreground shadow-2xl backdrop:bg-black/60"
+        onCancel={(event) => {
+          event.preventDefault()
+          restore()
+        }}
+        // The content covers the dialog's box, so a click that lands on the
+        // dialog element itself is one on its backdrop.
+        onClick={(event) => {
+          if (event.target === event.currentTarget) restore()
+        }}
+      >
+        {content}
+      </dialog>
+    </>
   ) : (
     content
+  )
+}
+
+function LogStatus({ busy, live, playing }: { busy: boolean; live: boolean; playing: boolean }) {
+  const text = busy ? 'Loading logs…' : live ? (playing ? 'Active' : 'Paused') : 'Source finished'
+  return (
+    <p
+      role="status"
+      title={live && playing ? 'Checking for new output every 2 seconds' : undefined}
+      className="inline-flex items-center gap-1.5 text-muted-foreground"
+    >
+      <span
+        aria-hidden
+        className={cn(
+          'size-1.5 rounded-full bg-muted-foreground/50',
+          !busy && live && playing && 'bg-primary',
+        )}
+      />
+      {text}
+    </p>
+  )
+}
+
+function ToolButton({
+  icon: Icon,
+  label,
+  pressed,
+  ...props
+}: {
+  icon: LucideIcon
+  label: string
+  /** Present for a toggle; absent for a plain action. */
+  pressed?: boolean
+} & Omit<React.ComponentProps<'button'>, 'children'>) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      aria-pressed={pressed}
+      className={cn(
+        'inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50',
+        pressed && 'bg-muted text-foreground',
+      )}
+      {...props}
+    >
+      <Icon className="size-3.5" />
+    </button>
+  )
+}
+
+function LoadButton(props: React.ComponentProps<'button'>) {
+  return (
+    <button
+      type="button"
+      className="my-1 block w-full rounded-md py-1 text-center font-sans text-primary hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+      {...props}
+    />
+  )
+}
+
+/** A rule across the output with a caption: where history starts, ends, or changes attempt. */
+function Boundary({ children, title }: { children: ReactNode; title?: string }) {
+  return (
+    <p
+      title={title}
+      className="my-1 flex items-center gap-3 font-sans text-muted-foreground before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border"
+    >
+      {children}
+    </p>
   )
 }
