@@ -70,7 +70,7 @@ All run from `web/`:
    `createFileRoute(...)` and renders the page component.
    `src/routeTree.gen.ts` regenerates automatically on `npm run dev` or
    `build`; it is committed — never edit it by hand.
-3. Add the nav entry in `src/routes/__root.tsx` if it is a top-level area.
+3. Add the nav entry in `src/components/app-sidebar.tsx` if it is a top-level area.
 4. Data: add/extend a `CoppiceApi` method + mock implementation + hook
    (see below) rather than deriving complex state in the component.
 
