@@ -10,14 +10,7 @@ import {
   YAxis,
 } from 'recharts'
 import { Gauge } from 'lucide-react'
-import {
-  derivePhase,
-  jobAttemptId,
-  jobCurrentAttempt,
-  type AttemptId,
-  type JobDetail,
-  type UsagePoint,
-} from '@/api/types'
+import { jobAttemptId, type AttemptId, type JobDetail, type UsagePoint } from '@/api/types'
 import { useJobUsage } from '@/api/queries'
 import { formatBytes, formatCpu, formatTimeOfDay, shortId } from '@/lib/format'
 import { byteTicks, cpuTicks } from '@/lib/ticks'
@@ -26,11 +19,12 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Select } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AXIS_TICK, TOOLTIP_CONTENT_STYLE } from './chart-theme'
+import { usagePlaceholder } from './usage-placeholder'
 
 /**
  * Resource usage of one attempt: CPU / memory / disk charts with an attempt
  * picker (usage is measured per attempt, so retries each have their own
- * series). Jobs that haven't run yet get a state-aware placeholder.
+ * series). An attempt with nothing to chart gets a placeholder saying why.
  */
 export function JobUsageSection({ job }: { job: JobDetail }) {
   const attempts = job.attempts
@@ -47,6 +41,12 @@ export function JobUsageSection({ job }: { job: JobDetail }) {
   // echoes it (see the "Job usage metrics" note in api/types.ts).
   const series = useMemo(() => deriveUsageSeries(usage.data?.samples ?? []), [usage.data])
   const requested = job.spec.requests
+  const attempt = attempts.find((a) => a.id === attemptId) ?? null
+  const source = usage.data?.sources.find((s) => s.attempt === attemptId) ?? null
+  // Switching attempts keeps the previous answer on screen while the next one
+  // loads; without samples there is nothing to keep, and the old attempt's
+  // verdict must not be read as this one's.
+  const loading = usage.isLoading || (usage.isPlaceholderData && series.length === 0)
 
   return (
     <Card>
@@ -71,13 +71,19 @@ export function JobUsageSection({ job }: { job: JobDetail }) {
           </label>
         ) : null}
       </CardHeader>
-      <CardContent className="p-4">
-        {usage.isLoading ? (
+      <CardContent className="@container p-4">
+        {loading ? (
           <Skeleton className="h-48" />
+        ) : usage.isError && series.length === 0 ? (
+          <EmptyState
+            icon={Gauge}
+            title="Could not load usage"
+            description="The request for this attempt's samples failed; it is retried automatically."
+          />
         ) : series.length === 0 ? (
-          <EmptyState icon={Gauge} title="No usage yet" description={placeholderText(job)} />
+          <EmptyState icon={Gauge} {...usagePlaceholder(job, attempt, source)} />
         ) : (
-          <div className="grid gap-4 lg:grid-cols-3">
+          <div className="grid gap-4 @xl:grid-cols-3">
             <UsageChart
               title="CPU"
               samples={series}
@@ -110,26 +116,6 @@ export function JobUsageSection({ job }: { job: JobDetail }) {
       </CardContent>
     </Card>
   )
-}
-
-/** Why there are no samples, in terms of where the job is in its lifecycle. */
-function placeholderText(job: JobDetail): string {
-  const phase = derivePhase(job.state, jobCurrentAttempt(job)?.state ?? null)
-  switch (phase) {
-    case 'Submitted':
-    case 'Accepted':
-      return "The job hasn't started yet — it is still being admitted."
-    case 'Queued':
-      // Presence (not the fields) is what matters here: a queue explainer
-      // means the scheduler produced ranking terms for this job at all.
-      return job.queue
-        ? 'The job is queued; the scheduler admits jobs by priority, discounted for quota pressure. Usage appears once it starts running.'
-        : 'The job is queued; usage appears once it starts running.'
-    case 'Preparing':
-      return 'The job is waiting for capacity on its node; usage appears once it starts running.'
-    default:
-      return 'This attempt never ran a container, so no usage was recorded.'
-  }
 }
 
 /** One instantaneous chart point, derived from the wire's cumulative samples. */

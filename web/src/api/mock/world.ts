@@ -1221,7 +1221,7 @@ export class MockWorld {
         continue
       }
       const runningForUs = this.rng.range(2 * MINUTE_US, 6 * HOUR_US)
-      const startedAtUs = this.nowUs - runningForUs
+      const startedAtUs = Math.max(submittedAtUs + 2 * SECOND_US, this.nowUs - runningForUs)
       // Optionally give this job a prior retried attempt (transient failure).
       this.maybeAddRetries(job, startedAtUs)
       const attempt = this.newAttempt(job, nodeId, 'Running')
@@ -1252,7 +1252,7 @@ export class MockWorld {
         continue
       }
       const runningForUs = this.rng.range(10 * MINUTE_US, 4 * HOUR_US)
-      const startedAtUs = this.nowUs - runningForUs
+      const startedAtUs = Math.max(submittedAtUs + 2 * SECOND_US, this.nowUs - runningForUs)
       const attempt = this.newAttempt(job, nodeId, 'Finalizing')
       attempt.startedAtUs = startedAtUs
       attempt.chargedUcu = this.jobChargeModel(job).upfrontUcu
@@ -1391,10 +1391,12 @@ export class MockWorld {
     if (job.spec.retry.maxRetries === 0 || !this.rng.bool(0.15)) return
     const retries = this.rng.int(1, job.spec.retry.maxRetries)
     const node = this.rng.pick(this.hostableNodes(job, [...this.nodes.values()]))
+    // Each earlier attempt gets its own slice of the wait between submission
+    // and the current start, so attempts neither overlap nor precede the job.
+    const sliceUs = (currentStartUs - job.submittedAtUs) / (retries + 1)
     for (let r = 0; r < retries; r += 1) {
-      const startedAtUs =
-        currentStartUs - (retries - r) * this.rng.range(2 * MINUTE_US, 30 * MINUTE_US)
-      const endedAtUs = startedAtUs + this.rng.range(30 * SECOND_US, 8 * MINUTE_US)
+      const startedAtUs = job.submittedAtUs + (r + this.rng.range(0.3, 0.5)) * sliceUs
+      const endedAtUs = startedAtUs + this.rng.range(0.2, 0.45) * sliceUs
       const attempt = this.newAttempt(job, node.id, 'Terminal')
       attempt.startedAtUs = startedAtUs
       attempt.endedAtUs = endedAtUs
@@ -1520,12 +1522,16 @@ export class MockWorld {
       if (!next || next.attempt.startedAtUs === null) continue
       const { job } = next
       const currentStartUs = next.attempt.startedAtUs
-      const endedAtUs = currentStartUs - rng.range(10 * SECOND_US, 2 * MINUTE_US)
-      const startedAtUs = endedAtUs - rng.range(10 * MINUTE_US, 60 * MINUTE_US)
+      // Both stay inside the wait between submission and the current start.
+      const waitUs = currentStartUs - job.submittedAtUs
+      const endedAtUs =
+        currentStartUs - Math.min(rng.range(10 * SECOND_US, 2 * MINUTE_US), waitUs * 0.2)
+      const startedAtUs =
+        endedAtUs - Math.min(rng.range(10 * MINUTE_US, 60 * MINUTE_US), waitUs * 0.6)
       const noticeUs = job.spec.preemption.noticeSeconds * SECOND_US
       // A provider interruption may give less notice than the job declared.
       const givenUs = reason === 'Interruption' ? Math.min(noticeUs, 30 * SECOND_US) : noticeUs
-      const notifiedAtUs = endedAtUs - givenUs
+      const notifiedAtUs = Math.max(startedAtUs, endedAtUs - givenUs)
       const node = rng.pick(this.hostableNodes(job, [...this.nodes.values()]))
       const forJob = reason === 'Priority' ? beneficiary(job) : null
       const attempt: MAttempt = {
@@ -3089,10 +3095,57 @@ export class MockWorld {
       kind: 'JobSubmitted',
       job: id,
     }
-    const merged = [submit, ...list.filter((e) => e.kind !== 'JobSubmitted')]
+    const merged = [
+      submit,
+      ...this.seededHistory(id),
+      ...list.filter((e) => e.kind !== 'JobSubmitted'),
+    ]
     // Order by identity `(index, ordinal)`, never by `atUs` (ADR 0032: the
     // stamp is advisory and may run backwards across proposers).
     return merged.sort((a, b) => a.index - b.index || a.ordinal - b.ordinal).map((e) => ({ ...e }))
+  }
+
+  /**
+   * The events a seeded job would have emitted before the world began. Seeding
+   * builds jobs straight into a state, so the ring holds none of them. They
+   * share index 0 with the submission, below every real index. The oldest
+   * finished jobs get none: their events have aged out, as on a real replica.
+   */
+  private seededHistory(id: string): TimelineEvent[] {
+    const job = this.jobs.get(id)!
+    const begun = this.logEpochUs
+    if (job.submittedAtUs >= begun) return []
+    if (job.terminalAtUs !== null && begun - job.terminalAtUs > 24 * 60 * MINUTE_US) return []
+    const rng = new Rng(hashSeed(id + 'timeline'))
+    const events: TimelineEvent[] = []
+    const push = (atUs: number, body: TimelineEventBody) => {
+      if (atUs < begun) events.push({ index: 0, ordinal: events.length + 1, at: at(atUs), ...body })
+    }
+    const moved = (atUs: number, from: JobState['kind'], to: JobState['kind']) =>
+      push(atUs, { kind: 'JobStateChanged', job: id, from, to })
+
+    moved(job.submittedAtUs, 'Submitted', 'Accepted')
+    moved(job.submittedAtUs, 'Accepted', 'Queued')
+    let queuedAtUs = job.submittedAtUs
+    for (const attemptId of job.attempts) {
+      const attempt = this.attempts.get(attemptId)
+      if (!attempt || attempt.startedAtUs === null) continue
+      const scope = { attempt: attempt.id, job: id, node: attempt.node }
+      const state = (atUs: number, to: AttemptState) =>
+        push(atUs, { kind: 'AttemptStateChanged', ...scope, state: to })
+      const waitUs = Math.max(0, attempt.startedAtUs - queuedAtUs)
+      const placedAtUs = attempt.startedAtUs - Math.min(waitUs / 2, rng.range(4, 40) * SECOND_US)
+      moved(placedAtUs, 'Queued', 'Attempting')
+      state(placedAtUs, 'Ready')
+      state(placedAtUs, 'Dispatching')
+      state(attempt.startedAtUs, 'Running')
+      if (attempt.endedAtUs === null) continue
+      const last = attemptId === job.attempts[job.attempts.length - 1]
+      state(attempt.endedAtUs, 'Terminal')
+      moved(attempt.endedAtUs, 'Attempting', last ? job.state.kind : 'Queued')
+      queuedAtUs = attempt.endedAtUs
+    }
+    return events
   }
 
   /**
@@ -3123,6 +3176,19 @@ export class MockWorld {
         truncated: false,
         earliestAvailableAt: null,
         reason: availability === 'not_started' ? 'attempt never reached Running' : null,
+      }
+      return { samples: [], sources: [source], nextCursor: null }
+    }
+
+    // A few finished attempts have outlived their node's telemetry retention.
+    if (attempt.endedAtUs !== null && hashSeed(attempt.id + 'retention') % 8 === 0) {
+      const source: UsageSourceRecord = {
+        attempt: attempt.id,
+        node: attempt.node,
+        availability: 'expired',
+        truncated: false,
+        earliestAvailableAt: null,
+        reason: `node ${attempt.node} no longer retains metrics for this attempt`,
       }
       return { samples: [], sources: [source], nextCursor: null }
     }
@@ -3455,7 +3521,7 @@ export class MockWorld {
         this.jobLogLines(job).map(({ level: _level, ...line }) => ({
           ...line,
           stream: 'stdout' as const,
-          attempt: this.currentAttempt(job)?.id ?? null,
+          attempt: this.loggedAttempt(job)?.id ?? null,
         })),
         cursor,
         request,
@@ -3475,6 +3541,13 @@ export class MockWorld {
     return pageLogs(this.coordinatorLogLines(c), cursor, request)
   }
 
+  /** The attempt whose output a job's log shows: the current one, or a finished job's last. */
+  private loggedAttempt(job: MJob): MAttempt | undefined {
+    if (!this.isTerminal(job)) return this.currentAttempt(job)
+    const last = job.attempts[job.attempts.length - 1]
+    return last === undefined ? undefined : this.attempts.get(last)
+  }
+
   private jobLogLines(job: MJob): MockLogLine[] {
     const rng = new Rng(hashSeed(job.id + 'log'))
     const lines: MockLogLine[] = []
@@ -3488,7 +3561,7 @@ export class MockWorld {
     // started a container. Submitted/Accepted/Queued have no attempt at all,
     // and a Preparing job's attempt is still Accruing (startedAtUs === null) —
     // none of them have pulled an image or started an entrypoint yet.
-    const attempt = this.currentAttempt(job)
+    const attempt = this.loggedAttempt(job)
     if (!attempt || attempt.startedAtUs === null) return lines
 
     const start = attempt.startedAtUs
@@ -3759,4 +3832,5 @@ const APP_LINES = [
   'shard 4/8 rebalanced',
   'retrying upstream request (attempt 2)',
   'wrote 512 MiB to scratch volume',
+  'step=1840 loss=0.4377 grad_norm=1.204 lr=2.91e-04 tokens_per_s=184223 data_wait_ms=3.1 forward_ms=41.7 backward_ms=88.2 optimizer_ms=12.4 checkpoint=s3://acme-ckpt/run-512/step-1840/model-00003-of-00008.safetensors',
 ]
