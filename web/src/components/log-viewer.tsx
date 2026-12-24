@@ -1,9 +1,19 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import {
+  Fragment,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import { Clock, Maximize2, Minimize2, Pause, Play, WrapText, type LucideIcon } from 'lucide-react'
 import type { LogController } from '@/api/log-controller'
-import type { LogLevel } from '@/api/types'
+import type { LogEntry, LogLevel } from '@/api/types'
+import { ANSI_RESET, parseAnsi, type AnsiRun, type AnsiState } from '@/lib/ansi'
 import { formatTimeOfDay, shortId } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { AnsiText } from './ansi-text'
 import { Button } from './ui/button'
 import { Select } from './ui/select'
 
@@ -16,6 +26,24 @@ export interface LogViewerProps {
   className?: string
 }
 const severity: Record<LogLevel, number> = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 }
+
+/**
+ * Each entry's message as styled runs. An entry is a chunk of a job's output,
+ * not a line, so a style (or an escape sequence) can start in one and finish in
+ * a later one of the same stream. Infrastructure logs are separate records.
+ */
+function styledOutput(entries: LogEntry[]): Map<LogEntry, AnsiRun[]> {
+  const output = new Map<LogEntry, AnsiRun[]>()
+  const states = new Map<string, AnsiState>()
+  for (const entry of entries) {
+    const source = entry.stream && `${entry.attempt}:${entry.stream}`
+    const { runs, state } = parseAnsi(entry.message, source ? states.get(source) : undefined)
+    output.set(entry, runs)
+    // The reset may be in the part of a truncated entry that was dropped.
+    if (source) states.set(source, entry.truncated ? ANSI_RESET : state)
+  }
+  return output
+}
 
 /**
  * A log panel: toolbar, output, status line, in one frame. Presentation only:
@@ -48,6 +76,7 @@ export function LogViewer({
     : all
   const busy = controller.loading
   const { data } = controller
+  const output = useMemo(() => styledOutput(data.unsupported ? [] : data.entries), [data])
   const unsupported = data.unsupported
   const windowKey = `${controller.mode}:${controller.limit}`
 
@@ -283,7 +312,7 @@ export function LogViewer({
                           : 'whitespace-pre'
                       }
                     >
-                      {entry.message}
+                      <AnsiText runs={output.get(entry) ?? []} />
                       {entry.truncated && <em> [output truncated]</em>}
                     </span>
                   </li>
