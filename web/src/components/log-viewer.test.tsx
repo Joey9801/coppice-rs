@@ -110,6 +110,28 @@ describe('log viewer', () => {
     expect(screen.queryByText('attempt-…bbbb2222 · available')).not.toBeInTheDocument()
   })
 
+  it('styles terminal output, carrying state between chunks of the same stream only', () => {
+    const chunk = (id: string, stream: LogEntry['stream'], message: string) =>
+      logEntry({ id, stream, message, attempt: 'attempt-a' })
+    render(
+      <LogViewer
+        controller={controller({
+          data: logPage([
+            chunk('1', 'stderr', '\x1b[1;32mINFO\x1b[0m ready \x1b[3'),
+            chunk('2', 'stdout', 'plain'),
+            chunk('3', 'stderr', '1mfailed'),
+          ]),
+        })}
+      />,
+    )
+    expect(screen.getByText('INFO')).toHaveClass('font-bold')
+    expect(screen.getByText('INFO')).toHaveStyle({ color: 'var(--ansi-2)' })
+    expect(screen.getByText('plain')).not.toHaveAttribute('style')
+    expect(screen.getByText('failed')).toHaveStyle({ color: 'var(--ansi-1)' })
+    expect(screen.getByLabelText('Log output')).toHaveTextContent('INFO ready')
+    expect(screen.getByLabelText('Log output').textContent).not.toContain('\x1b')
+  })
+
   it('follows only at the bottom while playing and preserves prepended scroll position', () => {
     const logs = controller()
     const { rerender } = render(<LogViewer controller={logs} />)

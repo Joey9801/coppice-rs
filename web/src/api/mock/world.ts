@@ -3635,7 +3635,8 @@ export class MockWorld {
         ['debug', 3],
         ['warn', 1],
       ] as const) as LogLevel
-      push(t, level, 'app', APP_LINES[rng.int(0, APP_LINES.length - 1)] ?? 'working')
+      const message = APP_LINES[rng.int(0, APP_LINES.length - 1)] ?? 'working'
+      push(t, level, 'app', terminalLine(at(t), level, message))
     }
     const outcome = this.lastOutcome(job)
     if (outcome) {
@@ -3873,6 +3874,13 @@ function pageLogs(all: MockLogLine[], cursor: string | null, request: LogRequest
     sources: [],
     live: true,
   }
+}
+
+/** A line as Rust's `tracing` writes it to a terminal, escape sequences and all. */
+function terminalLine(t: Date, level: LogLevel, message: string): string {
+  const color = { trace: 35, debug: 34, info: 32, warn: 33, error: 31 }[level]
+  const name = level.toUpperCase().padStart(5)
+  return `\x1b[2m${t.toISOString()}\x1b[0m \x1b[${color}m${name}\x1b[0m \x1b[1mapp\x1b[0m\x1b[2m:\x1b[0m ${message}`
 }
 
 const APP_LINES = [
