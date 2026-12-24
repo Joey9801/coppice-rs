@@ -9,8 +9,10 @@ import {
   formatUcu,
   formatUcuRatePerHour,
   formatUnitPrice,
+  shortId,
 } from '@/lib/format'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { attemptCost, totalAttemptCost } from './attempt-cost'
 import { TrueUpAmount } from './true-up-amount'
 
 /**
@@ -23,9 +25,9 @@ import { TrueUpAmount } from './true-up-amount'
  *
  * `terminal` is the job's own state, not inferred from which cost fields are
  * populated: the settled figures follow from it, never the other way round.
- * `attempts` says whether the settled figures describe one attempt or are
- * netted across retries, and how that attempt ended — both change what can
- * honestly be said of them.
+ * A job placed more than once has no single charge or refund, so its cost is
+ * told per attempt (`AttemptsBreakdown`). For one attempt, how it ended decides
+ * what can honestly be said of its refund.
  */
 export function JobCostCard({
   cost,
@@ -73,13 +75,16 @@ export function JobCostCard({
         </div>
 
         <div className="border-t pt-4">
-          <ChargeSection
-            cost={cost}
-            terminal={terminal}
-            charged={charged}
-            attemptCount={attempts.length}
-            fractionApplied={fractionApplied}
-          />
+          {attempts.length > 1 ? (
+            <AttemptsBreakdown cost={cost} terminal={terminal} attempts={attempts} />
+          ) : (
+            <ChargeSection
+              cost={cost}
+              terminal={terminal}
+              charged={charged}
+              fractionApplied={fractionApplied}
+            />
+          )}
         </div>
       </CardContent>
     </Card>
@@ -180,28 +185,35 @@ function ResourceRow({
   )
 }
 
-/** The charge / refund lines, showing only what the job's state supports. */
+/** The charge / refund lines of a job placed at most once, as far as its state supports. */
 function ChargeSection({
   cost,
   terminal,
   charged,
-  attemptCount,
   fractionApplied,
 }: {
   cost: CostReport
   terminal: boolean
   charged: boolean
-  attemptCount: number
   /** Whether `cost.refundFraction` is what the displayed refund applied. */
   fractionApplied: boolean
 }) {
+  // An unbounded job pays an interval at a time (ADR 0046), so its charge is a
+  // running sum: not made at placement, and not one window's worth.
+  const renews = cost.chargeWindowIsDefault
+  const chargedLabel = !renews ? 'Charged at placement' : terminal ? 'Charged' : 'Charged so far'
+  const rate = formatUcuRatePerHour(cost.effectiveRateUcuPerSecond)
+  const window = formatDuration(cost.chargeWindowSeconds)
   const windowLine = (
     <span className="text-xs text-muted-foreground">
-      {formatUcuRatePerHour(cost.effectiveRateUcuPerSecond)} ×{' '}
-      {formatDuration(cost.chargeWindowSeconds)}{' '}
-      {cost.chargeWindowIsDefault ? 'renewal interval' : 'max runtime'}
+      {rate} × {window} {renews ? 'renewal interval' : 'max runtime'}
     </span>
   )
+  const chargedLine = renews ? (
+    <p className="text-xs text-muted-foreground">
+      {rate}, charged {window} at a time as it runs
+    </p>
+  ) : null
 
   if (!charged && !terminal) {
     return (
@@ -231,8 +243,8 @@ function ChargeSection({
   if (!terminal) {
     return (
       <div className="space-y-1">
-        <BuildupRow label="Charged at placement" value={formatUcu(cost.chargedUcu)} strong />
-        {windowLine}
+        <BuildupRow label={chargedLabel} value={formatUcu(cost.chargedUcu)} strong />
+        {chargedLine ?? windowLine}
         <BuildupRow
           label="Refund at finish"
           value={<span className="text-muted-foreground">— still running</span>}
@@ -247,7 +259,8 @@ function ChargeSection({
     // charge as the final cost.
     return (
       <div className="space-y-1.5">
-        <BuildupRow label="Charged at placement" value={formatUcu(cost.chargedUcu)} />
+        <BuildupRow label={chargedLabel} value={formatUcu(cost.chargedUcu)} />
+        {chargedLine}
         <BuildupRow label="Refund" value={<span className="text-muted-foreground">unknown</span>} />
         <BuildupRow
           label="Final cost"
@@ -262,10 +275,10 @@ function ChargeSection({
     )
   }
 
-  const retried = attemptCount > 1
   return (
     <div className="space-y-1.5">
-      <BuildupRow label="Charged at placement" value={formatUcu(cost.chargedUcu)} />
+      <BuildupRow label={chargedLabel} value={formatUcu(cost.chargedUcu)} />
+      {chargedLine}
       <div>
         <BuildupRow
           label={cost.trueUp?.kind === 'Surcharge' ? 'Surcharge' : 'Refund'}
@@ -273,11 +286,11 @@ function ChargeSection({
             cost.trueUp ? (
               <TrueUpAmount trueUp={cost.trueUp} />
             ) : (
-              // With one attempt a zero true-up means it used its whole
-              // charge; across retries it may be adjustments that cancelled.
+              // Policy may refund none of the unused time, so an early finish
+              // can leave no refund too.
               <span className="text-muted-foreground">
-                {retried
-                  ? `none — no net adjustment across ${attemptCount} attempts`
+                {fractionApplied && cost.refundFraction === 0
+                  ? 'none — policy refunds no unused time'
                   : 'none — ran to its limit'}
               </span>
             )
@@ -288,12 +301,127 @@ function ChargeSection({
             {formatPercent(cost.refundFraction)} of the unused runtime
           </p>
         ) : null}
-        {cost.trueUp && retried ? (
-          <p className="text-xs text-muted-foreground">net across {attemptCount} attempts</p>
-        ) : null}
       </div>
       <BuildupRow label="Final cost" value={formatUcu(cost.actualUcu)} divide strong />
     </div>
+  )
+}
+
+/**
+ * A retried job's cost, one row per attempt: each was charged on its own
+ * placement and settled on its own end. The last row is their sum, which is
+ * the job's final cost once it is terminal and provisional before that.
+ */
+function AttemptsBreakdown({
+  cost,
+  terminal,
+  attempts,
+}: {
+  cost: CostReport
+  terminal: boolean
+  attempts: AttemptView[]
+}) {
+  const total = terminal ? cost.actualUcu : totalAttemptCost(attempts)
+  const kinds = new Set(attempts.flatMap((a) => (a.trueUp ? [a.trueUp.kind] : [])))
+  const adjustmentLabel = kinds.size > 1 ? 'Adjustment' : ([...kinds][0] ?? 'Refund')
+
+  return (
+    <div className="space-y-2 overflow-x-auto">
+      <table className="w-full text-sm tabular-nums">
+        <thead>
+          <tr className="text-xs text-muted-foreground [&>th]:pb-1.5 [&>th]:font-medium">
+            <th className="text-left">Attempt</th>
+            <th className="pl-2 text-right">Charged</th>
+            <th className="pl-2 text-right">{adjustmentLabel}</th>
+            <th className="pl-2 text-right">Cost</th>
+          </tr>
+        </thead>
+        <tbody>
+          {attempts.map((attempt) => {
+            const own = attemptCost(attempt)
+            return (
+              <tr key={attempt.id} className="[&>td]:whitespace-nowrap [&>td]:py-1">
+                <td className="font-mono text-xs">{shortId(attempt.id)}</td>
+                <td className="pl-2 text-right">{formatUcu(attempt.chargedUcu)}</td>
+                <td className="pl-2 text-right">
+                  {own.kind === 'settled' ? (
+                    <SignedAdjustment ucu={own.ucu - attempt.chargedUcu} />
+                  ) : (
+                    <span className="text-muted-foreground">
+                      {own.kind === 'live' ? 'pending' : 'unknown'}
+                    </span>
+                  )}
+                </td>
+                <td
+                  className={
+                    'pl-2 text-right' + (own.kind === 'settled' ? '' : ' text-muted-foreground')
+                  }
+                >
+                  {own.kind === 'unknown' ? '—' : formatUcu(own.ucu)}
+                </td>
+              </tr>
+            )
+          })}
+        </tbody>
+        <tfoot>
+          <tr className="border-t [&>*]:whitespace-nowrap [&>*]:pt-1.5">
+            <th className="text-left font-normal">{terminal ? 'Final cost' : 'Cost so far'}</th>
+            <td className="pl-2 text-right">{formatUcu(cost.chargedUcu)}</td>
+            <td className="pl-2 text-right">
+              {total == null ? (
+                <span className="text-muted-foreground">unknown</span>
+              ) : (
+                <SignedAdjustment ucu={total - cost.chargedUcu} />
+              )}
+            </td>
+            <td className="pl-2 text-right font-medium text-foreground">
+              {total == null ? <span className="text-muted-foreground">—</span> : formatUcu(total)}
+            </td>
+          </tr>
+        </tfoot>
+      </table>
+      <BreakdownNote cost={cost} terminal={terminal} attempts={attempts} total={total} />
+    </div>
+  )
+}
+
+/** What the breakdown's total leaves out, when it is not simply final. */
+function BreakdownNote({
+  cost,
+  terminal,
+  attempts,
+  total,
+}: {
+  cost: CostReport
+  terminal: boolean
+  attempts: AttemptView[]
+  total: number | null
+}) {
+  let note: string | null = null
+  if (total == null) {
+    note = `Settlement was not recorded for every attempt, so the ${
+      terminal ? 'final cost' : 'cost so far'
+    } cannot be shown.`
+  } else if (!terminal) {
+    note = attempts.some((a) => attemptCost(a).kind === 'live')
+      ? 'The current attempt counts at its full charge. Any refund for unused time is settled when it ends.'
+      : `The next attempt will be charged ${formatUcu(cost.estimatedUcu)} when it is placed on a node.`
+  }
+  return note ? <p className="text-xs text-muted-foreground">{note}</p> : null
+}
+
+/** A settled adjustment as a signed amount: "−3.2 CU" refunded, "+0.1 CU" surcharged. */
+function SignedAdjustment({ ucu }: { ucu: number }) {
+  if (ucu === 0) return <span className="text-muted-foreground">none</span>
+  return (
+    <span
+      className={
+        ucu < 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+      }
+    >
+      {ucu < 0 ? '−' : '+'}
+      {formatUcu(Math.abs(ucu))}
+    </span>
   )
 }
 

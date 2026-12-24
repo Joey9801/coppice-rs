@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import type { AttemptView, CostReport, Resources } from '@/api/types'
 import { JobCostCard } from './job-cost-card'
@@ -18,6 +18,8 @@ function attempt(n: number, overrides: Partial<AttemptView> = {}): AttemptView {
     endedAt: new Date('2026-01-01T00:15:00Z'),
     rateUcuPerSecond: 1_000_000 / 3600,
     chargedUcu: 1_000_000,
+    settledUcu: null,
+    trueUp: null,
     preemptible: false,
     preemption: null,
     ...overrides,
@@ -44,6 +46,25 @@ function cost(overrides: Partial<CostReport> = {}): CostReport {
     ...overrides,
   }
 }
+
+/** The text of every cell in the per-attempt breakdown, row by row. */
+function breakdown(): string[][] {
+  return within(screen.getByRole('table'))
+    .getAllByRole('row')
+    .map((row) => [...row.children].map((cell) => cell.textContent ?? ''))
+}
+
+const refunded = (n: number, refundUcu: number) =>
+  attempt(n, {
+    settledUcu: 1_000_000 - refundUcu,
+    trueUp: { kind: 'Refund', amountUcu: refundUcu },
+  })
+const surcharged = (n: number, surchargeUcu: number) =>
+  attempt(n, {
+    settledUcu: 1_000_000 + surchargeUcu,
+    trueUp: { kind: 'Surcharge', amountUcu: surchargeUcu },
+  })
+const running = (n: number) => attempt(n, { state: 'Running', outcome: null, endedAt: null })
 
 describe('JobCostCard', () => {
   it('shows the refund and settled cost of a finished job', () => {
@@ -77,44 +98,6 @@ describe('JobCostCard', () => {
     expect(screen.getByText('Final cost')).toBeInTheDocument()
   })
 
-  it('labels a net surcharge as a surcharge', () => {
-    render(
-      <JobCostCard
-        cost={cost({
-          chargedUcu: 2_000_000,
-          actualUcu: 2_100_000,
-          trueUp: { kind: 'Surcharge', amountUcu: 100_000 },
-        })}
-        requests={requests}
-        terminal
-        attempts={[attempt(1), attempt(2)]}
-      />,
-    )
-    expect(screen.getByText('Surcharge')).toBeInTheDocument()
-    expect(screen.getByText('Surcharge 0.100 CU')).toBeInTheDocument()
-    expect(screen.queryByText('Refund')).not.toBeInTheDocument()
-    expect(screen.getByText('net across 2 attempts')).toBeInTheDocument()
-    expect(screen.getByText('2.1 CU')).toBeInTheDocument()
-  })
-
-  it("does not explain a netted refund with the last attempt's fraction", () => {
-    render(
-      <JobCostCard
-        cost={cost({
-          chargedUcu: 2_000_000,
-          actualUcu: 1_400_000,
-          trueUp: { kind: 'Refund', amountUcu: 600_000 },
-        })}
-        requests={requests}
-        terminal
-        attempts={[attempt(1), attempt(2)]}
-      />,
-    )
-    expect(screen.getByText('Refund 0.600 CU')).toBeInTheDocument()
-    expect(screen.queryByText(/of the unused runtime/)).not.toBeInTheDocument()
-    expect(screen.getByText('net across 2 attempts')).toBeInTheDocument()
-  })
-
   it('does not explain a platform-fault refund with the retained fraction', () => {
     // The node was lost: the server refunds the unused charge in full, so
     // the configured 75% would misdescribe the amount shown.
@@ -142,19 +125,6 @@ describe('JobCostCard', () => {
       />,
     )
     expect(screen.queryByText(/of the unused runtime/)).not.toBeInTheDocument()
-  })
-
-  it('does not claim a retried job with no net true-up ran to its limit', () => {
-    render(
-      <JobCostCard
-        cost={cost({ chargedUcu: 2_000_000, actualUcu: 2_000_000 })}
-        requests={requests}
-        terminal
-        attempts={[attempt(1), attempt(2)]}
-      />,
-    )
-    expect(screen.getByText('none — no net adjustment across 2 attempts')).toBeInTheDocument()
-    expect(screen.queryByText(/ran to its limit/)).not.toBeInTheDocument()
   })
 
   it('reports the settlement as unknown when the server could not settle it', () => {
@@ -216,5 +186,138 @@ describe('JobCostCard', () => {
   it('omits the preemptible line when the job is not effectively preemptible', () => {
     render(<JobCostCard cost={cost()} requests={requests} terminal={false} attempts={[]} />)
     expect(screen.queryByText('Preemptible')).not.toBeInTheDocument()
+  })
+})
+
+describe('JobCostCard with several attempts', () => {
+  it('breaks a finished job down per attempt, summing to its final cost', () => {
+    render(
+      <JobCostCard
+        cost={cost({
+          chargedUcu: 2_000_000,
+          actualUcu: 1_100_000,
+          trueUp: { kind: 'Refund', amountUcu: 900_000 },
+        })}
+        requests={requests}
+        terminal
+        attempts={[refunded(1, 600_000), refunded(2, 300_000)]}
+      />,
+    )
+    const [head, first, second, total] = breakdown()
+    expect(head).toEqual(['Attempt', 'Charged', 'Refund', 'Cost'])
+    expect(first!.slice(1)).toEqual(['1.0 CU', '−0.600 CU', '0.400 CU'])
+    expect(second!.slice(1)).toEqual(['1.0 CU', '−0.300 CU', '0.700 CU'])
+    expect(total).toEqual(['Final cost', '2.0 CU', '−0.900 CU', '1.1 CU'])
+    // A sum over placements is not "charged at placement", and no one
+    // attempt's refund fraction explains it.
+    expect(screen.queryByText('Charged at placement')).not.toBeInTheDocument()
+    expect(screen.queryByText(/of the unused runtime/)).not.toBeInTheDocument()
+  })
+
+  it('signs refunds and surcharges when attempts went both ways', () => {
+    render(
+      <JobCostCard
+        cost={cost({ chargedUcu: 3_000_000, actualUcu: 3_000_000 })}
+        requests={requests}
+        terminal
+        attempts={[
+          surcharged(1, 100_000),
+          refunded(2, 100_000),
+          attempt(3, { settledUcu: 1_000_000 }),
+        ]}
+      />,
+    )
+    const [head, first, second, third, total] = breakdown()
+    expect(head![2]).toBe('Adjustment')
+    expect(first![2]).toBe('+0.100 CU')
+    expect(second![2]).toBe('−0.100 CU')
+    expect(third![2]).toBe('none')
+    expect(total).toEqual(['Final cost', '3.0 CU', 'none', '3.0 CU'])
+  })
+
+  it('totals a live job as a cost so far', () => {
+    render(
+      <JobCostCard
+        cost={cost({ chargedUcu: 2_000_000 })}
+        requests={requests}
+        terminal={false}
+        attempts={[refunded(1, 900_000), running(2)]}
+      />,
+    )
+    const [, , live, total] = breakdown()
+    expect(live!.slice(1)).toEqual(['1.0 CU', 'pending', '1.0 CU'])
+    expect(total).toEqual(['Cost so far', '2.0 CU', '−0.900 CU', '1.1 CU'])
+    expect(screen.getByText(/The current attempt counts at its full charge/)).toBeInTheDocument()
+    expect(screen.queryByText('Final cost')).not.toBeInTheDocument()
+  })
+
+  it('says what the next placement costs while a job waits to be retried', () => {
+    render(
+      <JobCostCard
+        cost={cost({ chargedUcu: 2_000_000 })}
+        requests={requests}
+        terminal={false}
+        attempts={[refunded(1, 900_000), refunded(2, 900_000)]}
+      />,
+    )
+    expect(breakdown().at(-1)).toEqual(['Cost so far', '2.0 CU', '−1.8 CU', '0.200 CU'])
+    expect(screen.getByText(/The next attempt will be charged 1.0 CU/)).toBeInTheDocument()
+  })
+
+  it.each([true, false])(
+    'does not total an attempt whose settlement was not retained (terminal: %s)',
+    (terminal) => {
+      render(
+        <JobCostCard
+          cost={cost({ chargedUcu: 2_000_000 })}
+          requests={requests}
+          terminal={terminal}
+          attempts={[attempt(1), terminal ? refunded(2, 600_000) : running(2)]}
+        />,
+      )
+      const rows = breakdown()
+      expect(rows[1]!.slice(1)).toEqual(['1.0 CU', 'unknown', '—'])
+      expect(rows.at(-1)!.slice(1)).toEqual(['2.0 CU', 'unknown', '—'])
+      expect(screen.getByText(/Settlement was not recorded for every attempt/)).toBeInTheDocument()
+    },
+  )
+
+  it('describes an unbounded job by its running sum of intervals, not a placement charge', () => {
+    const unbounded = {
+      chargeWindowSeconds: 1800,
+      chargeWindowIsDefault: true,
+      estimatedUcu: 500_000,
+      chargedUcu: 2_000_000,
+    }
+    const live = attempt(1, { state: 'Running', outcome: null, endedAt: null })
+    const { rerender } = render(
+      <JobCostCard cost={cost(unbounded)} requests={requests} terminal={false} attempts={[live]} />,
+    )
+    expect(screen.getByText('Charged so far').parentElement).toHaveTextContent('2.0 CU')
+    expect(screen.getByText('1.0 CU/hour, charged 30m at a time as it runs')).toBeInTheDocument()
+    expect(screen.queryByText('Charged at placement')).not.toBeInTheDocument()
+
+    rerender(
+      <JobCostCard
+        cost={cost({ ...unbounded, actualUcu: 1_800_000 })}
+        requests={requests}
+        terminal
+        attempts={[attempt(1)]}
+      />,
+    )
+    expect(screen.getByText('Charged').parentElement).toHaveTextContent('2.0 CU')
+  })
+
+  it('does not claim a job ran to its limit when policy refunds nothing', () => {
+    render(
+      <JobCostCard
+        cost={cost({ refundFraction: 0, actualUcu: 1_000_000 })}
+        requests={requests}
+        terminal
+        attempts={[attempt(1, { settledUcu: 1_000_000 })]}
+      />,
+    )
+    expect(screen.getByText('none — policy refunds no unused time')).toBeInTheDocument()
+    expect(screen.queryByText(/ran to its limit/)).not.toBeInTheDocument()
   })
 })

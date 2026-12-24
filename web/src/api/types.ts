@@ -278,6 +278,12 @@ export interface AllocationView {
   seq: number
 }
 
+/** The adjustment a charge settled with when its attempt ended (ADR 0019/0029). */
+export interface TrueUp {
+  kind: 'Refund' | 'Surcharge'
+  amountUcu: number
+}
+
 export interface AttemptView {
   id: AttemptId
   job: JobId
@@ -290,8 +296,16 @@ export interface AttemptView {
   endedAt: Date | null
   /** µCU per second while running (from cost weights × requested resources). */
   rateUcuPerSecond: number
-  /** Upfront charge for this attempt (trued-up at finalization). */
+  /** Gross charge for this attempt (placement plus renewals), before the true-up. */
   chargedUcu: number
+  /**
+   * What the charge settled to: `chargedUcu` less the refund, or plus the
+   * surcharge. Null until the attempt ends, and null on an ended attempt whose
+   * settlement was not retained: unknown, not the gross charge.
+   */
+  settledUcu: number | null
+  /** The adjustment from `chargedUcu` to `settledUcu`; null when unsettled or zero. */
+  trueUp: TrueUp | null
   /**
    * Effective preemptibility recorded at placement (ADR 0044 §1): the job
    * opted in and no quota entity on its path switched preemption off. When
@@ -380,10 +394,12 @@ export interface JobSummary {
   /** Min funded/requested fraction across dims; only while accruing. */
   fundingFraction: number | null
   /**
-   * Gross µCU charged across attempts (upfront placement charges), never
-   * the trued-up net — that is `JobDetail.cost.actualUcu`.
+   * What the job's charges come to now: ended attempts at their settled cost,
+   * a live one at its charge so far. Provisional until the job is terminal,
+   * when it equals `JobDetail.cost.actualUcu`. Null when an ended attempt's
+   * settlement was not retained: unknown, not the gross charge.
    */
-  costUcu: number
+  costUcu: number | null
   /** Outcome of the last attempt, when terminal. */
   outcome: AttemptOutcome | null
   /** User-owned annotations (ADR 0042); `{}` when the job carries none. */
@@ -509,7 +525,7 @@ export interface CostReport {
    * a settled job whose adjustments net to nothing (ran to its limit, never
    * placed, or retries that cancelled exactly).
    */
-  trueUp: { kind: 'Refund' | 'Surcharge'; amountUcu: number } | null
+  trueUp: TrueUp | null
 }
 
 export interface JobDetail {

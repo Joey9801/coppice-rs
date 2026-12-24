@@ -1,10 +1,11 @@
 import { Fragment } from 'react'
 import type { AttemptId, AttemptView } from '@/api/types'
-import { formatUcu, shortId } from '@/lib/format'
+import { shortId } from '@/lib/format'
 import { IdLink, outcomePill, StatePill, TimeAgo } from '@/components'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { AttemptCostCell } from './attempt-cost-cell'
 import { AttemptPreemptionDetail } from './attempt-preemption'
 import { AttemptRuntimeCell } from './attempt-runtime-cell'
 import {
@@ -62,7 +63,7 @@ export function JobAttemptsCard({
                   {/* First to go when narrow: runtime and end already imply it. */}
                   <TableHead className="hidden xl:table-cell">Started</TableHead>
                   <TableHead>Ended</TableHead>
-                  <TableHead className="text-right">Charged</TableHead>
+                  <TableHead className="text-right">Cost</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -115,8 +116,8 @@ export function JobAttemptsCard({
                         <TableCell className="whitespace-nowrap text-muted-foreground">
                           {attempt.endedAt != null ? <TimeAgo t={attempt.endedAt} /> : '—'}
                         </TableCell>
-                        <TableCell className="text-right tabular-nums">
-                          {formatUcu(attempt.chargedUcu)}
+                        <TableCell className="whitespace-nowrap text-right tabular-nums">
+                          <AttemptCostCell attempt={attempt} />
                         </TableCell>
                       </TableRow>
                       {preemption ? (

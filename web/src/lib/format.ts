@@ -58,12 +58,16 @@ export function formatNodeCapacity(r: Resources): string {
   return `${formatCpu(r.cpuMillis)} · ${formatBytes(r.memoryBytes)} · ${formatBytes(r.diskBytes)}`
 }
 
-/** µCU → CU with sensible precision: "12.4 CU", "0.003 CU". */
+/**
+ * µCU → CU with sensible precision: "12.4 CU", "0.003 CU". A non-zero amount
+ * too small for that reads "<0.001 CU", never as zero.
+ */
 export function formatUcu(ucu: number): string {
   const cu = ucu / MICRO_PER_COST_UNIT
   if (cu === 0) return '0 CU'
   if (cu >= 100) return `${cu.toFixed(0)} CU`
   if (cu >= 1) return `${cu.toFixed(1)} CU`
+  if (cu < 0.001) return '<0.001 CU'
   return `${cu.toFixed(3)} CU`
 }
 

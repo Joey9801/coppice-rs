@@ -17,6 +17,7 @@ import {
   SparkLine,
   StatePill,
   StatTile,
+  JobCost,
   TimeAgo,
 } from '@/components'
 import { Badge } from '@/components/ui/badge'
@@ -377,8 +378,8 @@ function JobsCard({ entityId }: { entityId: string }) {
                     <TableCell className="whitespace-nowrap text-muted-foreground">
                       <TimeAgo t={job.submittedAt} />
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      {formatUcu(job.costUcu)}
+                    <TableCell className="whitespace-nowrap text-right tabular-nums">
+                      <JobCost job={job} />
                     </TableCell>
                   </TableRow>
                 ))}

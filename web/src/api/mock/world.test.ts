@@ -182,8 +182,27 @@ function assertInvariants(world: MockWorld, nowUs: number): void {
         expect(projectedStart.getTime()).toBeGreaterThanOrEqual(nowUs / 1000)
     }
 
-    // Non-terminal cost: no actual/trueUp yet.
-    if (!terminal) {
+    // An attempt settles exactly when it ends, at its charge less the refund.
+    for (const a of detail.attempts) {
+      if (a.state !== 'Terminal') {
+        expect(a.settledUcu).toBeNull()
+        expect(a.trueUp).toBeNull()
+        continue
+      }
+      expect(a.chargedUcu).toBeGreaterThan(0)
+      expect(a.settledUcu).toBe(a.chargedUcu - (a.trueUp?.amountUcu ?? 0))
+      expect(a.settledUcu).toBeGreaterThanOrEqual(0)
+    }
+    const sum = (f: (a: (typeof detail.attempts)[number]) => number) =>
+      detail.attempts.reduce((s, a) => s + f(a), 0)
+    expect(detail.cost.chargedUcu).toBe(sum((a) => a.chargedUcu))
+    // The list row, the attempts, and the cost report tell one story.
+    expect(summary.costUcu).toBe(sum((a) => a.settledUcu ?? a.chargedUcu))
+    if (terminal) {
+      expect(detail.cost.actualUcu).toBe(summary.costUcu)
+      expect(detail.cost.chargedUcu - (detail.cost.trueUp?.amountUcu ?? 0)).toBe(summary.costUcu)
+    } else {
+      // Non-terminal cost: no actual/trueUp yet.
       expect(detail.cost.actualUcu).toBeNull()
       expect(detail.cost.trueUp).toBeNull()
     }
@@ -324,7 +343,11 @@ describe('MockWorld construction', () => {
     expect(preempted.length).toBeGreaterThanOrEqual(1)
     for (const a of preempted) {
       expect(a.state).toBe('Terminal')
-      expect(a.chargedUcu).toBe(0)
+      // Charged like any other attempt; the platform's fault, so everything
+      // it did not use comes back.
+      expect(a.chargedUcu).toBeGreaterThan(0)
+      expect(a.trueUp?.kind).toBe('Refund')
+      expect(a.settledUcu).toBeLessThan(a.chargedUcu)
     }
     expect(preempted.some((a) => (a.preemption?.noticeShortfallSeconds ?? 0) > 0)).toBe(true)
 
@@ -1245,5 +1268,16 @@ describe('mock queue scoring (ADR 0047)', () => {
     }
     expect(view.penaltyProduct(leaf)).toBe(1e6)
     expect(view.score(job(0, 0))).toBe(1 / 1e6)
+  })
+})
+
+describe('MockWorld interval charging', () => {
+  it('charges a live unbounded attempt for every interval it has begun', () => {
+    const world = new MockWorld(NOW_US)
+    const jobs = world.listJobs({ limit: 1000 }).jobs.map((j) => world.buildJobDetail(j.id))
+    const renewed = jobs.filter(
+      (j) => j.cost.chargeWindowIsDefault && j.cost.chargedUcu > j.cost.estimatedUcu,
+    )
+    expect(renewed.some((j) => j.state.kind === 'Attempting')).toBe(true)
   })
 })

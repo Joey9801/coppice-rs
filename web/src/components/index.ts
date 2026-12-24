@@ -20,6 +20,7 @@ export {
   type EntityLabelProps,
   type EntitySegmentProps,
 } from './entity-label'
+export { JobCost } from './job-cost'
 export { CopyButton, type CopyButtonProps } from './copy-button'
 export { TimeAgo, type TimeAgoProps } from './time-ago'
 export {
