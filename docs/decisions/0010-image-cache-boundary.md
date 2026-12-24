@@ -37,3 +37,20 @@ must then define exactly which cache facts become replicated.
   latency, not correctness.
 - Prefetch/warming/eviction-scoring remain open future work behind an
   already-defined boundary.
+
+### Amendment (2026-12-24, issue #213): an agent evicts only what it pulled
+
+"Agents own eviction, absolutely" settles agent against coordinator. It was
+implemented as if the agent also owned every image in the engine, so
+`coppice dev` deleted a developer's own images once their disk filled up.
+
+- **Decision.** An agent evicts only images that its own pulls brought into
+  the engine. It never removes any other image, whatever the disk pressure.
+  Such images still appear in the reported inventory, because a job can start
+  from them without a pull.
+- **When in doubt, it is not ours.** If the local record of what was pulled is
+  lost, the agent claims nothing. The cost is disk space. The opposite
+  mistake deletes data that may not be recoverable.
+- **Consequence.** A node can no longer always save itself. If images from
+  elsewhere fill the disk, the node stays under pressure and, at `Critical`,
+  refuses new starts until an operator frees space.

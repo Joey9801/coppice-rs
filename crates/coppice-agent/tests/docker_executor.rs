@@ -495,6 +495,51 @@ mod harness {
         let _ = docker.remove_image(reference, Some(options), None).await;
     }
 
+    /// Create an image no registry has, tagged `reference`, the way a user's own
+    /// `docker build` would: commit a never-started busybox container.
+    pub async fn build_local_image(docker: &Docker, reference: &str) -> anyhow::Result<()> {
+        image_size(docker, BUSYBOX).await?; // pulls it if absent
+        let container = docker
+            .create_container(
+                None::<bollard::query_parameters::CreateContainerOptions>,
+                bollard::models::ContainerCreateBody {
+                    image: Some(BUSYBOX.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| anyhow!("create: {e}"))?
+            .id;
+        let (repo, tag) = reference
+            .rsplit_once(':')
+            .ok_or_else(|| anyhow!("{reference} has no tag"))?;
+        let committed = docker
+            .commit_container(
+                bollard::query_parameters::CommitContainerOptionsBuilder::new()
+                    .container(&container)
+                    .repo(repo)
+                    .tag(tag)
+                    .build(),
+                bollard::models::ContainerConfig {
+                    // Makes the image id unique, so it shares no tag with another.
+                    labels: Some(HashMap::from([(
+                        "coppice.test-image".to_string(),
+                        reference.to_string(),
+                    )])),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let _ = docker
+            .remove_container(
+                &container,
+                None::<bollard::query_parameters::RemoveContainerOptions>,
+            )
+            .await;
+        committed.map_err(|e| anyhow!("commit: {e}"))?;
+        Ok(())
+    }
+
     /// Best-effort teardown: stop (tiny grace) then reap each allocation,
     /// ignoring every error. Called at the end of every test — including via the
     /// `let r = async {…}.await; cleanup(…).await; r.unwrap();` structure — so a
@@ -2157,6 +2202,9 @@ async fn evict_hint_respects_pins() {
         return;
     };
     const IMAGE: &str = harness::BUSYBOX_UCLIBC;
+    // Only an image the executor pulled itself is evictable (issue #213), so
+    // make sure its start has to pull.
+    harness::remove_image_best_effort(&docker, IMAGE).await;
     let (exec, _tx) = harness::executor(docker.clone()).await;
     let sp = harness::spec(IMAGE, &["sleep", "300"], Resources::ZERO);
     let alloc = sp.allocation;
@@ -2273,21 +2321,23 @@ async fn evict_hint_respects_pins() {
 
 /// An unpinned image idle past the TTL is evicted by a janitor sweep (§7). The
 /// sweep is driven through the `cache_sweep_at` seam with an injected +31m
-/// `now` rather than a tiny live TTL: a sub-second live janitor TTL would evict
-/// other tests' shared images every 60s mid-suite, whereas one injected sweep is
-/// a single, controlled reclamation. A dedicated image (`hello-world:latest`)
+/// `now` rather than a tiny live TTL: the live janitor
+/// only ticks every 60s, whereas one injected sweep is a single, controlled
+/// reclamation. A dedicated image (`hello-world:latest`)
 /// is the assertion target.
 ///
-/// (Note: a `cache_sweep_at(+31m)` still evicts *every* idle unpinned image this
-/// executor's reconcile adopted — that is the cache manager doing its job, §7 —
-/// but images with a live container elsewhere are protected by the daemon's
-/// in-use `409`, and anything evicted is merely re-pulled on next use.)
+/// The sweep must evict that image and nothing else: the suite's other tests run
+/// concurrently on the same daemon, and an image removed between another
+/// executor's resolve and its create fails that start (issue #185).
 #[tokio::test]
 async fn ttl_eviction_removes_image() {
     let Some(docker) = harness::docker().await else {
         return;
     };
     const IMAGE: &str = harness::HELLO_WORLD;
+    // Only an image the executor pulled itself is evictable (issue #213), so
+    // make sure its start has to pull.
+    harness::remove_image_best_effort(&docker, IMAGE).await;
     let (exec, _tx) = harness::executor(docker.clone()).await;
     let sp = harness::spec(IMAGE, &["/hello"], Resources::ZERO);
     let alloc = sp.allocation;
@@ -2305,7 +2355,10 @@ async fn ttl_eviction_removes_image() {
         let evicted = exec
             .cache_sweep_at(Timestamp::now() + CoreDuration::from_mins(31))
             .await;
-        ensure!(evicted >= 1, "the sweep evicted nothing");
+        ensure!(
+            evicted == 1,
+            "the sweep must evict exactly the one image this executor pulled, evicted {evicted}"
+        );
         ensure!(
             docker
                 .inspect_image(
@@ -2326,6 +2379,70 @@ async fn ttl_eviction_removes_image() {
     .await;
 
     harness::cleanup(&exec, &[alloc]).await;
+    r.unwrap();
+}
+
+/// An image the executor did not pull is never evicted (issue #213): not past its
+/// TTL, not at `Critical` pressure, not on a hint, and not after a job has used
+/// it. It is still reported in the inventory, since a job can start from it.
+#[tokio::test]
+async fn images_the_agent_did_not_pull_are_never_evicted() {
+    let Some(docker) = harness::docker().await else {
+        return;
+    };
+    let sp = harness::spec("", &["true"], Resources::ZERO);
+    let alloc = sp.allocation;
+    let image = format!("localhost/coppice-test-local:{alloc}");
+    let sp = StartSpec {
+        image: image.clone(),
+        ..sp
+    };
+    harness::build_local_image(&docker, &image).await.unwrap();
+    let (exec, tx) = harness::executor(docker.clone()).await;
+
+    let r: anyhow::Result<()> = async {
+        exec.start(sp).await?;
+        harness::wait_observed_exit(&exec, alloc, 30).await?;
+        let digest = harness::image_digest_label(&docker, alloc).await?;
+        exec.reap(alloc).await?; // unpinned from here on
+
+        for pressure in [DiskPressure::Ok, DiskPressure::High, DiskPressure::Critical] {
+            tx.send_replace(pressure);
+            let evicted = exec
+                .cache_sweep_at(Timestamp::now() + CoreDuration::from_mins(31))
+                .await;
+            ensure!(evicted == 0, "{pressure:?}: evicted {evicted} images");
+        }
+        exec.evict_image(digest.clone());
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(15);
+        while exec.cache_hints_inflight() > 0 {
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "the evict hint did not resolve within 15s"
+            );
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+        }
+
+        docker
+            .inspect_image(
+                &image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .map_err(|e| anyhow!("the local image must survive: {e}"))?;
+        ensure!(
+            exec.cache_inventory()
+                .images
+                .iter()
+                .any(|image| image.digest == digest),
+            "the local image must still be reported in the inventory"
+        );
+        Ok(())
+    }
+    .await;
+
+    harness::cleanup(&exec, &[alloc]).await;
+    harness::remove_image_best_effort(&docker, &image).await;
     r.unwrap();
 }
 

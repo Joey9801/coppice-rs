@@ -626,16 +626,25 @@ redesign.
 - **Eviction (v1): TTL since last use.** `last_used_at` = the end time of
   the last attempt that used the image (or pull time if never used). A
   janitor tick evicts unpinned images idle past `image_cache.ttl`
-  (default 30m). The bookkeeping lives in a small local state file under
-  `data_dir/image-cache.json` — lossy-OK: if missing or stale it is
-  rebuilt conservatively from `docker image ls` with `last_used_at = now`
-  (worst case: images live one extra TTL).
+  (default 30m).
+- **Ownership.** Only images the agent pulled itself are evicted, at any
+  pressure level (ADR 0010 amendment). An image that was in the engine
+  before the agent's pull, or that arrived any other way, is tracked for
+  the inventory and never removed, even after a job has used it. The
+  claim follows the image id and ends when the image is gone.
+- **State file.** `last_used_at` and ownership live in
+  `data_dir/image-cache.json`. It is lossy-OK: if it is missing or
+  unreadable, the images are listed again from `docker image ls`, but
+  none is owned. Images pulled earlier then stay until an operator
+  removes them. This is also what happens after each `coppice dev` run
+  without `--data-dir`.
 - **Inventory.** The manager maintains the `ImageCacheInventory`
   (digest, size, last-used) snapshot that `cache_inventory()` returns for
   heartbeats — already on the trait, currently a stub.
 - **Hints.** `PrepareCache` → an ordinary pull through the manager
   (subject to the same limits, dropped under high pressure).
-  `EvictImageHint` → evict-if-unpinned, freely ignored otherwise.
+  `EvictImageHint` → evict if unpinned and pulled by this agent, freely
+  ignored otherwise.
 
 Planned upgrades, and the seams that keep them cheap:
 
