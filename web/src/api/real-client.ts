@@ -56,10 +56,8 @@ import {
   type Session,
   type TimelineEvent,
   type TimelineEventBody,
+  type TrueUp,
 } from './types'
-
-/** `CostReport['trueUp']['kind']` has no standalone exported name. */
-type TrueUpKind = NonNullable<CostReport['trueUp']>['kind']
 
 /**
  * The real `CoppiceApi` implementation: `fetch` against `/api/v1/...` on the
@@ -408,6 +406,15 @@ function mapAttemptPreemption(p: WireAttemptPreemption): AttemptPreemption {
   }
 }
 
+interface WireTrueUp {
+  kind: 'refund' | 'surcharge'
+  amount_ucu: number
+}
+
+function mapTrueUp(t: WireTrueUp | null): TrueUp | null {
+  return t ? { kind: snakeToPascal(t.kind) as TrueUp['kind'], amountUcu: t.amount_ucu } : null
+}
+
 interface WireAttemptView {
   id: AttemptId
   job: JobId
@@ -419,6 +426,8 @@ interface WireAttemptView {
   ended_at: string | null
   rate_ucu_per_second: number
   charged_ucu: number
+  settled_ucu: number | null
+  true_up: WireTrueUp | null
   preemptible: boolean
   preemption: WireAttemptPreemption | null
 }
@@ -435,6 +444,8 @@ function mapAttemptView(a: WireAttemptView): AttemptView {
     endedAt: toDateOrNull(a.ended_at),
     rateUcuPerSecond: a.rate_ucu_per_second,
     chargedUcu: a.charged_ucu,
+    settledUcu: a.settled_ucu,
+    trueUp: mapTrueUp(a.true_up),
     preemptible: a.preemptible,
     preemption: a.preemption ? mapAttemptPreemption(a.preemption) : null,
   }
@@ -734,7 +745,7 @@ interface WireJobSummary {
   node: NodeId | null
   attempt_state: WireAttemptState | null
   funding_fraction: number | null
-  cost_ucu: number
+  cost_ucu: number | null
   outcome: WireAttemptOutcome | null
   metadata: JobMetadata
 }
@@ -936,7 +947,7 @@ interface WireCostReport {
   charged_ucu: number
   refund_fraction: number
   actual_ucu: number | null
-  true_up: { kind: 'refund' | 'surcharge'; amount_ucu: number } | null
+  true_up: WireTrueUp | null
 }
 
 function mapCostReport(c: WireCostReport): CostReport {
@@ -953,9 +964,7 @@ function mapCostReport(c: WireCostReport): CostReport {
     chargedUcu: c.charged_ucu,
     refundFraction: c.refund_fraction,
     actualUcu: c.actual_ucu,
-    trueUp: c.true_up
-      ? { kind: snakeToPascal(c.true_up.kind) as TrueUpKind, amountUcu: c.true_up.amount_ucu }
-      : null,
+    trueUp: mapTrueUp(c.true_up),
   }
 }
 

@@ -69,6 +69,7 @@ import type {
   UsagePoint,
   UsageSourceRecord,
   UtilizationSample,
+  TrueUp,
 } from '../types'
 import { derivePhase, isTerminalJobState, jobAttemptId, JOB_PHASES } from '../types'
 import { validateMetadataKey, validateMetadataMap } from '../../lib/job-metadata'
@@ -408,7 +409,9 @@ interface MAttempt {
   startedAtUs: number | null
   endedAtUs: number | null
   rateUcuPerSecond: number
+  /** Gross charge; what it settled to follows from `trueUp` once the attempt ends. */
   chargedUcu: number
+  trueUp: TrueUp | null
   /** Effective preemptibility recorded at placement (ADR 0044 §1). */
   preemptible: boolean
   /** Termination record (ADR 0044 §3); a Running attempt with one is shown as Preempting. */
@@ -450,8 +453,6 @@ interface MJob {
   retriesUsed: number
   abortRequested: { reason: string | null; requestedAtUs: number } | null
   attempts: string[]
-  actualUcu: number | null
-  trueUp: { kind: 'Refund' | 'Surcharge'; amountUcu: number } | null
   projectedStartUs: number | null
   /** Simulation clock at last state promotion (drives Submitted→Queued flow). */
   lastTransitionUs: number
@@ -1060,8 +1061,6 @@ export class MockWorld {
       retriesUsed: 0,
       abortRequested: null,
       attempts: [],
-      actualUcu: null,
-      trueUp: null,
       projectedStartUs: null,
       lastTransitionUs: submittedAtUs,
       metadata: this.makeMetadata(id),
@@ -1161,6 +1160,7 @@ export class MockWorld {
       endedAtUs: null,
       rateUcuPerSecond: rate,
       chargedUcu: 0,
+      trueUp: null,
       preemptible: this.effectivelyPreemptible(job),
       preemption: null,
       usage: [],
@@ -1357,7 +1357,6 @@ export class MockWorld {
       const node = this.rng.pick(this.hostableNodes(job, [...this.nodes.values()]))
       const attempt = this.newAttempt(job, node.id, 'Terminal')
       attempt.outcome = this.finalOutcome(state, job)
-      attempt.chargedUcu = this.jobChargeModel(job).upfrontUcu
       if (abortStory === 1) {
         // Aborted while accruing: the attempt never started, so it ends
         // without a start stamp and with a zero net charge (the real apply
@@ -1369,14 +1368,18 @@ export class MockWorld {
           reason: this.rng.pick(['user requested', 'superseded', 'cost cap', null]),
           requestedAtUs: endedAtUs - this.rng.range(SECOND_US, 30 * SECOND_US),
         }
-        job.actualUcu = 0
-        job.trueUp = { kind: 'Refund', amountUcu: attempt.chargedUcu }
       } else {
         attempt.startedAtUs = startedAtUs
         attempt.endedAtUs = endedAtUs
         this.seedUsage(attempt, job.spec.requests, startedAtUs, endedAtUs)
-        this.applyTrueUp(job, attempt, state)
+        if (state.kind === 'Aborted') {
+          job.abortRequested = {
+            reason: this.rng.pick(['user requested', 'superseded', 'cost cap', null]),
+            requestedAtUs: endedAtUs - this.rng.range(SECOND_US, 30 * SECOND_US),
+          }
+        }
       }
+      this.settleAttempt(job, attempt)
       // Released allocation: recorded for history, excluded from capacity.
       this.newAlloc(job, attempt, node.id, { ...job.spec.requests }, 'Released')
     }
@@ -1400,8 +1403,7 @@ export class MockWorld {
       attempt.endedAtUs = endedAtUs
       const kind = this.rng.weighted(PLATFORM_POOL)
       attempt.outcome = { kind, class: 'Platform' }
-      // Platform-attributable outcomes refund in full → net zero charge.
-      attempt.chargedUcu = 0
+      this.settleAttempt(job, attempt)
       // Pull/start failures never ran a container, so they record no usage.
       if (kind !== 'PullFailed' && kind !== 'StartFailed') {
         this.seedUsage(attempt, job.spec.requests, startedAtUs, endedAtUs)
@@ -1543,8 +1545,8 @@ export class MockWorld {
         startedAtUs,
         endedAtUs,
         rateUcuPerSecond: next.attempt.rateUcuPerSecond,
-        // Platform class: refunded in full.
         chargedUcu: 0,
+        trueUp: null,
         preemptible: true,
         preemption: {
           reason,
@@ -1556,6 +1558,7 @@ export class MockWorld {
         },
         usage: [],
       }
+      this.settleAttempt(job, attempt)
       this.attempts.set(attempt.id, attempt)
       // Chronological: before the current attempt.
       job.attempts.splice(job.attempts.length - 1, 0, attempt.id)
@@ -1588,46 +1591,33 @@ export class MockWorld {
     return { kind, class: cls }
   }
 
-  private applyTrueUp(job: MJob, attempt: MAttempt, state: JobState): void {
-    // The charges covered the whole paid window at the effective rate; the
-    // tail the job never used is refunded (partly for a declared bound, fully
-    // for an unbounded job or a platform-attributable outcome).
+  /**
+   * Record an ended attempt's gross charge and the true-up it settled with,
+   * by the server's rule (ADR 0019/0029). The charge covered the whole paid
+   * window at the effective rate; the tail the attempt never used is refunded,
+   * partly for a declared bound and fully for an unbounded job or a platform
+   * fault. A platform fault still pays for the time it ran. An attempt that
+   * never ran a container costs nothing, so it is refunded in full.
+   */
+  private settleAttempt(job: MJob, attempt: MAttempt): void {
     const model = this.jobChargeModel(job)
-    const ranUs = Math.max(
-      0,
-      (attempt.endedAtUs ?? this.nowUs) - (attempt.startedAtUs ?? this.nowUs),
-    )
+    const kind = attempt.outcome?.kind
+    const ran = attempt.startedAtUs !== null && kind !== 'PullFailed' && kind !== 'StartFailed'
+    const ranUs = ran
+      ? Math.max(0, (attempt.endedAtUs ?? this.nowUs) - (attempt.startedAtUs ?? this.nowUs))
+      : 0
     // An unbounded job paid for every interval it began (ADR 0046): the
     // renewals the leader charged while it ran are folded in here, so the
     // attempt's charge is the cumulative amount the real record carries.
-    let paidUs = model.chargeWindowUs
-    if (!model.bounded && attempt.startedAtUs !== null) {
-      const intervals = Math.floor(ranUs / model.chargeWindowUs) + 1
-      paidUs = intervals * model.chargeWindowUs
-      attempt.chargedUcu = Math.round(model.upfrontUcu * intervals)
-    }
-    const unusedUs = Math.max(0, paidUs - ranUs)
-    // An attempt that never started refunds in full — the real apply's
-    // actual-cost-zero path — regardless of the job's declared refund
-    // fraction (which only retains cost the job actually incurred).
-    const charged = job.attempts.reduce((s, id) => s + (this.attempts.get(id)?.chargedUcu ?? 0), 0)
-    const fraction =
-      attempt.startedAtUs === null || attempt.outcome?.class === 'Platform'
-        ? 1
-        : model.refundFraction
+    const intervals = model.bounded ? 1 : Math.floor(ranUs / model.chargeWindowUs) + 1
+    attempt.chargedUcu = Math.round(model.upfrontUcu * intervals)
+    const unusedUs = Math.max(0, intervals * model.chargeWindowUs - ranUs)
+    const fraction = !ran || attempt.outcome?.class === 'Platform' ? 1 : model.refundFraction
     const refund = Math.min(
-      charged,
+      attempt.chargedUcu,
       Math.round(model.effectiveRate * (unusedUs / SECOND_US) * fraction),
     )
-    job.actualUcu = Math.max(0, charged - refund)
-    job.trueUp = refund > 0 ? { kind: 'Refund', amountUcu: refund } : null
-    if (state.kind === 'Aborted') {
-      job.abortRequested = {
-        reason: this.rng.pick(['user requested', 'superseded', 'cost cap', null]),
-        requestedAtUs:
-          (attempt.endedAtUs ?? this.nowUs) - this.rng.range(SECOND_US, 30 * SECOND_US),
-      }
-    }
+    attempt.trueUp = refund > 0 ? { kind: 'Refund', amountUcu: refund } : null
   }
 
   private findFit(
@@ -1906,8 +1896,7 @@ export class MockWorld {
       reason: p.reason,
       ...(p.forJob !== null ? { forJob: p.forJob } : {}),
     }
-    // Platform class: the upfront charge is refunded in full.
-    attempt.chargedUcu = 0
+    this.settleAttempt(job, attempt)
     const alloc = this.allocs.get(attempt.allocation)
     if (alloc) alloc.state = 'Released'
     this.pushEvent({
@@ -1928,7 +1917,7 @@ export class MockWorld {
     attempt.endedAtUs = this.nowUs
     attempt.outcome = this.finalOutcome(state, job)
     job.terminalAtUs = this.nowUs
-    this.applyTrueUp(job, attempt, state)
+    this.settleAttempt(job, attempt)
     // Entity usage is charged pay-as-you-go per running tick (see
     // tickRunningJobs) and already tracks actual consumption, so the job's
     // upfront-model refund is not replayed onto ancestors — doing so would
@@ -2811,18 +2800,47 @@ export class MockWorld {
       node: attempt ? attempt.node : null,
       attemptState: attempt ? attempt.state : null,
       fundingFraction,
-      // Gross placement charge summed over attempts, terminal or not — the
-      // server cannot report the trued-up net (the true-up settles only
-      // against entity usage and is not retained per attempt), so the mock
-      // matches. Net/settled cost lives on JobDetail's CostReport.
-      costUcu: this.totalCharged(job),
+      costUcu: this.jobCost(job),
       outcome: this.isTerminal(job) ? this.lastOutcome(job) : null,
       metadata: { ...job.metadata },
     }
   }
 
   private totalCharged(job: MJob): number {
-    return job.attempts.reduce((s, id) => s + (this.attempts.get(id)?.chargedUcu ?? 0), 0)
+    return job.attempts.reduce((s, id) => {
+      const a = this.attempts.get(id)
+      return a ? s + this.grossCharge(a) : s
+    }, 0)
+  }
+
+  /**
+   * An attempt's gross charge. A live unbounded attempt has paid for every
+   * interval it has begun (ADR 0046), so its charge grows as it runs.
+   */
+  private grossCharge(a: MAttempt): number {
+    const job = this.jobs.get(a.job)
+    if (!job || a.state === 'Terminal' || a.startedAtUs === null) return a.chargedUcu
+    const model = this.jobChargeModel(job)
+    if (model.bounded) return a.chargedUcu
+    const ranUs = Math.max(0, this.nowUs - a.startedAtUs)
+    return Math.round(model.upfrontUcu * (Math.floor(ranUs / model.chargeWindowUs) + 1))
+  }
+
+  /** What an ended attempt's charge settled to; null while it is live. */
+  private settledUcu(a: MAttempt): number | null {
+    if (a.state !== 'Terminal') return null
+    if (!a.trueUp) return a.chargedUcu
+    return a.trueUp.kind === 'Refund'
+      ? a.chargedUcu - a.trueUp.amountUcu
+      : a.chargedUcu + a.trueUp.amountUcu
+  }
+
+  /** Ended attempts at their settled cost, a live one at its charge so far. */
+  private jobCost(job: MJob): number {
+    return job.attempts.reduce((s, id) => {
+      const a = this.attempts.get(id)
+      return a ? s + (this.settledUcu(a) ?? this.grossCharge(a)) : s
+    }, 0)
   }
 
   private lastOutcome(job: MJob): AttemptOutcome | null {
@@ -2962,7 +2980,9 @@ export class MockWorld {
       startedAt: a.startedAtUs === null ? null : at(a.startedAtUs),
       endedAt: a.endedAtUs === null ? null : at(a.endedAtUs),
       rateUcuPerSecond: a.rateUcuPerSecond,
-      chargedUcu: a.chargedUcu,
+      chargedUcu: this.grossCharge(a),
+      settledUcu: this.settledUcu(a),
+      trueUp: a.trueUp ? { ...a.trueUp } : null,
       preemptible: a.preemptible,
       preemption: a.preemption
         ? {
@@ -3058,6 +3078,11 @@ export class MockWorld {
 
   private costReport(job: MJob): CostReport {
     const m = this.jobChargeModel(job)
+    const chargedUcu = this.totalCharged(job)
+    // Settled figures exist only once the job is terminal, and net the
+    // attempts' own settlements.
+    const actualUcu = this.isTerminal(job) ? this.jobCost(job) : null
+    const net = actualUcu === null ? 0 : actualUcu - chargedUcu
     return {
       rateUcuPerSecond: m.base,
       // Unrounded per-dimension µCU/s: disk weights are sub-µCU/s per GiB, so
@@ -3070,10 +3095,11 @@ export class MockWorld {
       chargeWindowSeconds: secondsOf(m.chargeWindowUs),
       chargeWindowIsDefault: job.spec.maxRuntimeUs === null,
       estimatedUcu: m.upfrontUcu,
-      chargedUcu: this.totalCharged(job),
+      chargedUcu,
       refundFraction: m.refundFraction,
-      actualUcu: this.isTerminal(job) ? job.actualUcu : null,
-      trueUp: this.isTerminal(job) && job.trueUp ? { ...job.trueUp } : null,
+      actualUcu,
+      trueUp:
+        net === 0 ? null : { kind: net < 0 ? 'Refund' : 'Surcharge', amountUcu: Math.abs(net) },
     }
   }
 

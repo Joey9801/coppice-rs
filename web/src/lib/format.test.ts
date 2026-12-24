@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatNodeCapacity, formatUnitPrice } from './format'
+import { formatNodeCapacity, formatUcu, formatUnitPrice } from './format'
 
 const GIB = 2 ** 30
 const TIB = 2 ** 40
@@ -9,6 +9,21 @@ function ratePerSecond(count: number, perCu: number): number {
   // one unit-hour costs 1/perCu CU; total CU/hour = count / perCu.
   return ((count / perCu) * 1_000_000) / 3600
 }
+
+describe('formatUcu', () => {
+  it('scales its precision to the amount', () => {
+    expect(formatUcu(0)).toBe('0 CU')
+    expect(formatUcu(11_200)).toBe('0.011 CU')
+    expect(formatUcu(3_300_000)).toBe('3.3 CU')
+    expect(formatUcu(250_000_000)).toBe('250 CU')
+  })
+
+  it('never shows a non-zero cost as zero', () => {
+    expect(formatUcu(1)).toBe('<0.001 CU')
+    expect(formatUcu(400)).toBe('<0.001 CU')
+    expect(formatUcu(1000)).toBe('0.001 CU')
+  })
+})
 
 describe('formatUnitPrice', () => {
   it('quotes CPU as a clean core-hours reciprocal', () => {

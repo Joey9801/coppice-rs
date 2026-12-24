@@ -177,6 +177,7 @@ describe('listJobs', () => {
       attempt: 'attempt-00000000-0000-0000-0000-000000000001',
     })
     expect(result.jobs[0]!.attemptState).toBe('Running')
+    expect(result.jobs[0]!.costUcu).toBe(10)
   })
 })
 
@@ -463,6 +464,8 @@ describe('getJob attempts', () => {
       ended_at: '2026-01-01T00:05:00.000000Z',
       rate_ucu_per_second: 1,
       charged_ucu: 240,
+      settled_ucu: null,
+      true_up: null,
       preemptible: false,
       preemption: null,
       ...overrides,
@@ -490,8 +493,8 @@ describe('getJob attempts', () => {
         abort_requested: null,
         entity_chain: [],
         attempts: [
-          // A terminal attempt with both stamps.
-          attempt({}),
+          // A terminal attempt with both stamps, settled.
+          attempt({ settled_ucu: 40, true_up: { kind: 'refund', amount_ucu: 200 } }),
           // A live attempt: no end yet — the field stays null on the wire,
           // never a fabricated instant.
           attempt({
@@ -528,6 +531,11 @@ describe('getJob attempts', () => {
     expect(ended!.endedAt).toBeInstanceOf(Date)
     expect(ended!.endedAt!.toISOString()).toBe('2026-01-01T00:05:00.000Z')
     expect(live!.endedAt).toBeNull()
+    expect(ended!.chargedUcu).toBe(240)
+    expect(ended!.settledUcu).toBe(40)
+    expect(ended!.trueUp).toEqual({ kind: 'Refund', amountUcu: 200 })
+    expect(live!.settledUcu).toBeNull()
+    expect(live!.trueUp).toBeNull()
   })
 })
 
@@ -545,6 +553,8 @@ describe('platform terminations (ADR 0044 §2–§5)', () => {
     ended_at: null,
     rate_ucu_per_second: 1,
     charged_ucu: 0,
+    settled_ucu: null,
+    true_up: null,
     preemptible: true,
     preemption: null,
     ...overrides,
@@ -821,6 +831,8 @@ describe('preemption fields (ADR 0044)', () => {
             ended_at: '2026-01-01T00:05:00.000000Z',
             rate_ucu_per_second: 1,
             charged_ucu: 240,
+            settled_ucu: 240,
+            true_up: null,
             preemptible: true,
             preemption: null,
           },

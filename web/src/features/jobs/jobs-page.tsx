@@ -3,7 +3,7 @@ import { getRouteApi } from '@tanstack/react-router'
 import { ListTodo, Search, X } from 'lucide-react'
 import { derivePhase, JOB_PHASES, type JobPhase, type JobSummary } from '@/api/types'
 import { useJobs, useQuotaEntities } from '@/api/queries'
-import { formatPercent, formatUcu, shortId } from '@/lib/format'
+import { formatPercent, shortId } from '@/lib/format'
 import { isQuotaEntityId } from '@/lib/quota-entity'
 import {
   EmptyState,
@@ -12,6 +12,7 @@ import {
   outcomePill,
   PageHeader,
   StatePill,
+  JobCost,
   TimeAgo,
 } from '@/components'
 import { Badge } from '@/components/ui/badge'
@@ -354,7 +355,9 @@ function JobsTable({ jobs }: { jobs: JobSummary[] }) {
               <TableCell onClick={(e) => e.stopPropagation()} className="whitespace-nowrap">
                 <WhereCell job={job} phase={phase} />
               </TableCell>
-              <TableCell className="text-right tabular-nums">{formatUcu(job.costUcu)}</TableCell>
+              <TableCell className="whitespace-nowrap text-right tabular-nums">
+                <JobCost job={job} />
+              </TableCell>
               <TableCell>
                 {job.outcome ? (
                   outcomePill(job.outcome)
