@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { MetadataValue } from './metadata-value'
-import { isExternalUrl, isTypedCoppiceId } from './metadata-shape'
+import { displayUrl, segmentText } from './metadata-shape'
 
 // IdLink renders a TanStack Router `Link`, which needs a router context we
 // don't set up in unit tests; render it as a plain anchor instead.
@@ -23,50 +23,100 @@ vi.mock('@tanstack/react-router', () => ({
   ),
 }))
 
-describe('isExternalUrl', () => {
-  it('accepts http and https URLs', () => {
-    expect(isExternalUrl('https://example.com/path')).toBe(true)
-    expect(isExternalUrl('http://example.com')).toBe(true)
+const JOB = 'job-3f9c2e10-1a2b-4c3d-8e5f-6a7b8c9d0e1f'
+
+/** The linkified segments only, as `[kind, text]` pairs. */
+const links = (text: string) =>
+  segmentText(text).flatMap((s) => (s.kind === 'text' ? [] : [[s.kind, s.text]]))
+
+describe('segmentText', () => {
+  it('marks a whole-value http(s) URL', () => {
+    expect(segmentText('https://example.com/path')).toEqual([
+      { kind: 'url', text: 'https://example.com/path' },
+    ])
+    expect(links('http://example.com')).toEqual([['url', 'http://example.com']])
   })
 
-  it('rejects other schemes and unparsable strings', () => {
-    expect(isExternalUrl('javascript:alert(1)')).toBe(false)
-    expect(isExternalUrl('file:///etc/passwd')).toBe(false)
-    expect(isExternalUrl('mailto:a@b.com')).toBe(false)
-    expect(isExternalUrl('not a url')).toBe(false)
-  })
-})
-
-describe('isTypedCoppiceId', () => {
-  const uuid = '3f9c2e10-1a2b-4c3d-8e5f-6a7b8c9d0e1f'
-
-  it('matches every routable prefix', () => {
-    for (const prefix of [
-      'job',
-      'node',
-      'quota',
-      'alloc',
-      'attempt',
-      'group',
-      'cluster',
-      'machine',
-      'token',
+  it('never links any other scheme', () => {
+    for (const text of [
+      'javascript:alert(1)',
+      'JaVaScRiPt:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'file:///etc/passwd',
+      'mailto:a@b.com',
+      'xhttp://example.com',
+      'git+https://example.com/repo',
+      'https://',
     ]) {
-      expect(isTypedCoppiceId(`${prefix}-${uuid}`)).toBe(true)
+      expect(segmentText(text)).toEqual([{ kind: 'text', text }])
     }
   })
 
-  it('rejects an unknown prefix or malformed uuid', () => {
-    expect(isTypedCoppiceId(`widget-${uuid}`)).toBe(false)
-    expect(isTypedCoppiceId('job-not-a-uuid')).toBe(false)
+  it('links only the http part of text that mixes in another scheme', () => {
+    expect(links('javascript:alert(1) https://example.com/a')).toEqual([
+      ['url', 'https://example.com/a'],
+    ])
+  })
+
+  it('finds URLs and ids inside longer text, losing nothing around them', () => {
+    const text = `Retry of ${JOB}, see https://example.com/run/1.\nThen compare.`
+    expect(segmentText(text)).toEqual([
+      { kind: 'text', text: 'Retry of ' },
+      { kind: 'id', text: JOB },
+      { kind: 'text', text: ', see ' },
+      { kind: 'url', text: 'https://example.com/run/1' },
+      { kind: 'text', text: '.\nThen compare.' },
+    ])
+  })
+
+  it.each(['.', ',', ';', ')', ').', '?!', "'"])('leaves trailing %s out of a URL', (tail) => {
+    expect(links(`(https://example.com/a${tail}`)).toEqual([['url', 'https://example.com/a']])
+  })
+
+  it('keeps a closing bracket the URL itself opened', () => {
+    expect(links('(https://example.com/Foo_(bar))')).toEqual([
+      ['url', 'https://example.com/Foo_(bar)'],
+    ])
+  })
+
+  it('treats an id inside a URL as part of the URL', () => {
+    expect(links(`https://example.com/${JOB}`)).toEqual([['url', `https://example.com/${JOB}`]])
+  })
+
+  it('marks the ids of objects with a page, and nothing that only resembles one', () => {
+    const uuid = JOB.slice('job-'.length)
+    for (const prefix of ['job', 'node', 'quota']) {
+      expect(links(`${prefix}-${uuid}`)).toEqual([['id', `${prefix}-${uuid}`]])
+    }
+    for (const text of [`attempt-${uuid}`, `widget-${uuid}`, `my-${JOB}`, `${JOB}-x`, 'job-1']) {
+      expect(links(text)).toEqual([])
+    }
+  })
+})
+
+describe('displayUrl', () => {
+  it('drops the scheme, credentials and a bare trailing slash', () => {
+    expect(displayUrl('https://example.com/')).toBe('example.com')
+    expect(displayUrl('https://example.com/a/')).toBe('example.com/a/')
+    expect(displayUrl('https://bank.example@evil.example/x')).toBe('evil.example/x')
+  })
+
+  it('elides the middle of a long URL but never the host', () => {
+    const label = displayUrl(`https://example.com/${'a'.repeat(100)}/end`, 40)
+    expect(label).toHaveLength(40)
+    expect(label).toMatch(/^example\.com\/a+…a+\/end$/)
+
+    const host = `${'sub.'.repeat(20)}example.com`
+    expect(displayUrl(`https://${host}/${'a'.repeat(100)}`, 40)).toContain(host)
   })
 })
 
 describe('MetadataValue', () => {
   it('renders an http(s) string as an external link', () => {
     render(<MetadataValue value="https://example.com/ticket/1" />)
-    const link = screen.getByRole('link', { name: 'https://example.com/ticket/1' })
+    const link = screen.getByRole('link', { name: 'example.com/ticket/1' })
     expect(link).toHaveAttribute('href', 'https://example.com/ticket/1')
+    expect(link).toHaveAttribute('title', 'https://example.com/ticket/1')
     expect(link).toHaveAttribute('target', '_blank')
     expect(link).toHaveAttribute('rel', 'noreferrer')
   })
@@ -77,11 +127,19 @@ describe('MetadataValue', () => {
     expect(screen.getByText('javascript:alert(1)')).toBeInTheDocument()
   })
 
-  it('renders a typed Coppice id as an IdLink', () => {
-    render(<MetadataValue value="job-3f9c2e10-1a2b-4c3d-8e5f-6a7b8c9d0e1f" />)
-    // IdLink renders a mono short-id link plus a copy affordance.
-    expect(screen.getByRole('link')).toBeInTheDocument()
-    expect(screen.getByLabelText('Copy id')).toBeInTheDocument()
+  it('links a typed Coppice id to its page, shortened with the full id in the title', () => {
+    render(<MetadataValue value={JOB} />)
+    const link = screen.getByRole('link', { name: 'job-…8c9d0e1f' })
+    expect(link).toHaveAttribute('href', `/jobs/$jobId?jobId=${JOB}`)
+    expect(link).toHaveAttribute('title', JOB)
+  })
+
+  it('links a URL and an id embedded in a sentence', () => {
+    const { container } = render(
+      <MetadataValue value={`Retry of ${JOB}; see https://example.com/run.`} />,
+    )
+    expect(screen.getAllByRole('link')).toHaveLength(2)
+    expect(container).toHaveTextContent('Retry of job-…8c9d0e1f; see example.com/run.')
   })
 
   it('renders any other string as plain text', () => {
