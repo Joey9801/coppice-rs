@@ -57,7 +57,7 @@ export function JobSpecCard({ job }: { job: JobDetail }) {
         <CardTitle className="text-sm">Specification</CardTitle>
       </CardHeader>
       <CardContent className="p-4">
-        <KeyValueGrid items={items} />
+        <KeyValueGrid items={items} className="sm:grid-cols-[minmax(0,7rem)_1fr]" />
       </CardContent>
     </Card>
   )
