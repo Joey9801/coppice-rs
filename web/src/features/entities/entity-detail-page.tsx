@@ -12,7 +12,7 @@ import {
   EmptyState,
   EntityBreadcrumb,
   EntitySegment,
-  IdLink,
+  JobLink,
   PageHeader,
   SparkLine,
   StatePill,
@@ -361,7 +361,7 @@ function JobsCard({ entityId }: { entityId: string }) {
                 {jobs.map((job) => (
                   <TableRow key={job.id}>
                     <TableCell>
-                      <IdLink id={job.id} />
+                      <JobLink id={job.id} metadata={job.metadata} />
                     </TableCell>
                     <TableCell>
                       <StatePill state={derivePhase(job.state, job.attemptState)} />

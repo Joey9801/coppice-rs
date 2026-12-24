@@ -61,9 +61,10 @@ export type CoordinatorId = string
  * Limits (key charset/length, value size, key count) live in
  * `src/lib/job-metadata.ts`.
  *
- * Well-known keys: `name` titles the job wherever a title is shown (an
- * empty `name` is ignored); every other value is rendered by shape (URL
- * → link, typed Coppice id → `IdLink`, else text).
+ * Well-known keys: `name` titles the job wherever a title is shown and
+ * `description` is shown under it (a blank one of either is ignored); every
+ * other value is rendered by shape (URLs and the ids of jobs, nodes and quota
+ * entities become links, the rest is text).
  */
 export type JobMetadata = Record<string, string>
 

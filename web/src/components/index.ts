@@ -12,6 +12,7 @@ export {
   type PillState,
 } from './state-pill'
 export { IdLink, RoutedIdLink, type IdLinkProps, type RoutedIdLinkProps } from './id-link'
+export { JobLink, type JobLinkProps } from './job-link'
 export {
   EntityBreadcrumb,
   EntityLabel,

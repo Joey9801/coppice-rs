@@ -1,5 +1,5 @@
 /**
- * Job metadata limits (ADR 0042).
+ * Job metadata limits and well-known keys (ADR 0042).
  *
  * The server enforces every limit here twice (at the API edge for
  * admission, again at apply); this module is the client-side copy so the
@@ -58,4 +58,29 @@ export function validateMetadataMap(metadata: JobMetadata): string | null {
     if (valueError) return `${key}: ${valueError}`
   }
   return null
+}
+
+/** Keys the UI gives a place of their own, so generic listings leave them out. */
+const WELL_KNOWN_KEYS: ReadonlySet<string> = new Set(['name', 'description'])
+
+function nonBlank(value: string | undefined): string | null {
+  return value != null && value.trim() !== '' ? value : null
+}
+
+/** The job's title: its `name`, or null when absent or blank. */
+export function jobTitle(metadata: JobMetadata): string | null {
+  return nonBlank(metadata.name)
+}
+
+/** The job's `description`, or null when absent or blank. */
+export function jobDescription(metadata: JobMetadata): string | null {
+  return nonBlank(metadata.description)
+}
+
+/** Every entry that is not a well-known key, sorted by key. */
+export function otherMetadata(metadata: JobMetadata): [key: string, value: string][] {
+  return Object.keys(metadata)
+    .filter((key) => !WELL_KNOWN_KEYS.has(key))
+    .sort()
+    .map((key) => [key, metadata[key] ?? ''])
 }
