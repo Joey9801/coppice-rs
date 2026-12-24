@@ -112,6 +112,8 @@ fn attempt_view(
         ended_at: Some(ts(2_000_000)),
         rate_ucu_per_second: 42,
         charged_ucu: 4200,
+        settled_ucu: None,
+        true_up: None,
         preemptible: n % 2 == 1,
         preemption: None,
     }
@@ -232,11 +234,17 @@ fn job_read_models_round_trip_through_the_client() {
     };
     round_trip::<dto::AttemptView, client::AttemptView>(&unacknowledged);
 
-    round_trip::<dto::AttemptView, client::AttemptView>(&attempt_view(
-        1,
-        dto::AttemptState::Terminal,
-        Some(exited),
-    ));
+    // An ended attempt with its settlement, then one without.
+    let ended = attempt_view(1, dto::AttemptState::Terminal, Some(exited));
+    round_trip::<dto::AttemptView, client::AttemptView>(&dto::AttemptView {
+        settled_ucu: Some(200),
+        true_up: Some(dto::TrueUpView {
+            kind: dto::TrueUpKind::Refund,
+            amount_ucu: 4000,
+        }),
+        ..ended.clone()
+    });
+    round_trip::<dto::AttemptView, client::AttemptView>(&ended);
     round_trip::<dto::AllocationView, client::AllocationView>(&allocation_view(
         2,
         dto::AllocationState::Active,
@@ -268,11 +276,15 @@ fn job_read_models_round_trip_through_the_client() {
         node: Some(nid(1)),
         attempt_state: Some(dto::AttemptState::Running),
         funding_fraction: Some(0.5),
-        cost_ucu: 12_345,
+        cost_ucu: Some(12_345),
         outcome: Some(node_lost),
         metadata: metadata(&[("name", "nightly"), ("ticket", "INC-1")]),
     };
     round_trip::<dto::JobSummary, client::JobSummary>(&summary);
+    round_trip::<dto::JobSummary, client::JobSummary>(&dto::JobSummary {
+        cost_ucu: None,
+        ..summary.clone()
+    });
 
     round_trip::<dto::ListJobsResponse, client::ListJobsResponse>(&dto::ListJobsResponse {
         jobs: vec![summary.clone()],

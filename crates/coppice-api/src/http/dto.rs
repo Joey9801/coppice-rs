@@ -256,8 +256,18 @@ pub struct AttemptView {
     pub ended_at: Option<Timestamp>,
     /// µCU per second while running (cost weights × requested resources).
     pub rate_ucu_per_second: u64,
-    /// Upfront charge for this attempt (trued-up at finalization).
+    /// Gross µCU charged for this attempt: the placement charge plus any
+    /// renewals (ADR 0046), before the true-up. Unchanged when it ends.
     pub charged_ucu: u64,
+    /// What the charge settled to: `charged_ucu` less the refund, or plus the
+    /// surcharge. `null` until the attempt ends, and `null` on an ended
+    /// attempt whose settlement was not retained (it finished before the
+    /// field existed). A terminal job's attempts sum to
+    /// `CostReport::actual_ucu`.
+    pub settled_ucu: Option<u64>,
+    /// The adjustment between `charged_ucu` and `settled_ucu`; `null` whenever
+    /// `settled_ucu` is, and when nothing was adjusted.
+    pub true_up: Option<TrueUpView>,
     /// The attempt's effective preemptibility, recorded at placement
     /// (ADR 0044 §1): the job's `preemptible` and every ancestor entity's
     /// switch, as they stood then. When `true` the charge carries the
@@ -1055,10 +1065,12 @@ pub struct JobSummary {
     /// Min funded/requested fraction across dimensions; only while the
     /// current attempt is `accruing`, `null` otherwise.
     pub funding_fraction: Option<f64>,
-    /// Gross µCU charged across the job's attempts so far (the upfront
-    /// placement charges), never the trued-up net — that is the detail's
-    /// `CostReport::actual_ucu` (`project::total_charged`).
-    pub cost_ucu: u64,
+    /// What the job's charges come to now: each ended attempt at its settled
+    /// cost (`AttemptView::settled_ucu`), a live attempt at its charge so far.
+    /// Provisional until the job is terminal, when it equals the detail's
+    /// `CostReport::actual_ucu`. `null` when an ended attempt's settlement was
+    /// not retained: the cost is then unknown, not the gross.
+    pub cost_ucu: Option<u64>,
     /// Outcome of the last attempt; only when the job is terminal.
     pub outcome: Option<AttemptOutcome>,
     /// User-owned annotations (ADR 0042) — always present, `{}` when empty.
@@ -1720,7 +1732,7 @@ pub struct RateBreakdown {
 }
 
 /// A true-up adjustment applied at finalization (mirrors the `trueUp` field of
-/// `CostReport`).
+/// `AttemptView` and `CostReport`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrueUpView {
     pub kind: TrueUpKind,
@@ -3983,7 +3995,7 @@ mod tests {
             node: Some(node),
             attempt_state: Some(AttemptState::Accruing),
             funding_fraction: Some(0.5),
-            cost_ucu: 42,
+            cost_ucu: Some(42),
             outcome: None,
             metadata: JobMetadata::from([
                 ("name".to_string(), "nightly-train".to_string()),
