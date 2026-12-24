@@ -6,6 +6,7 @@ import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { AttemptPreemptionDetail } from './attempt-preemption'
+import { AttemptRuntimeCell } from './attempt-runtime-cell'
 import {
   Table,
   TableBody,
@@ -18,14 +19,31 @@ import {
 export function JobAttemptsCard({
   attempts,
   currentAttempt,
+  retriesUsed,
+  maxRetries,
 }: {
   attempts: AttemptView[]
   currentAttempt: AttemptId | null
+  retriesUsed: number
+  maxRetries: number
 }) {
+  const preempted = attempts.filter((a) => a.outcome?.kind === 'Preempted').length
+
   return (
     <Card>
-      <CardHeader className="p-4 pb-0">
+      <CardHeader className="flex flex-row flex-wrap items-baseline justify-between gap-x-3 gap-y-1 p-4 pb-0">
         <CardTitle className="text-sm">Attempts ({attempts.length})</CardTitle>
+        <p className="text-xs text-muted-foreground">
+          {maxRetries === 0 ? 'No retries allowed' : `${retriesUsed} of ${maxRetries} retries used`}
+          {/* A preempted attempt requeues for free (ADR 0044 §2): it does not
+              count against the budget. */}
+          {preempted > 0 ? (
+            <span title="A preempted attempt is requeued without using a retry">
+              {' '}
+              · {preempted} preempted
+            </span>
+          ) : null}
+        </p>
       </CardHeader>
       <CardContent className="p-4">
         {attempts.length === 0 ? (
@@ -40,8 +58,9 @@ export function JobAttemptsCard({
                   <TableHead>Attempt</TableHead>
                   <TableHead>Node</TableHead>
                   <TableHead>State</TableHead>
-                  <TableHead>Outcome</TableHead>
-                  <TableHead>Started</TableHead>
+                  <TableHead>Runtime</TableHead>
+                  {/* First to go when narrow: runtime and end already imply it. */}
+                  <TableHead className="hidden xl:table-cell">Started</TableHead>
                   <TableHead>Ended</TableHead>
                   <TableHead className="text-right">Charged</TableHead>
                 </TableRow>
@@ -57,35 +76,40 @@ export function JobAttemptsCard({
                       >
                         <TableCell className="whitespace-nowrap font-mono text-xs">
                           {shortId(attempt.id)}
-                          {isCurrent ? (
-                            <span className="ml-2 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                              current
-                            </span>
-                          ) : null}
-                          {attempt.preemptible ? (
-                            <Badge
-                              variant="outline"
-                              className="ml-2 text-[10px]"
-                              title="Placed as effectively preemptible: eligible for preemption and charged at the preemptible discount"
-                            >
-                              preemptible
-                            </Badge>
+                          {isCurrent || attempt.preemptible ? (
+                            <div className="mt-1 flex items-center gap-1.5">
+                              {isCurrent ? (
+                                <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                                  current
+                                </span>
+                              ) : null}
+                              {attempt.preemptible ? (
+                                <Badge
+                                  variant="outline"
+                                  className="text-[10px]"
+                                  title="Placed as effectively preemptible: eligible for preemption and charged at the preemptible discount"
+                                >
+                                  preemptible
+                                </Badge>
+                              ) : null}
+                            </div>
                           ) : null}
                         </TableCell>
                         <TableCell>
                           <IdLink id={attempt.node} />
                         </TableCell>
                         <TableCell>
-                          <StatePill state={attempt.state} />
-                        </TableCell>
-                        <TableCell>
+                          {/* How it ended says that it ended. */}
                           {attempt.outcome ? (
                             outcomePill(attempt.outcome)
                           ) : (
-                            <span className="text-muted-foreground">—</span>
+                            <StatePill state={attempt.state} />
                           )}
                         </TableCell>
-                        <TableCell className="whitespace-nowrap text-muted-foreground">
+                        <TableCell className="whitespace-nowrap tabular-nums">
+                          <AttemptRuntimeCell attempt={attempt} />
+                        </TableCell>
+                        <TableCell className="hidden whitespace-nowrap text-muted-foreground xl:table-cell">
                           {attempt.startedAt != null ? <TimeAgo t={attempt.startedAt} /> : '—'}
                         </TableCell>
                         <TableCell className="whitespace-nowrap text-muted-foreground">

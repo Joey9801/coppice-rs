@@ -6,21 +6,12 @@ import {
   isTerminalJobState,
   jobAttemptId,
   jobCurrentAttempt,
-  type AttemptView,
   type JobDetail,
   type JobId,
-  type JobPhase,
   type QuotaEntityView,
 } from '@/api/types'
 import { useJob, useJobLogs } from '@/api/queries'
-import {
-  formatDuration,
-  formatMultiplier,
-  formatPercent,
-  formatTimeAgo,
-  formatTimestamp,
-} from '@/lib/format'
-import { useNow } from '@/lib/use-now'
+import { formatMultiplier, formatTimestamp } from '@/lib/format'
 import {
   CopyButton,
   EmptyState,
@@ -28,20 +19,18 @@ import {
   LogViewer,
   PageHeader,
   StatePill,
-  StatTile,
   TimeAgo,
 } from '@/components'
 import { Badge } from '@/components/ui/badge'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { JobAccrualPanel } from './job-accrual-panel'
-import { attemptRuntimeSeconds } from './attempt-runtime'
 import { JobAttemptsCard } from './job-attempts-card'
 import { JobCostCard } from './job-cost-card'
 import { JobMetadataCard } from './job-metadata-card'
 import { JobQueuePanel } from './job-queue-panel'
 import { JobSpecCard } from './job-spec-card'
-import { JobTimeline } from './job-timeline'
+import { JobTimelineCard } from './job-timeline'
 import { JobUsageSection } from './job-usage-section'
 
 /** `metadata.name` when it is a non-empty, usable job title (ADR 0042). */
@@ -57,10 +46,9 @@ export function JobDetailPage({ jobId }: { jobId: JobId }) {
     return (
       <div className="space-y-6">
         <Skeleton className="h-8 w-96" />
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <Skeleton key={i} className="h-24" />
-          ))}
+        <div className="grid gap-4 xl:grid-cols-[22rem_minmax(0,1fr)] 2xl:grid-cols-[26rem_minmax(0,1fr)]">
+          <Skeleton className="h-64" />
+          <Skeleton className="h-64" />
         </div>
         <Skeleton className="h-64" />
       </div>
@@ -135,7 +123,7 @@ function JobDetailView({ job }: { job: JobDetail }) {
       />
 
       <div className="space-y-4">
-        {/* Terminal Aborted jobs carry the reason in the state tile; the
+        {/* Terminal Aborted jobs carry the reason in the timeline; the
             banner is for an abort still in flight (or one that lost the
             race to a natural exit). */}
         {job.abortRequested && job.state.kind !== 'Aborted' ? (
@@ -153,154 +141,47 @@ function JobDetailView({ job }: { job: JobDetail }) {
           </Card>
         ) : null}
 
-        <HeroTiles job={job} phase={phase} />
-
         {job.queue ? <JobQueuePanel queue={job.queue} /> : null}
         {job.accrual ? <JobAccrualPanel accrual={job.accrual} /> : null}
 
-        <JobUsageSection job={job} />
+        {/* The timeline sets the row's height, up to a cap it scrolls within;
+            the usage charts stretch to match. */}
+        <div className="grid gap-4 xl:grid-cols-[22rem_minmax(0,1fr)] 2xl:grid-cols-[26rem_minmax(0,1fr)]">
+          <JobTimelineCard job={job} className="max-h-[28rem]" />
+          <JobUsageSection job={job} />
+        </div>
 
-        <div className="grid gap-4 lg:grid-cols-5">
-          <div className="lg:col-span-3">
-            <JobSpecCard job={job} />
-          </div>
-          <div className="lg:col-span-2">
+        {/* The cost build-up is a narrow label/value list, so it never gets
+            more than a sidebar's width once there is room beside it. */}
+        <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_22rem] min-[90rem]:grid-cols-[minmax(0,1fr)_24rem_minmax(0,1fr)] 2xl:grid-cols-[minmax(0,1fr)_26rem_minmax(0,1fr)]">
+          <JobSpecCard job={job} />
+          <JobCostCard
+            cost={job.cost}
+            requests={job.spec.requests}
+            terminal={isTerminalJobState(job.state)}
+            attempts={job.attempts}
+          />
+          <div className="min-w-0 lg:col-span-2 min-[90rem]:col-span-1">
             <JobMetadataCard job={job} />
           </div>
         </div>
 
-        <JobCostCard
-          cost={job.cost}
-          requests={job.spec.requests}
-          terminal={isTerminalJobState(job.state)}
+        <JobAttemptsCard
           attempts={job.attempts}
+          currentAttempt={jobAttemptId(job.state)}
+          retriesUsed={job.retriesUsed}
+          maxRetries={job.spec.retry.maxRetries}
         />
 
-        <JobAttemptsCard attempts={job.attempts} currentAttempt={jobAttemptId(job.state)} />
-
-        <div className="grid gap-4 xl:grid-cols-2">
-          <Card>
-            <CardHeader className="p-4 pb-0">
-              <CardTitle className="text-sm">Timeline</CardTitle>
-            </CardHeader>
-            <CardContent className="max-h-96 overflow-auto p-4">
-              <JobTimeline jobId={job.id} />
-            </CardContent>
-          </Card>
-          <JobLogsCard jobId={job.id} />
-        </div>
+        <JobLogs jobId={job.id} />
       </div>
     </div>
   )
 }
 
-function HeroTiles({ job, phase }: { job: JobDetail; phase: JobPhase }) {
-  const lastAttempt = currentOrLastAttempt(job)
-  const now = useNow()
-  const runtimeSeconds = attemptRuntimeSeconds(lastAttempt, now)
-  const preempted = job.attempts.filter((a) => a.outcome?.kind === 'Preempted').length
-
-  // Cost lives entirely in the JobCostCard now — the tiles cover the rest of
-  // the "how is it doing" story (state, runtime, retries).
-  return (
-    <div className="grid gap-3 sm:grid-cols-3">
-      <StatTile label="State" value={phase} hint={stateHint(job, phase, now)} />
-      <StatTile
-        label="Runtime"
-        value={runtimeSeconds != null ? formatDuration(runtimeSeconds) : '—'}
-        hint={
-          runtimeSeconds != null
-            ? job.spec.maxRuntimeSeconds != null
-              ? `limit ${formatDuration(job.spec.maxRuntimeSeconds)}`
-              : 'no runtime limit'
-            : // Three honest absences: no attempt yet; a terminal attempt
-              // that ended without ever starting; or a started attempt
-              // whose end stamp predates the field (restored from an older
-              // snapshot) — its runtime is simply not knowable.
-              lastAttempt == null || lastAttempt.startedAt == null
-              ? lastAttempt?.state === 'Terminal'
-                ? 'never started'
-                : 'not started'
-              : 'runtime unavailable'
-        }
-      />
-      <StatTile
-        label="Attempts"
-        value={`${job.attempts.length - preempted} of ${job.spec.retry.maxRetries + 1}`}
-        hint={[
-          job.retriesUsed > 0
-            ? `${job.retriesUsed} ${job.retriesUsed === 1 ? 'retry' : 'retries'} used`
-            : 'no retries used',
-          // A preempted attempt requeues for free (ADR 0044 §2): it is not
-          // a retry and does not count against the budget.
-          ...(preempted > 0 ? [`+${preempted} preempted`] : []),
-        ].join(' · ')}
-      />
-    </div>
-  )
-}
-
-function currentOrLastAttempt(job: JobDetail): AttemptView | undefined {
-  const currentId = jobAttemptId(job.state)
-  return job.attempts.find((a) => a.id === currentId) ?? job.attempts[job.attempts.length - 1]
-}
-
-/** State-specific sub-text: how long, and the one detail that matters now. */
-function stateHint(job: JobDetail, phase: JobPhase, now: Date): ReactNode {
-  const inState = formatDuration(Math.max(0, (now.getTime() - job.stateSince.getTime()) / 1000))
-  const outcome = currentOrLastAttempt(job)?.outcome ?? null
-
-  switch (phase) {
-    case 'Submitted':
-      return `awaiting admission · ${inState}`
-    case 'Accepted':
-      return `admitted, entering queue · ${inState}`
-    case 'Queued':
-      // Presence (not the fields) is what matters here: a queue explainer
-      // means the scheduler produced ranking terms for this job at all.
-      return job.queue
-        ? `in queue, ranked by priority and quota usage · waiting ${inState}`
-        : `waiting ${inState}`
-    case 'Accruing': {
-      if (job.accrual) {
-        const f = job.accrual.fundedFraction
-        const funded = Math.min(f.cpu, f.memory, f.disk)
-        return `accruing capacity · ${formatPercent(funded)} funded · ${inState}`
-      }
-      return `waiting for capacity · ${inState}`
-    }
-    case 'Preparing':
-      return `placing on a node · ${inState}`
-    case 'Running':
-      return currentOrLastAttempt(job)?.state === 'Preempting'
-        ? `preempting · running ${inState}`
-        : `for ${inState}`
-    case 'Finalizing':
-      return `resolving outcome · ${inState}`
-    case 'Succeeded':
-      return `exit 0 · finished ${formatTimeAgo(job.stateSince)}`
-    case 'Failed': {
-      const kind =
-        outcome?.kind === 'Exited' ? `exit ${outcome.exitCode ?? '?'}` : (outcome?.kind ?? 'failed')
-      return `${kind} · ${formatTimeAgo(job.stateSince)}`
-    }
-    case 'Aborted':
-      return `${job.abortRequested?.reason ?? 'no reason given'} · ${formatTimeAgo(job.stateSince)}`
-  }
-}
-
-function JobLogsCard({ jobId }: { jobId: JobId }) {
+function JobLogs({ jobId }: { jobId: JobId }) {
   const logs = useJobLogs(jobId)
-  return (
-    <Card>
-      <CardHeader className="p-4 pb-0">
-        <CardTitle className="text-sm">Logs</CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-2 p-4">
-        <LogViewer controller={logs} />
-      </CardContent>
-    </Card>
-  )
+  return <LogViewer title="Logs" controller={logs} className="rounded-xl bg-card shadow-sm" />
 }
 
 /**
