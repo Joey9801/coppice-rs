@@ -1,6 +1,6 @@
-import { useState } from 'react'
 import { Check, Copy } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { useCopy } from '@/lib/use-copy'
 
 export interface CopyButtonProps {
   value: string
@@ -9,14 +9,7 @@ export interface CopyButtonProps {
 
 /** Icon button that copies `value` to the clipboard, flashing a check mark. */
 export function CopyButton({ value, ariaLabel = 'Copy id' }: CopyButtonProps) {
-  const [copied, setCopied] = useState(false)
-
-  const copy = () => {
-    void navigator.clipboard?.writeText(value).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1200)
-    })
-  }
+  const { copied, copy } = useCopy(value)
 
   return (
     <TooltipProvider delayDuration={300}>
