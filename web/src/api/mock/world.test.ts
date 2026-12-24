@@ -65,6 +65,7 @@ function assertInvariants(world: MockWorld, nowUs: number): void {
       if (attempt.state === 'Terminal') {
         expect(attempt.endedAt).not.toBeNull()
         if (attempt.startedAt != null) {
+          expect(attempt.startedAt.getTime()).toBeGreaterThanOrEqual(detail.submittedAt.getTime())
           expect(attempt.startedAt.getTime()).toBeLessThanOrEqual(attempt.endedAt!.getTime())
         }
       } else {
