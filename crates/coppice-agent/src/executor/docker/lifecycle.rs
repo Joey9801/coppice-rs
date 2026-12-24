@@ -145,11 +145,12 @@ async fn start_inner(inner: &Inner, spec: &StartSpec) -> Result<(), StartError> 
     let fetch = inner.cache.fetch(&spec.image, Some(spec.allocation));
     //    The bound may change while the pull runs (a drain plan landing,
     //    replaced or withdrawn mid-pull); `LaunchBound::wait` re-reads it.
-    let cache::FetchedImage { inspect, digest } =
-        match spec.launch_bound.wait(fetch, Timestamp::now).await {
-            Ok(fetched) => fetched?,
-            Err(latest_start) => return Err(StartError::LaunchBoundPassed { latest_start }),
-        };
+    let cache::FetchedImage {
+        inspect, digest, ..
+    } = match spec.launch_bound.wait(fetch, Timestamp::now).await {
+        Ok(fetched) => fetched?,
+        Err(latest_start) => return Err(StartError::LaunchBoundPassed { latest_start }),
+    };
     // The pin is placed; every failure path below must release it (the guard's
     // Drop). A running/exited container re-pins itself from its label; a failed
     // start must not leak a pin that no container will ever release (§7).

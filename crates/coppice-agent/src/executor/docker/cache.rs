@@ -6,6 +6,13 @@
 //! heartbeats (ADR 0010: the agent owns eviction absolutely; cache state is
 //! observed, never replicated).
 //!
+//! **Only images this agent pulled are ever evicted** (ADR 0010, issue #213).
+//! The engine may be shared: under `coppice dev` it is the developer's own. So
+//! the manager *tracks* every local image, because the inventory reports what a
+//! job could start from without a pull, but *owns* only those its own pull
+//! brought in ([`Entry::pulled`]). Whenever ownership is in doubt the answer is
+//! "not ours": the cost is disk, where the opposite mistake deletes user data.
+//!
 //! [`ImageCache`] is a cheap `Clone` handle over a shared [`CacheInner`], the
 //! same idiom as [`super::DockerExecutor`]/[`super::Inner`]. The janitor task
 //! captures only an [`ImageCache`] clone (plus a pressure receiver), never an
@@ -149,6 +156,9 @@ pub struct CacheOptions {
 pub(crate) struct FetchedImage {
     pub(crate) inspect: ImageInspect,
     pub(crate) digest: String,
+    /// Whether this resolution's own pull brought the image into the engine
+    /// (see [`Entry::pulled`]). False when it was already there.
+    pulled: bool,
 }
 
 /// One tracked image. Held in memory as typed [`ByteSize`]/[`Timestamp`]; the
@@ -165,6 +175,10 @@ struct Entry {
     /// End of the last attempt that used the image, or the pull/adopt time if
     /// never used (§7). The TTL clock's zero.
     last_used_at: Timestamp,
+    /// Whether this agent pulled the image, and so may evict it. Everything
+    /// else in the engine belongs to someone else and is only reported. The
+    /// claim follows the image `id`, and lasts until the image is gone.
+    pulled: bool,
 }
 
 /// The state-file spelling of an [`Entry`] (docker-executor.md §7). Plain
@@ -178,6 +192,9 @@ struct SerEntry {
     digest: String,
     size_bytes: u64,
     last_used_at_us: i64,
+    /// Deliberately has no serde default: a file that does not say who pulled
+    /// its images must load as empty (nothing owned), never as a guess.
+    pulled: bool,
 }
 
 impl From<&Entry> for SerEntry {
@@ -187,6 +204,7 @@ impl From<&Entry> for SerEntry {
             digest: entry.digest.clone(),
             size_bytes: entry.size.as_u64(),
             last_used_at_us: entry.last_used_at.as_micros(),
+            pulled: entry.pulled,
         }
     }
 }
@@ -200,6 +218,7 @@ impl SerEntry {
             digest: self.digest,
             size: ByteSize::from_bytes(self.size_bytes),
             last_used_at: Timestamp::from_micros(self.last_used_at_us)?,
+            pulled: self.pulled,
         })
     }
 }
@@ -379,10 +398,17 @@ impl ImageCache {
         }
     }
 
-    /// Adopt local images unknown to the state file (`last_used_at = now`, the
-    /// doc's "rebuilt conservatively") and drop entries whose image no longer
-    /// exists locally (§7): the daemon is the truth of existence.
+    /// Bring the tracked entries in line with the daemon's actual images (§7):
+    /// the daemon is the truth of existence. An unknown local image is tracked
+    /// for the inventory but not owned, so it is never evicted. The policy is in
+    /// [`reconcile_entries`].
     async fn reconcile(&self, now: Timestamp) -> Result<(), bollard::errors::Error> {
+        let before: HashMap<String, Timestamp> = self
+            .lock_state()
+            .entries
+            .iter()
+            .map(|(digest, entry)| (digest.clone(), entry.last_used_at))
+            .collect();
         let summaries = self
             .inner
             .docker
@@ -401,45 +427,10 @@ impl ImageCache {
                 .or_insert_with(|| (summary.id.clone(), size));
         }
 
-        let mut changed = false;
+        let changed;
         {
             let mut st = self.lock_state();
-            // Drop entries with no local image.
-            let gone: Vec<String> = st
-                .entries
-                .keys()
-                .filter(|digest| !local.contains_key(*digest))
-                .cloned()
-                .collect();
-            for digest in gone {
-                st.entries.remove(&digest);
-                changed = true;
-            }
-            // Adopt unknown local images; refresh a known entry's id/size to
-            // reality while keeping its `last_used_at` (its TTL clock).
-            for (digest, (id, size)) in local {
-                match st.entries.get_mut(&digest) {
-                    Some(entry) => {
-                        if entry.id != id || entry.size != size {
-                            entry.id = id;
-                            entry.size = size;
-                            changed = true;
-                        }
-                    }
-                    None => {
-                        st.entries.insert(
-                            digest.clone(),
-                            Entry {
-                                id,
-                                digest,
-                                size,
-                                last_used_at: now,
-                            },
-                        );
-                        changed = true;
-                    }
-                }
-            }
+            changed = reconcile_entries(&mut st.entries, &before, local, now);
             st.push_gauges();
         }
         if changed {
@@ -673,6 +664,7 @@ impl ImageCache {
                 return Ok(FetchedImage {
                     digest: digest_of(&inspect),
                     inspect,
+                    pulled: false,
                 })
             }
             Err(err) if api::is_no_such_image(&err) => {}
@@ -680,13 +672,17 @@ impl ImageCache {
         }
         // Absent: pull under the global concurrent-pull permit (the inspect
         // above deliberately ran outside it — §7 bounds pulls, not inspects).
-        {
+        let ids_before = {
             let _permit = self
                 .inner
                 .pull_semaphore
                 .acquire()
                 .await
                 .expect("pull semaphore is never closed");
+            // An absent *reference* does not mean absent *bytes*: the user may
+            // hold the same image untagged or by digest, and then the pull only
+            // adds a tag to it. Note what is here first, so that is not claimed.
+            let ids_before = self.local_image_ids(reference).await;
             self.inner.pulls_started.fetch_add(1, Ordering::Relaxed);
             let started = std::time::Instant::now();
             let options = CreateImageOptionsBuilder::new()
@@ -699,7 +695,8 @@ impl ImageCache {
             }
             metrics::counter!(AGENT_IMAGE_PULLS_TOTAL).increment(1);
             metrics::histogram!(AGENT_IMAGE_PULL_DURATION).record(started.elapsed().as_secs_f64());
-        }
+            ids_before
+        };
         // Re-inspect the freshly-pulled image for its bytes/config/size.
         let inspect = self
             .inner
@@ -707,15 +704,38 @@ impl ImageCache {
             .inspect_image(reference, INSPECT_IMAGE_OPTS)
             .await
             .map_err(|err| classify::classify_pull_error(&err, reference))?;
+        let pulled = match (&ids_before, &inspect.id) {
+            (Some(before), Some(id)) => !before.contains(id),
+            _ => false,
+        };
         Ok(FetchedImage {
             digest: digest_of(&inspect),
             inspect,
+            pulled,
         })
+    }
+
+    /// The ids of every image in the engine, or `None` if the listing failed.
+    /// A failure must not fail the start that is about to pull `reference`; it
+    /// only means the pulled image cannot be claimed.
+    async fn local_image_ids(&self, reference: &str) -> Option<HashSet<String>> {
+        match self
+            .inner
+            .docker
+            .list_images(Some(ListImagesOptionsBuilder::new().build()))
+            .await
+        {
+            Ok(summaries) => Some(summaries.into_iter().map(|summary| summary.id).collect()),
+            Err(err) => {
+                tracing::warn!(reference, error = %err, "listing images before a pull failed; the pulled image will not be evicted (§7)");
+                None
+            }
+        }
     }
 
     /// Record a freshly resolved image (id, digest, size, `last_used_at = now`)
     /// and push the inventory gauges. Idempotent: re-fetching a tracked image
-    /// just bumps its `last_used_at`.
+    /// just bumps its `last_used_at`, and never gives up a claim to it.
     fn record(&self, fetched: &FetchedImage) {
         let now = Timestamp::now();
         {
@@ -731,6 +751,11 @@ impl ImageCache {
                     .map(|size| size.max(0) as u64)
                     .unwrap_or(0),
             );
+            let pulled = fetched.pulled
+                || st
+                    .entries
+                    .values()
+                    .any(|entry| entry.pulled && entry.id == id);
             st.entries.insert(
                 fetched.digest.clone(),
                 Entry {
@@ -738,6 +763,7 @@ impl ImageCache {
                     digest: fetched.digest.clone(),
                     size,
                     last_used_at: now,
+                    pulled,
                 },
             );
             st.push_gauges();
@@ -824,6 +850,7 @@ impl ImageCache {
                         .pins
                         .get(&entry.digest)
                         .is_some_and(|set| !set.is_empty()),
+                    pulled: entry.pulled,
                 })
                 .collect();
             eviction_candidates(views, now, ttl, pressure)
@@ -866,7 +893,8 @@ impl ImageCache {
         target
     }
 
-    /// Evict one image by its `id` (`remove_image`, `force: false`, §7). 404 is
+    /// Evict one image by its `id` (`remove_image`, `force: false`, §7). An
+    /// image this agent did not pull is never touched ([`Entry::pulled`]). 404 is
     /// already-gone success; 409 (in use by a container / multiple tags) is a
     /// skip — the daemon is the backstop for references we don't track. On
     /// removal the entry is dropped, state persisted, gauges pushed, and the
@@ -889,7 +917,12 @@ impl ImageCache {
                     tracing::debug!(digest, "skipping eviction: image is pinned (§7)");
                     None
                 } else {
-                    st.entries.get(digest).map(|entry| entry.id.clone())
+                    // The ownership check lives here as well as in the sweep's
+                    // plan because a hint names a digest directly.
+                    st.entries
+                        .get(digest)
+                        .filter(|entry| entry.pulled)
+                        .map(|entry| entry.id.clone())
                 }
             };
             let removed = match id {
@@ -941,9 +974,10 @@ impl ImageCache {
     // ---- inventory + hints (docker-executor.md §7, ADR 0010) ------------
 
     /// The `ImageCacheInventory` snapshot `cache_inventory()` returns for
-    /// heartbeats (§7, ADR 0010): every tracked image (pinned included — they
-    /// are cached) as a [`pb::CachedImage`], `Timestamp` rendered to µs like the
-    /// rest of the proto boundary.
+    /// heartbeats (§7, ADR 0010): every tracked image (pinned ones, and ones
+    /// this agent did not pull, included — a job can start from any of them) as
+    /// a [`pb::CachedImage`], `Timestamp` rendered to µs like the rest of the
+    /// proto boundary.
     pub(crate) fn inventory(&self) -> pb::ImageCacheInventory {
         let st = self.lock_state();
         let images = st
@@ -976,9 +1010,9 @@ impl ImageCache {
         });
     }
 
-    /// The `EvictImageHint` hint (§7, ADR 0010): evict `digest` if unpinned.
-    /// Freely ignored when pinned or unknown — [`ImageCache::evict`] makes the
-    /// pin recheck itself, under the digest's image lock. Fire and forget.
+    /// The `EvictImageHint` hint (§7, ADR 0010): evict `digest` if unpinned
+    /// and pulled by this agent. Freely ignored otherwise — [`ImageCache::evict`]
+    /// makes both checks itself, under the digest's image lock. Fire and forget.
     pub(crate) fn evict_hint(&self, digest: String) {
         let cache = self.clone();
         // Counted before the spawn, and released by a drop guard inside the
@@ -989,7 +1023,7 @@ impl ImageCache {
         tokio::spawn(async move {
             let _inflight = HintInflight(cache.inner.clone());
             if !cache.evict(&digest, REASON_HINT).await {
-                tracing::debug!(%digest, "evict hint: nothing to evict (pinned, unknown, or in use)");
+                tracing::debug!(%digest, "evict hint: nothing to evict (pinned, unknown, not pulled by this agent, or in use)");
             }
         });
     }
@@ -1010,10 +1044,11 @@ impl ImageCache {
 
     /// Persist the tracked entries to `state_path` (§7): serde_json to a
     /// `.json.tmp` sibling then `std::fs::rename`, using **plain `std::fs`, not
-    /// the consensus `Fs` seam** — the file is lossy-OK by design (it is rebuilt
-    /// from `docker image ls` on any read failure), so the journal's
-    /// fsync-before-rename discipline would be pure overkill. A write failure is
-    /// logged at info and swallowed. In-memory mode (`None`) is a no-op.
+    /// the consensus `Fs` seam** — the file is lossy-OK by design (losing it
+    /// costs only the claim on images already pulled, which then stay), so the
+    /// journal's fsync-before-rename discipline would be pure overkill. A write
+    /// failure is logged at info and swallowed. In-memory mode (`None`) is a
+    /// no-op.
     fn persist(&self) {
         let Some(path) = self.inner.state_path.as_deref() else {
             return;
@@ -1091,12 +1126,70 @@ pub(crate) fn spawn_janitor(
 
 // ---- pure helpers (the unit-test surface) -------------------------------
 
+/// Fold a daemon image listing (`local`: digest → id and size) into the tracked
+/// entries, returning whether anything changed (docker-executor.md §7).
+///
+/// `before` is each entry's `last_used_at` from just before the listing was
+/// requested. An entry added or touched since then may be newer than the
+/// listing, so its absence proves nothing and it is kept. Dropping it would
+/// lose the claim on a pull that finished meanwhile, for good.
+///
+/// Ownership follows the image id: a digest key can move (another repository's
+/// tag reorders `RepoDigests`) without the image changing, and a key that now
+/// names a different image names one we did not pull.
+fn reconcile_entries(
+    entries: &mut HashMap<String, Entry>,
+    before: &HashMap<String, Timestamp>,
+    local: HashMap<String, (String, ByteSize)>,
+    now: Timestamp,
+) -> bool {
+    let pulled_ids: HashSet<String> = entries
+        .values()
+        .filter(|entry| entry.pulled)
+        .map(|entry| entry.id.clone())
+        .collect();
+    let tracked = entries.len();
+    entries.retain(|digest, entry| {
+        local.contains_key(digest) || before.get(digest) != Some(&entry.last_used_at)
+    });
+    let mut changed = entries.len() != tracked;
+    for (digest, (id, size)) in local {
+        let pulled = pulled_ids.contains(&id);
+        match entries.get_mut(&digest) {
+            // Refresh to reality, keeping `last_used_at` (the TTL clock).
+            Some(entry) => {
+                if entry.id != id || entry.size != size || entry.pulled != pulled {
+                    entry.id = id;
+                    entry.size = size;
+                    entry.pulled = pulled;
+                    changed = true;
+                }
+            }
+            None => {
+                entries.insert(
+                    digest.clone(),
+                    Entry {
+                        id,
+                        digest,
+                        size,
+                        last_used_at: now,
+                        pulled,
+                    },
+                );
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// A read-only projection of an [`Entry`] plus its pinned bit, the pure input
 /// to [`eviction_candidates`] (docker-executor.md §7).
 struct EntryView {
     digest: String,
     last_used_at: Timestamp,
     pinned: bool,
+    pulled: bool,
 }
 
 /// One planned eviction. `mandatory` evictions run unconditionally;
@@ -1115,14 +1208,15 @@ struct Candidate {
 /// lives in [`ImageCache::sweep`], driven by actual reclamation rather than
 /// planned sizes.
 ///
-/// Rules: **pinned images are never candidates** (and [`ImageCache::evict`]
-/// rechecks under the image lock). `Ok` → entries idle at or past `ttl`,
-/// mandatory. `High` → those TTL-expired entries first (mandatory), then every
-/// other unpinned entry most-stale-first (conditional — the sweep stops once
-/// below the high-water mark, or exhausts them when it has no local reading).
-/// `Critical` → every unpinned entry, mandatory (§9 "sweep to floor"). All
-/// tiers order most-stale-first so partial progress frees the longest-idle
-/// images first.
+/// Rules: **pinned images, and images this agent did not pull, are never
+/// candidates** at any pressure level (and [`ImageCache::evict`] rechecks both
+/// under the image lock). "Unpinned" below means unpinned and ours. `Ok` →
+/// entries idle at or past `ttl`, mandatory. `High` → those TTL-expired entries
+/// first (mandatory), then every other unpinned entry most-stale-first
+/// (conditional — the sweep stops once below the high-water mark, or exhausts
+/// them when it has no local reading). `Critical` → every unpinned entry,
+/// mandatory (§9 "sweep to floor"). All tiers order most-stale-first so partial
+/// progress frees the longest-idle images first.
 fn eviction_candidates(
     entries: Vec<EntryView>,
     now: Timestamp,
@@ -1130,7 +1224,10 @@ fn eviction_candidates(
     pressure: DiskPressure,
 ) -> Vec<Candidate> {
     let expired = |entry: &EntryView| now.duration_since(entry.last_used_at) >= ttl;
-    let mut unpinned: Vec<EntryView> = entries.into_iter().filter(|entry| !entry.pinned).collect();
+    let mut unpinned: Vec<EntryView> = entries
+        .into_iter()
+        .filter(|entry| entry.pulled && !entry.pinned)
+        .collect();
     unpinned.sort_by_key(|entry| entry.last_used_at);
     match pressure {
         DiskPressure::Ok => unpinned
@@ -1216,8 +1313,9 @@ fn remove_pin(
 }
 
 /// Load the state file lossily (docker-executor.md §7): a missing, unreadable,
-/// or corrupt file yields an empty map (logged at info), never an error — it is
-/// rebuilt from `docker image ls` by the reconcile in [`ImageCache::recover`].
+/// or corrupt file yields an empty map (logged at info), never an error. The
+/// reconcile in [`ImageCache::recover`] then tracks the local images afresh, but
+/// owns none of them: who pulled what is recorded only here.
 fn load_state(path: Option<&Path>) -> HashMap<String, Entry> {
     let Some(path) = path else {
         return HashMap::new();
@@ -1266,6 +1364,7 @@ mod tests {
             digest: digest.to_string(),
             last_used_at: at(last_used_secs),
             pinned,
+            pulled: true,
         }
     }
 
@@ -1297,6 +1396,23 @@ mod tests {
     fn pinned_image_past_ttl_survives() {
         let entries = vec![view("d", 0, true)];
         assert!(eviction_candidates(entries, at(100_000), TTL, DiskPressure::Ok).is_empty());
+    }
+
+    #[test]
+    fn images_we_did_not_pull_are_never_candidates() {
+        for pressure in [DiskPressure::Ok, DiskPressure::High, DiskPressure::Critical] {
+            let foreign = EntryView {
+                pulled: false,
+                ..view("theirs", 0, false)
+            };
+            let plan = eviction_candidates(
+                vec![foreign, view("ours", 0, false)],
+                at(100_000),
+                TTL,
+                pressure,
+            );
+            assert_eq!(digests(&plan), vec!["ours"], "{pressure:?}");
+        }
     }
 
     // ---- pressure ordering (docker-executor.md §7, §9) ---------------------
@@ -1372,6 +1488,7 @@ mod tests {
                 digest: "d".into(),
                 size: ByteSize::from_bytes(1),
                 last_used_at: at(0),
+                pulled: true,
             },
         );
         let a = AllocationId::new();
@@ -1431,6 +1548,7 @@ mod tests {
             digest: "busybox@sha256:def".into(),
             size: ByteSize::from_mib(4),
             last_used_at: at(12_345),
+            pulled: true,
         };
         let ser = SerEntry::from(&entry);
         let json = serde_json::to_vec(&vec![ser]).unwrap();
@@ -1440,6 +1558,130 @@ mod tests {
         assert_eq!(rebuilt.digest, entry.digest);
         assert_eq!(rebuilt.size, entry.size);
         assert_eq!(rebuilt.last_used_at, entry.last_used_at);
+        assert!(rebuilt.pulled, "ownership survives a restart");
+    }
+
+    #[test]
+    fn state_file_without_ownership_claims_nothing() {
+        // The pre-#213 format listed every image in the engine, the user's
+        // included. Reading it as "ours" would delete them on upgrade.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image-cache.json");
+        std::fs::write(
+            &path,
+            br#"[{"id":"sha256:a","digest":"d","size_bytes":1,"last_used_at_us":0}]"#,
+        )
+        .unwrap();
+        assert!(load_state(Some(&path)).is_empty());
+    }
+
+    // ---- ownership across a reconcile (issue #213) -------------------------
+
+    fn entry(id: &str, digest: &str, last_used_secs: i64, pulled: bool) -> Entry {
+        Entry {
+            id: id.to_string(),
+            digest: digest.to_string(),
+            size: ByteSize::from_bytes(1),
+            last_used_at: at(last_used_secs),
+            pulled,
+        }
+    }
+
+    fn tracked(entries: Vec<Entry>) -> HashMap<String, Entry> {
+        entries
+            .into_iter()
+            .map(|entry| (entry.digest.clone(), entry))
+            .collect()
+    }
+
+    /// `last_used_at` per digest, as `reconcile` snapshots it before listing.
+    fn snapshot(entries: &HashMap<String, Entry>) -> HashMap<String, Timestamp> {
+        entries
+            .iter()
+            .map(|(digest, entry)| (digest.clone(), entry.last_used_at))
+            .collect()
+    }
+
+    fn listing(images: &[(&str, &str)]) -> HashMap<String, (String, ByteSize)> {
+        images
+            .iter()
+            .map(|(digest, id)| {
+                (
+                    digest.to_string(),
+                    (id.to_string(), ByteSize::from_bytes(1)),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reconcile_tracks_foreign_images_without_owning_them() {
+        let mut entries = tracked(vec![entry("ours", "d1", 0, true)]);
+        let before = snapshot(&entries);
+        let local = listing(&[("d1", "ours"), ("d2", "theirs")]);
+        assert!(reconcile_entries(&mut entries, &before, local, at(10)));
+        assert!(entries["d1"].pulled);
+        assert_eq!(entries["d1"].last_used_at, at(0), "the TTL clock is kept");
+        assert!(!entries["d2"].pulled);
+    }
+
+    #[test]
+    fn reconcile_ownership_follows_the_image_id() {
+        // "ours" moved to a new digest key; its old key now names another image.
+        let mut entries = tracked(vec![entry("ours", "d1", 0, true)]);
+        let before = snapshot(&entries);
+        let local = listing(&[("d1", "theirs"), ("d2", "ours")]);
+        reconcile_entries(&mut entries, &before, local, at(10));
+        assert!(!entries["d1"].pulled);
+        assert!(entries["d2"].pulled);
+    }
+
+    #[test]
+    fn reconcile_forgets_an_image_that_is_gone() {
+        // So if the user later brings the same image back, it is theirs.
+        let mut entries = tracked(vec![entry("ours", "d", 0, true)]);
+        let before = snapshot(&entries);
+        assert!(reconcile_entries(
+            &mut entries,
+            &before,
+            HashMap::new(),
+            at(10)
+        ));
+        assert!(entries.is_empty());
+        let before = snapshot(&entries);
+        reconcile_entries(&mut entries, &before, listing(&[("d", "ours")]), at(20));
+        assert!(!entries["d"].pulled);
+    }
+
+    #[test]
+    fn reconcile_keeps_a_pull_that_finished_during_the_listing() {
+        // Neither a new entry nor a re-pulled (re-stamped) one is in the stale
+        // listing; dropping either would lose the claim permanently.
+        let mut entries = tracked(vec![entry("repulled", "d1", 0, true)]);
+        let before = snapshot(&entries);
+        entries.insert("d1".to_string(), entry("repulled", "d1", 5, true));
+        entries.insert("d2".to_string(), entry("new", "d2", 5, true));
+        assert!(!reconcile_entries(
+            &mut entries,
+            &before,
+            HashMap::new(),
+            at(10)
+        ));
+        assert!(entries["d1"].pulled && entries["d2"].pulled);
+    }
+
+    #[tokio::test]
+    async fn re_resolving_a_pulled_image_keeps_the_claim() {
+        let cache = test_cache(1);
+        let mut fetched = fake_fetched("d");
+        cache.record(&fetched);
+        assert!(!cache.lock_state().entries["d"].pulled);
+        fetched.pulled = true;
+        cache.record(&fetched);
+        // The next start finds it present, so that resolution pulled nothing.
+        fetched.pulled = false;
+        cache.record(&fetched);
+        assert!(cache.lock_state().entries["d"].pulled);
     }
 
     #[test]
@@ -1507,6 +1749,7 @@ mod tests {
                 ..Default::default()
             },
             digest: digest.to_string(),
+            pulled: false,
         }
     }
 

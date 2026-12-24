@@ -123,6 +123,17 @@ that the image reference still goes through the mirror.
   More generally, any docker-executor test that stops a container and reads
   its logs back must allow that boundary-second replay, in both shapes.
 
+- **`ttl_eviction_removes_image` broke other docker tests' starts**
+  (issue #185) — the victim failed with a daemon 500, `failed to get digest
+  sha256:…: no such file or directory`. The TTL test's sweep evicted every
+  idle image on the shared daemon. An image removed between another
+  executor's resolve and its create has no container yet, so the daemon's
+  in-use `409` does not protect it, and the other executor's pin is not
+  visible to the sweep. Fixed in the product by issue #213: an agent evicts
+  only images it pulled itself. A docker test that asserts an eviction must
+  therefore use a dedicated image and remove it first, so that its own
+  executor pulls it (CI pre-pulls every image).
+
 ## Filing a new flake
 
 If you've confirmed (via fresh dispatch, not a rerun) that a failure is a
