@@ -9,6 +9,7 @@ import {
   EmptyState,
   EntityLabel,
   IdLink,
+  JobLink,
   outcomePill,
   PageHeader,
   StatePill,
@@ -330,8 +331,7 @@ function JobsTable({ jobs }: { jobs: JobSummary[] }) {
               className="cursor-pointer"
             >
               <TableCell onClick={(e) => e.stopPropagation()} className="w-px">
-                <IdLink id={job.id} />
-                <JobNameLine metadata={job.metadata} />
+                <JobLink id={job.id} metadata={job.metadata} />
               </TableCell>
               <TableCell>
                 <StatePill state={phase} />
@@ -367,23 +367,6 @@ function JobsTable({ jobs }: { jobs: JobSummary[] }) {
         })}
       </TableBody>
     </Table>
-  )
-}
-
-/**
- * The well-known `name` key (ADR 0042) under the id. An empty `name` is
- * ignored, exactly as the ADR prescribes for the title.
- */
-function JobNameLine({ metadata }: { metadata: JobSummary['metadata'] }) {
-  const name = metadata.name
-  if (!name) return null
-  return (
-    <span
-      className="mt-0.5 block max-w-[18rem] truncate text-xs text-muted-foreground"
-      title={name}
-    >
-      {name}
-    </span>
   )
 }
 

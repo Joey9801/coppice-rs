@@ -68,13 +68,17 @@ and the executor never read it.
 Keys are free-form, but the UI gives some a meaning:
 
 - `name` — used as the job's title wherever a title is shown, with the job
-  id demoted to a subtitle. An empty `name` is ignored.
+  id demoted to a subtitle. A blank `name` is ignored.
+- `description` — free text shown under the job page's title, line breaks
+  preserved. It is plain text, not Markdown. A blank `description` is
+  ignored.
 
-Any other value is rendered by shape, not by key: an `http://` or
-`https://` URL becomes an external link, and a typed Coppice id (ADR
-0024's `<prefix>-<uuid>` form) becomes an `IdLink` to that object's page
-where one exists (jobs, nodes, quota entities). Everything else is plain
-text.
+Values are otherwise rendered by shape, not by key, and `description` gets
+the same treatment: an `http://` or `https://` URL becomes an external
+link, and a typed Coppice id (ADR 0024's `<prefix>-<uuid>` form) becomes a
+link to that object's page where one exists (jobs, nodes, quota entities),
+whether it is the whole value or sits inside longer text. No other URL
+scheme is ever linked. Everything else is plain text.
 
 ### Mutation
 
@@ -154,11 +158,14 @@ further leaf if a real need appears, without touching the model.
   `coppice job status` prints the map; `coppice job metadata <job> --set
   k=v … --unset k … [--replace]` proposes the patch or replacement;
   `coppice job list` gains `--metadata-key k` and `--metadata-equals k=v`.
-- **Web UI:** the job page is titled by `name`, shows a metadata card with
-  the shape-based rendering above and an inline editor (add, edit, remove
-  a key) driven by the patch endpoint; the jobs list shows the name under
-  the id and its filter bar grows a key and value pair (value empty means
-  presence).
+- **Web UI:** the job page is titled by `name`, with the `description` and
+  the first few other entries beneath it as `key | value` chips. A chip
+  links to its URL or object, or else to the jobs list filtered by that
+  entry. A metadata card lists every entry in a table with the shape-based
+  rendering above, and adds, edits and removes keys in place through the
+  patch endpoint. Job tables show the name as the link with the id under
+  it, and the jobs list's filter bar grows a key and value pair (value
+  empty means presence).
 
 ## Consequences
 

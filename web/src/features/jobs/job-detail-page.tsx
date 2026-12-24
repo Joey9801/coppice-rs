@@ -11,7 +11,10 @@ import {
   type QuotaEntityView,
 } from '@/api/types'
 import { useJob, useJobLogs } from '@/api/queries'
-import { formatMultiplier, formatTimestamp } from '@/lib/format'
+import { formatMultiplier, formatTimestamp, shortId } from '@/lib/format'
+import { jobDescription, jobTitle } from '@/lib/job-metadata'
+import { useDocumentTitle } from '@/lib/use-document-title'
+import { cn } from '@/lib/utils'
 import {
   CopyButton,
   EmptyState,
@@ -27,17 +30,13 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { JobAccrualPanel } from './job-accrual-panel'
 import { JobAttemptsCard } from './job-attempts-card'
 import { JobCostCard } from './job-cost-card'
+import { JobDescription } from './job-description'
 import { JobMetadataCard } from './job-metadata-card'
 import { JobQueuePanel } from './job-queue-panel'
 import { JobSpecCard } from './job-spec-card'
 import { JobTimelineCard } from './job-timeline'
 import { JobUsageSection } from './job-usage-section'
-
-/** `metadata.name` when it is a non-empty, usable job title (ADR 0042). */
-function jobDisplayName(job: JobDetail): string | null {
-  const name = job.metadata.name
-  return name && name.trim() !== '' ? name : null
-}
+import { MetadataChips } from './metadata-chips'
 
 export function JobDetailPage({ jobId }: { jobId: JobId }) {
   const job = useJob(jobId)
@@ -79,7 +78,9 @@ export function JobDetailPage({ jobId }: { jobId: JobId }) {
 
   if (!job.data) return null
 
-  return <JobDetailView job={job.data} />
+  // Keyed so a link to another job starts fresh instead of inheriting an open
+  // metadata draft.
+  return <JobDetailView key={job.data.id} job={job.data} />
 }
 
 /**
@@ -92,7 +93,9 @@ export function JobDetailPage({ jobId }: { jobId: JobId }) {
 function JobDetailView({ job }: { job: JobDetail }) {
   const attempt = jobCurrentAttempt(job)
   const phase = derivePhase(job.state, attempt?.state ?? null)
-  const displayName = jobDisplayName(job)
+  const title = jobTitle(job.metadata)
+  const description = jobDescription(job.metadata)
+  useDocumentTitle(title ?? shortId(job.id))
 
   return (
     <div>
@@ -101,17 +104,18 @@ function JobDetailView({ job }: { job: JobDetail }) {
       <PageHeader
         title={
           <span className="flex flex-wrap items-center gap-2.5">
-            <span className={displayName ? 'text-lg break-all' : 'font-mono text-lg break-all'}>
-              {displayName ?? job.id}
+            <span className={cn('min-w-0 wrap-anywhere', title == null && 'font-mono text-lg')}>
+              {title ?? job.id}
             </span>
+            {title == null ? <CopyButton value={job.id} /> : null}
             <StatePill state={phase} />
           </span>
         }
         description={
           <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
-            {displayName ? (
-              <span className="inline-flex items-center gap-1 whitespace-nowrap">
-                <span className="font-mono text-xs">{job.id}</span>
+            {title != null ? (
+              <span className="inline-flex items-center gap-1">
+                <span className="font-mono text-xs wrap-anywhere">{job.id}</span>
                 <CopyButton value={job.id} />
               </span>
             ) : null}
@@ -120,7 +124,10 @@ function JobDetailView({ job }: { job: JobDetail }) {
             <TimeAgo t={job.submittedAt} />
           </span>
         }
-      />
+      >
+        {description != null ? <JobDescription text={description} /> : null}
+        <MetadataChips metadata={job.metadata} />
+      </PageHeader>
 
       <div className="space-y-4">
         {/* Terminal Aborted jobs carry the reason in the timeline; the

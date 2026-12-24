@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest'
+import type { JobMetadata } from '@/api/types'
 import {
   JOB_METADATA_MAX_KEYS,
   JOB_METADATA_MAX_VALUE_BYTES,
+  jobDescription,
+  jobTitle,
+  otherMetadata,
   utf8ByteLength,
   validateMetadataKey,
   validateMetadataMap,
@@ -62,5 +66,32 @@ describe('validateMetadataMap', () => {
 
   it('names the offending key in a value error', () => {
     expect(validateMetadataMap({ ticket: 'x'.repeat(2000) })).toMatch(/^ticket: /)
+  })
+})
+
+describe('well-known keys', () => {
+  it('reads name and description as written', () => {
+    const metadata = { name: 'nightly', description: ' two\nlines ' }
+    expect(jobTitle(metadata)).toBe('nightly')
+    expect(jobDescription(metadata)).toBe(' two\nlines ')
+  })
+
+  it('ignores an absent or blank one', () => {
+    const blank: JobMetadata[] = [
+      {},
+      { name: '', description: '' },
+      { name: ' ', description: '\n' },
+    ]
+    for (const metadata of blank) {
+      expect(jobTitle(metadata)).toBeNull()
+      expect(jobDescription(metadata)).toBeNull()
+    }
+  })
+
+  it('leaves them out of the remaining entries, which are sorted', () => {
+    expect(otherMetadata({ zeta: '1', name: 'n', description: 'd', alpha: '' })).toEqual([
+      ['alpha', ''],
+      ['zeta', '1'],
+    ])
   })
 })
