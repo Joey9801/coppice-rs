@@ -1078,9 +1078,10 @@ export class MockWorld {
    * the whole world still stays byte-for-byte reproducible from a seed, and
    * unrelated generators are untouched by this addition. Roughly 40% of
    * jobs carry none at all; the rest mix a `name`, a `ticket` URL, a
-   * `retry_of`/`pinned_node` reference to an already-minted job/node, and a
-   * plain-text `owner` — enough shapes to exercise every rendering rule
-   * (URL link, `IdLink`, plain text) in the UI.
+   * `retry_of`/`pinned_node` reference to an already-minted job/node, a
+   * plain-text `owner`, a `description` and, now and then, a pipeline's worth
+   * of extra keys — enough shapes to exercise every rendering rule (whole
+   * and embedded links, long and multi-line text, overflowing chips).
    */
   private makeMetadata(jobId: string): JobMetadata {
     const rng = new Rng(hashSeed(jobId + 'metadata'))
@@ -1107,6 +1108,33 @@ export class MockWorld {
     }
     if (rng.bool(0.3)) {
       metadata.owner = rng.pick(['data-platform', 'ml-infra', 'search-relevance', 'billing'])
+    }
+    if (rng.bool(0.3)) {
+      metadata.description = rng.pick([
+        () => 'Nightly refresh of the ranking model on the last 30 days of clicks.',
+        () =>
+          `Checks the fix for the out-of-memory failure in ${rng.pick([...this.jobs.keys(), jobId])}. ` +
+          'Background: https://wiki.example.com/runbooks/oom-triage.',
+        () =>
+          'Backfills the events table after the schema change.\n\n' +
+          'Safe to abort: each partition is written once and skipped if present.\n' +
+          'Partitions are taken newest first, so dashboards recover before the archive does.\n' +
+          'Ask in #data-platform before you raise the priority.',
+      ])()
+    }
+    if (rng.bool(0.15)) {
+      metadata.dataset = 's3://example-datasets/clickstream/v7/region=eu-west-1/date=2026-01-02'
+      metadata.experiment = `exp-${rng.int(100, 999)}`
+      metadata['git.branch'] = rng.pick(['main', 'fix/oom-on-restore', 'feat/wider-context'])
+      metadata['git.commit'] = `https://git.example.com/ml/pipelines/commit/${hashSeed(jobId)
+        .toString(16)
+        .padStart(8, '0')
+        .repeat(5)}`
+      metadata['pipeline.run'] = `run-${rng.int(1000, 9999)}`
+      metadata['pipeline.stage'] = rng.pick(['extract', 'train', 'evaluate'])
+      metadata.notes =
+        'Loss diverged twice above a learning rate of 3e-4, so this run warms up over 2000 steps ' +
+        'and clips gradients at 1.0. Compare the validation curve at step 40k before promoting it.'
     }
     return metadata
   }
