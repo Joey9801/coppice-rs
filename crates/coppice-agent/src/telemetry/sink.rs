@@ -43,7 +43,7 @@ pub trait LogSink: Send + Sync {
 }
 
 /// Which telemetry stream a sink instance consumes (docker-executor.md §8.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SinkKind {
     /// Periodic resource [`MetricSample`]s (§8.1).
@@ -60,7 +60,7 @@ pub enum SinkKind {
 /// [[telemetry.sinks]]
 /// type      = "filesystem"          # the only v1 variant
 /// kinds     = ["metrics", "logs"]
-/// retention = "60m"
+/// retention = "72h"
 /// # dir defaults to <data_dir>/telemetry
 /// ```
 ///
@@ -84,8 +84,10 @@ pub struct FilesystemSinkConfig {
     /// duplicates (see [`SinkConfig::validate`]).
     pub kinds: Vec<SinkKind>,
 
-    /// How long after an attempt ends its segments are kept before the normal
-    /// retention sweep deletes them (§8.4). Must be nonzero. Default 60m.
+    /// The most an attempt's segments are kept after it ends (§8.4); the disk
+    /// budget may take them sooner. Must be nonzero. Default 72h, matching the
+    /// default `terminal_retention`: past that the job's record is gone and
+    /// nobody can ask for them.
     #[serde(default = "default_retention", with = "humantime_serde")]
     pub retention: std::time::Duration,
 
@@ -127,8 +129,8 @@ impl FilesystemSinkConfig {
     }
 }
 
-fn default_retention() -> std::time::Duration {
-    std::time::Duration::from_secs(60 * 60)
+pub(crate) fn default_retention() -> std::time::Duration {
+    std::time::Duration::from_secs(72 * 60 * 60)
 }
 
 #[cfg(test)]
@@ -179,7 +181,7 @@ kinds = ["logs"]
         .expect("should parse");
         let SinkConfig::Filesystem(fs) = config;
         assert_eq!(fs.retention, default_retention());
-        assert_eq!(fs.retention, std::time::Duration::from_secs(60 * 60));
+        assert_eq!(fs.retention, std::time::Duration::from_secs(72 * 60 * 60));
         assert_eq!(fs.dir, None);
     }
 

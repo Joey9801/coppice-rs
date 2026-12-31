@@ -23,6 +23,7 @@
 
 pub mod fs_sink;
 pub mod hub;
+mod reclaim;
 pub mod sink;
 
 use std::path::{Path, PathBuf};
@@ -39,6 +40,8 @@ pub use fs_sink::{
     StoredLogChunk,
 };
 pub use hub::{HubSink, SinkInstance, TelemetryHub};
+pub use reclaim::{AttemptOutcome, BudgetConfig, ReclaimCause, ScoreConfig};
+pub(crate) use sink::default_retention;
 pub use sink::{FilesystemSinkConfig, LogSink, MetricsSink, SinkConfig, SinkKind};
 
 // ---- construction from config (docker-executor.md §8.3, §8.4) -----------
@@ -79,16 +82,18 @@ pub struct Telemetry {
 ///
 /// For each configured filesystem sink this opens a [`FilesystemSink`] (rooted
 /// at the entry's `dir`, else `<data_dir>/telemetry`), spawns its retention
-/// janitor over the shared pressure signal (§8.4/§9), and registers it with the
-/// hub for the streams its `kinds` list. The segment-roll and live-retention
-/// knobs are node-wide `[telemetry]` policy; only `retention` is per-sink. A
-/// config with zero sinks yields a hub with no queues — appends become no-ops,
-/// which is how an operator disables job telemetry (§8.3).
+/// janitor over `pressure` (§8.4/§9), and registers it with the hub for the
+/// streams its `kinds` list. `marks` are the disk-usage marks its budget shrinks
+/// between. `pressure` is the level the image cache has finished sweeping at,
+/// not the raw monitor signal, so images go first. The segment-roll,
+/// live-retention, budget and score knobs are node-wide `[telemetry]` policy;
+/// only `retention` is per-sink. A config with zero sinks yields a hub with no
+/// queues — appends become no-ops, which is how an operator disables job
+/// telemetry (§8.3).
 pub async fn build(
     config: &crate::config::TelemetryConfig,
     data_dir: &Path,
-    pressure_paths: Vec<PathBuf>,
-    high_pct: u8,
+    marks: crate::config::PressureConfig,
     pressure: watch::Receiver<DiskPressure>,
 ) -> anyhow::Result<Telemetry> {
     let mut stores = Vec::new();
@@ -145,8 +150,9 @@ pub async fn build(
                     segment_max_age: Duration::from(config.segment_max_age),
                     retention: Duration::from(fs.retention),
                     live_retention: Duration::from(config.live_retention),
-                    pressure_paths: pressure_paths.clone(),
-                    high_pct,
+                    budget: config.budget,
+                    score: config.score,
+                    pressure: marks,
                 };
                 let sink = FilesystemSink::new(options).await?;
                 janitors.push(spawn_retention_janitor(sink.clone(), pressure.clone()));
@@ -334,7 +340,7 @@ mod tests {
             ..Default::default()
         };
         let (tx, rx) = watch::channel(DiskPressure::Ok);
-        let telemetry = build(&config, data_dir, vec![data_dir.to_path_buf()], 90, rx).await;
+        let telemetry = build(&config, data_dir, Default::default(), rx).await;
         (telemetry, tx)
     }
 

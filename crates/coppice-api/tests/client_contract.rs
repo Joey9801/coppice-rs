@@ -960,6 +960,8 @@ fn log_read_models_round_trip_through_the_client() {
             availability,
             truncated: true,
             earliest_available_at: Some(ts(500_000)),
+            reclaimed: (availability == dto::LogAvailability::Expired)
+                .then_some(dto::ReclaimCause::DiskSpace),
             reason,
         };
         round_trip::<dto::LogSourceRecord, client::LogSourceRecord>(&source);
@@ -972,6 +974,7 @@ fn log_read_models_round_trip_through_the_client() {
         availability: dto::LogAvailability::Unreachable,
         truncated: false,
         earliest_available_at: None,
+        reclaimed: None,
         reason: Some("node decommissioned".to_string()),
     });
 
@@ -985,6 +988,7 @@ fn log_read_models_round_trip_through_the_client() {
             availability: dto::LogAvailability::Available,
             truncated: false,
             earliest_available_at: None,
+            reclaimed: None,
             reason: None,
         }],
         next_cursor: Some("v1:desc:attempt-x:50:0".to_string()),
@@ -1035,6 +1039,8 @@ fn usage_read_models_round_trip_through_the_client() {
             availability,
             truncated: true,
             earliest_available_at: Some(ts(500_000)),
+            reclaimed: (availability == dto::UsageAvailability::Expired)
+                .then_some(dto::ReclaimCause::DiskSpace),
             reason,
         };
         round_trip::<dto::UsageSourceRecord, client::UsageSourceRecord>(&source);
@@ -1049,6 +1055,7 @@ fn usage_read_models_round_trip_through_the_client() {
                 availability: dto::UsageAvailability::NotStarted,
                 truncated: false,
                 earliest_available_at: None,
+                reclaimed: None,
                 reason: None,
             }],
             next_cursor: Some("v1:asc:attempt-x:100:0".to_string()),
@@ -1982,6 +1989,10 @@ fn every_server_wire_enum_variant_is_known_to_the_client() {
             dto::LogAvailability::Unreachable,
             dto::LogAvailability::NotStarted,
         ]
+    );
+    assert_known_variants!(
+        client::ReclaimCause,
+        [dto::ReclaimCause::Age, dto::ReclaimCause::DiskSpace]
     );
     assert_known_variants!(
         client::UsageAvailability,

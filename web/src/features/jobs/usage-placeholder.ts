@@ -7,18 +7,17 @@ export interface UsagePlaceholder {
 }
 
 /**
- * Why an attempt has nothing to chart. The server's per-attempt verdict
- * alone cannot say: a node answers `expired` both for samples it has deleted
- * and for samples it never wrote. The attempt's own stamps settle whether it
- * ran and whether it still is running. Beyond that the cause depends on each
- * agent's settings (sampling period, retention, whether it collects metrics at
- * all), which the UI does not know, so it gives the run's length and the
- * possible causes rather than picking one.
+ * Why an attempt has nothing to chart. The attempt's own stamps settle whether
+ * it ran and whether it still is running. A node that deleted the samples says
+ * why, for as long as it remembers. Otherwise `expired` covers both samples
+ * deleted long ago and samples never written, which depends on agent settings
+ * the UI does not know, so it gives the run's length and the possible causes
+ * rather than picking one.
  */
 export function usagePlaceholder(
   job: Pick<JobDetail, 'state' | 'queue'>,
   attempt: AttemptView | null,
-  source: Pick<UsageSourceRecord, 'availability' | 'reason'> | null,
+  source: Pick<UsageSourceRecord, 'availability' | 'reclaimed' | 'reason'> | null,
 ): UsagePlaceholder {
   if (attempt === null || attempt.startedAt === null) {
     if (attempt?.state === 'Terminal') {
@@ -53,6 +52,18 @@ export function usagePlaceholder(
       : `This attempt ran for ${formatDuration(
           Math.max(0, (attempt.endedAt.getTime() - attempt.startedAt.getTime()) / 1000),
         )}`
+  if (source?.reclaimed === 'age') {
+    return {
+      title: 'Usage samples deleted',
+      description: `${ran}. Its node has since deleted the samples, at the end of their retention.`,
+    }
+  }
+  if (source?.reclaimed === 'disk_space') {
+    return {
+      title: 'Usage samples deleted',
+      description: `${ran}. Its node deleted the samples early, to free disk space.`,
+    }
+  }
   return {
     title: 'No usage samples',
     description: `${ran}, but its node holds no samples for it. It may have ended before it was sampled, the samples may have been deleted by retention or to free disk space, or the node may not collect them.`,

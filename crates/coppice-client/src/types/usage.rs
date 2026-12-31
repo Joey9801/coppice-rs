@@ -16,7 +16,7 @@ use crate::time::Timestamp;
 // endpoints — one enum, reused, rather than two identical ones. Only each
 // endpoint's *default* differs (logs: desc, usage: asc), which is why
 // `LogOrder` does not derive `Default`; see its own docs.
-use super::logs::LogOrder;
+use super::logs::{LogOrder, ReclaimCause};
 
 /// The availability verdict for one attempt's samples — the metrics
 /// twin of [`super::LogAvailability`], with identical verdicts and
@@ -41,9 +41,9 @@ pub enum UsageAvailability {
     /// Samples were returned (possibly zero within the requested
     /// range); see the source record's `truncated`.
     Available,
-    /// The attempt ran, but its telemetry has fallen out of retention
-    /// (or was never captured — indistinguishable from the client's
-    /// side, and the answer is the same: gone).
+    /// The attempt ran, but its telemetry was deleted or never captured;
+    /// the source record's `reclaimed` says why it was deleted, when that is
+    /// known.
     Expired,
     /// No advertised endpoint, a dial/deadline failure, or the node
     /// that ran the attempt is no longer in the cluster; the source
@@ -118,12 +118,17 @@ pub struct UsageSourceRecord {
     /// The verdict.
     pub availability: UsageAvailability,
     /// True when older samples the client asked for have already been
-    /// pruned: the store's oldest retained instant lies inside the
-    /// requested range.
+    /// deleted: the node has lost the start of this attempt's, and this page
+    /// reaches back to it. A walk over several pages is truncated if any of
+    /// them is.
     pub truncated: bool,
     /// The store's oldest retained instant for this attempt, when known;
     /// advisory.
     pub earliest_available_at: Option<Timestamp>,
+    /// Why the node deleted this attempt's data. `None` unless `expired`, and
+    /// then `None` when the node has no record of deleting any: it was never
+    /// captured, or was deleted too long ago to remember.
+    pub reclaimed: Option<ReclaimCause>,
     /// Human-readable detail for an `expired`/`unreachable`/`not_started`
     /// verdict; `null` for a plain `available`.
     pub reason: Option<String>,

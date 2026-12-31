@@ -2618,6 +2618,25 @@ impl LogStreamName {
     }
 }
 
+/// Why a node deleted an attempt's logs or usage samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReclaimCause {
+    /// They reached the end of the node's retention.
+    Age,
+    /// They were deleted before then, to free disk space.
+    DiskSpace,
+}
+
+impl From<crate::ReclaimCause> for ReclaimCause {
+    fn from(cause: crate::ReclaimCause) -> ReclaimCause {
+        match cause {
+            crate::ReclaimCause::Age => ReclaimCause::Age,
+            crate::ReclaimCause::DiskSpace => ReclaimCause::DiskSpace,
+        }
+    }
+}
+
 /// The availability verdict for one attempt — the join of replicated state
 /// (which attempts exist and where they ran) with the agent's answer (what
 /// data still exists), per ADR 0034's honesty semantics.
@@ -2627,8 +2646,8 @@ pub enum LogAvailability {
     /// Chunks returned (possibly zero within the range). See `truncated`.
     Available,
     /// The node answered `UnknownAttempt`: replicated state proves the attempt
-    /// ran there, so its telemetry has fallen out of retention (or was never
-    /// written — indistinguishable on-node, and the answer is the same: gone).
+    /// ran there, so its telemetry was deleted or never written. The source
+    /// record's `reclaimed` says why it was deleted, when the node knows.
     Expired,
     /// No advertised endpoint, a dial/deadline failure, or the node record is
     /// gone (decommissioned / autoscaled away). `reason` carries the detail.
@@ -2664,12 +2683,17 @@ pub struct LogSourceRecord {
     /// itself is missing from replicated state, so no node is known.
     pub node: Option<NodeId>,
     pub availability: LogAvailability,
-    /// True when older lines the client asked for have been pruned: the
-    /// store's `earliest_at` lies inside the requested range.
+    /// True when older lines the client asked for have been deleted: the store
+    /// has lost the start of this attempt's, and this page reaches back to it. A
+    /// walk over several pages is truncated if any of them is.
     pub truncated: bool,
     /// The store's oldest retained instant for this attempt, when known;
     /// advisory.
     pub earliest_available_at: Option<Timestamp>,
+    /// Why the node deleted this attempt's data. `null` unless `expired`, and
+    /// then `null` when the node has no record of deleting any: it was never
+    /// written, or was deleted too long ago to remember.
+    pub reclaimed: Option<ReclaimCause>,
     /// Human-readable detail for an `expired`/`unreachable`/`not_started`
     /// verdict; `null` for a plain `available`.
     pub reason: Option<String>,
@@ -2830,8 +2854,8 @@ pub enum UsageAvailability {
     /// Samples returned (possibly zero within the range). See `truncated`.
     Available,
     /// The node answered `UnknownAttempt`: replicated state proves the attempt
-    /// ran there, so its telemetry has fallen out of retention (or was never
-    /// written — indistinguishable on-node, and the answer is the same: gone).
+    /// ran there, so its telemetry was deleted or never written. The source
+    /// record's `reclaimed` says why it was deleted, when the node knows.
     Expired,
     /// No advertised endpoint, a dial/deadline failure, or the node record is
     /// gone (decommissioned / autoscaled away). `reason` carries the detail.
@@ -2886,12 +2910,17 @@ pub struct UsageSourceRecord {
     /// is missing from replicated state, so no node is known.
     pub node: Option<NodeId>,
     pub availability: UsageAvailability,
-    /// True when older samples the client asked for have been pruned: the
-    /// store's `earliest_at` lies inside the requested range.
+    /// True when older samples the client asked for have been deleted: the store
+    /// has lost the start of this attempt's, and this page reaches back to it. A
+    /// walk over several pages is truncated if any of them is.
     pub truncated: bool,
     /// The store's oldest retained instant for this attempt, when known;
     /// advisory.
     pub earliest_available_at: Option<Timestamp>,
+    /// Why the node deleted this attempt's data. `null` unless `expired`, and
+    /// then `null` when the node has no record of deleting any: it was never
+    /// written, or was deleted too long ago to remember.
+    pub reclaimed: Option<ReclaimCause>,
     /// Human-readable detail for an `expired`/`unreachable`/`not_started`
     /// verdict; `null` for a plain `available`.
     pub reason: Option<String>,

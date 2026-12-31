@@ -21,9 +21,9 @@ import "coppice/core/v1/ids.proto";
 // Read a bounded page of an attempt's stored telemetry — log chunks or
 // metric samples — from the agent's local telemetry segment store
 // (docker-executor.md §8). Best-effort by construction: on-node retention
-// deletes segments some time after an attempt ends, and the store then
-// answers `UnknownAttempt` — indistinguishable from an attempt that never
-// ran here.
+// deletes segments some time after an attempt ends, or sooner under disk
+// pressure, and the store then answers `UnknownAttempt`, saying which for as
+// long as it remembers.
 service NodeService {
   rpc FetchLogs(FetchLogsRequest) returns (FetchLogsResponse);
   rpc FetchMetrics(FetchMetricsRequest) returns (FetchMetricsResponse);
@@ -94,12 +94,26 @@ message Chunks {
   // existed and were pruned (the API's `truncated` verdict).
   optional int64 earliest_at_us = 3;
   optional int64 latest_at_us = 4;
+  // True when the store has deleted older data from the front of this stream.
+  bool trimmed = 5;
 }
 
-// The store holds no data for this attempt: its segments have fallen out of
-// retention, or telemetry was never written. Empty on purpose — presence of
-// this arm *is* the "gone" signal, and it may grow fields later.
-message UnknownAttempt {}
+// Why a store deleted an attempt's telemetry.
+enum ReclaimCause {
+  // The store has no record of deleting any: it was never written, or was
+  // deleted too long ago to remember.
+  RECLAIM_CAUSE_UNSPECIFIED = 0;
+  // It reached the end of its retention.
+  RECLAIM_CAUSE_AGE = 1;
+  // It was deleted before then, to free disk space.
+  RECLAIM_CAUSE_DISK_SPACE = 2;
+}
+
+// The store holds no data for this attempt: it was deleted, or telemetry was
+// never written. Presence of this arm *is* the "gone" signal.
+message UnknownAttempt {
+  ReclaimCause reclaimed = 1;
+}
 
 // A page request for one attempt's stored metric samples, the metrics twin of
 // `FetchLogsRequest`. Same shape, same semantics: the coordinator has already
@@ -142,6 +156,8 @@ message Samples {
   // samples existed and were pruned (the API's `truncated` verdict).
   optional int64 earliest_at_us = 3;
   optional int64 latest_at_us = 4;
+  // True when the store has deleted older data from the front of this stream.
+  bool trimmed = 5;
 }
 
 // One periodic resource sample for a running container (docker-executor.md

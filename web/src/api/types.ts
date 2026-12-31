@@ -714,6 +714,12 @@ export type TimelineEvent = {
 // deliberate divergence from the `_seconds` duration convention so sub-second
 // deltas between adjacent samples survive.
 
+/**
+ * Why a node deleted an attempt's logs or samples: they reached the end of
+ * their retention, or went early to free disk space.
+ */
+export type ReclaimCause = 'age' | 'disk_space'
+
 export type UsageAvailability = 'available' | 'expired' | 'unreachable' | 'not_started'
 
 export interface UsagePoint {
@@ -739,6 +745,8 @@ export interface UsageSourceRecord {
   /** True when older samples the client asked for had been pruned. */
   truncated: boolean
   earliestAvailableAt: Date | null
+  /** Null unless expired, and then null when the node has no record of deleting any. */
+  reclaimed: ReclaimCause | null
   /** Detail for an expired/unreachable/not_started verdict; null when available. */
   reason: string | null
 }
@@ -1189,6 +1197,8 @@ export interface LogSource {
   availability: 'available' | 'expired' | 'unreachable' | 'not_started'
   truncated: boolean
   earliestAvailableAt: Date | null
+  /** Null unless expired, and then null when the node has no record of deleting any. */
+  reclaimed: ReclaimCause | null
   reason: string | null
 }
 

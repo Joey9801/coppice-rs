@@ -6,14 +6,13 @@
 //! A single shared signal, computed once, keeps every consumer's view of "how
 //! full is the disk" consistent instead of each re-sampling on its own cadence.
 //!
-//! Consumers, in escalation order (§9): under [`DiskPressure::High`] the
-//! telemetry retention sweep runs early (§8.4) and the image cache evicts
-//! ahead of TTL (§7); under [`DiskPressure::Critical`] both sweep to their
-//! floor and the agent refuses new `StartJob`s with a platform `StartError`
-//! rather than wedging the node. The Critical start-refusal and the image-cache
-//! High/Critical eviction consumers ([`bytes_over_pct`], §7) are wired; the
-//! telemetry retention sweep lands in S6. Job kills are **never** driven by host
-//! pressure — only by each job's own disk limit (§6.2).
+//! Consumers, in escalation order (§9): under [`DiskPressure::High`] the image
+//! cache evicts ahead of TTL (§7), and only then does the telemetry budget
+//! start to shrink (§8.4) — images can be pulled again, logs cannot.
+//! Under [`DiskPressure::Critical`] the image cache sweeps to its floor and the
+//! agent refuses new `StartJob`s with a platform `StartError` rather than
+//! wedging the node. Job kills are **never** driven by host pressure — only by
+//! each job's own disk limit (§6.2).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -36,9 +35,10 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 pub enum DiskPressure {
     /// Below the `high` threshold: normal operation.
     Ok,
-    /// At or above `high_pct` used: retention and cache sweep early (§7, §8.4).
+    /// At or above `high_pct` used: images are swept early (§7), then the telemetry
+    /// budget shrinks (§8.4).
     High,
-    /// At or above `critical_pct` used: sweep to floor and refuse new starts.
+    /// At or above `critical_pct` used: sweep images to floor and refuse new starts.
     Critical,
 }
 
@@ -124,6 +124,25 @@ fn sample_path(path: &Path, high_pct: u8, critical_pct: u8) -> nix::Result<DiskP
 pub(crate) fn bytes_over_pct(path: &Path, pct: u8) -> Option<ByteSize> {
     let (total, available) = sample_bytes(path).ok()?;
     Some(bytes_over(total, available, pct))
+}
+
+/// One filesystem's size and usage, as the telemetry budget sees it
+/// (docker-executor.md §8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskReading {
+    /// The filesystem's total size.
+    pub(crate) total: ByteSize,
+    /// Bytes not available to an unprivileged writer.
+    pub(crate) used: ByteSize,
+}
+
+/// Read `path`'s filesystem; `None` on a `statvfs` error.
+pub(crate) fn read_disk(path: &Path) -> Option<DiskReading> {
+    let (total, available) = sample_bytes(path).ok()?;
+    Some(DiskReading {
+        total,
+        used: total.saturating_sub(available),
+    })
 }
 
 /// The pure half of [`bytes_over_pct`]: the minimum bytes to free so that

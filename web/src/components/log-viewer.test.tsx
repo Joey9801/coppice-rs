@@ -91,7 +91,13 @@ describe('log viewer', () => {
 
   it('marks where output moves between attempts and reports only sources with gaps', () => {
     const [a, b] = ['attempt-aaaaaaaa1111', 'attempt-bbbbbbbb2222']
-    const source = { node: null, truncated: false, reason: null, earliestAvailableAt: null }
+    const source = {
+      node: null,
+      truncated: false,
+      reclaimed: null,
+      reason: null,
+      earliestAvailableAt: null,
+    }
     render(
       <LogViewer
         controller={controller({

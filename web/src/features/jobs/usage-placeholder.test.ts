@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { AttemptView, JobState } from '@/api/types'
+import type { AttemptView, JobState, ReclaimCause } from '@/api/types'
 import { usagePlaceholder } from './usage-placeholder'
 
 const at = (seconds: number) => new Date(Date.UTC(2026, 0, 1) + seconds * 1000)
@@ -13,8 +13,10 @@ const done: { state: JobState; queue: null } = { state: { kind: 'Succeeded' }, q
 const source = (
   availability: 'available' | 'expired' | 'unreachable',
   reason: string | null = null,
+  reclaimed: ReclaimCause | null = null,
 ) => ({
   availability,
+  reclaimed,
   reason,
 })
 
@@ -41,6 +43,18 @@ describe('usagePlaceholder', () => {
       expect(title).toBe('No usage samples')
       expect(description).toContain(`ran for ${text}, but`)
       expect(description).toMatch(/may have ended before.*retention.*may not collect/)
+    }
+  })
+
+  it('names the cause when the node says it deleted the samples', () => {
+    const ended = attempt({ state: 'Terminal', endedAt: at(3600) })
+    for (const [cause, text] of [
+      ['age', /ran for 1h\. .*at the end of their retention/],
+      ['disk_space', /ran for 1h\. .*early, to free disk space/],
+    ] as const) {
+      const { title, description } = usagePlaceholder(done, ended, source('expired', null, cause))
+      expect(title).toBe('Usage samples deleted')
+      expect(description).toMatch(text)
     }
   })
 

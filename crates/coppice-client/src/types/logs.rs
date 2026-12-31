@@ -118,9 +118,9 @@ pub enum LogAvailability {
     /// Chunks were returned (possibly zero within the requested range);
     /// see the source record's `truncated`.
     Available,
-    /// The attempt ran, but its telemetry has fallen out of retention
-    /// (or was never captured — indistinguishable from the client's
-    /// side, and the answer is the same: gone).
+    /// The attempt ran, but its telemetry was deleted or never captured;
+    /// the source record's `reclaimed` says why it was deleted, when that is
+    /// known.
     Expired,
     /// No advertised endpoint, a dial/deadline failure, or the node
     /// that ran the attempt is no longer in the cluster; the source
@@ -140,6 +140,43 @@ impl LogAvailability {
     /// Whether this value fell into the `Unknown` catch-all.
     pub fn is_unknown(&self) -> bool {
         matches!(self, LogAvailability::Unknown(_))
+    }
+}
+
+/// Why a node deleted an attempt's logs or usage samples.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+#[non_exhaustive]
+pub enum ReclaimCause {
+    /// They reached the end of the node's retention.
+    Age,
+    /// They were deleted before then, to free disk space.
+    DiskSpace,
+    /// A value this client does not know — a newer server's vocabulary, kept
+    /// verbatim rather than rejected. See [`super`] for why this carries the
+    /// spelling rather than being a bare unit variant.
+    #[serde(untagged)]
+    #[strum(default)]
+    Unknown(String),
+}
+
+impl ReclaimCause {
+    /// Whether this value fell into the `Unknown` catch-all.
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, ReclaimCause::Unknown(_))
     }
 }
 
@@ -179,12 +216,17 @@ pub struct LogSourceRecord {
     /// The verdict.
     pub availability: LogAvailability,
     /// True when older lines the client asked for have already been
-    /// pruned: the store's oldest retained instant lies inside the
-    /// requested range.
+    /// deleted: the node has lost the start of this attempt's, and this page
+    /// reaches back to it. A walk over several pages is truncated if any of
+    /// them is.
     pub truncated: bool,
     /// The store's oldest retained instant for this attempt, when known;
     /// advisory.
     pub earliest_available_at: Option<Timestamp>,
+    /// Why the node deleted this attempt's data. `None` unless `expired`, and
+    /// then `None` when the node has no record of deleting any: it was never
+    /// captured, or was deleted too long ago to remember.
+    pub reclaimed: Option<ReclaimCause>,
     /// Human-readable detail for an `expired`/`unreachable`/`not_started`
     /// verdict; `null` for a plain `available`.
     pub reason: Option<String>,

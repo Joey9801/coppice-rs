@@ -12,8 +12,10 @@
 use std::time::Duration as StdDuration;
 
 use coppice_agent::node_service::{serve, NodeServiceListener};
+use coppice_agent::pressure::DiskPressure;
 use coppice_agent::telemetry::{
-    FilesystemSink, FilesystemSinkOptions, LogChunk, LogSink, LogStream, MetricSample, MetricsSink,
+    AttemptOutcome, FilesystemSink, FilesystemSinkOptions, LogChunk, LogSink, LogStream,
+    MetricSample, MetricsSink,
 };
 use coppice_core::id::{AllocationId, AttemptId, JobId, NodeId};
 use coppice_core::time::{Duration as CoreDuration, Timestamp};
@@ -342,6 +344,56 @@ async fn fetch_metrics_unknown_attempt_when_the_store_has_no_data() {
             Some(pb::fetch_metrics_response::Outcome::UnknownAttempt(_))
         ),
         "an attempt with no telemetry directory answers UnknownAttempt"
+    );
+}
+
+/// Once retention has deleted an attempt, both reads say so rather than leaving
+/// it to look like an attempt that never recorded anything.
+#[tokio::test]
+async fn unknown_attempt_says_why_the_telemetry_was_deleted() {
+    let harness = spawn(Vec::new()).await;
+    let (job, attempt) = (JobId::new(), AttemptId::new());
+    let sink = FilesystemSink::new(FilesystemSinkOptions::new(
+        harness._tempdir.path().join("tel"),
+    ))
+    .await
+    .expect("open the served store");
+    let long_ago = Timestamp::from_micros(1_000_000).unwrap();
+    let chunk = LogChunk {
+        allocation: AllocationId::new(),
+        attempt,
+        job,
+        at: long_ago,
+        stream: LogStream::Stdout,
+        bytes: bytes::Bytes::from_static(b"gone"),
+    };
+    let metric = sample(job, attempt, chunk.allocation, long_ago);
+    LogSink::append(&sink, &[chunk]).await;
+    MetricsSink::append(&sink, &[metric]).await;
+    sink.attempt_ended(&job, &attempt, long_ago, AttemptOutcome::Failed)
+        .await
+        .expect("end the attempt");
+    assert_eq!(sink.sweep(Timestamp::now(), DiskPressure::Ok).await, 2);
+
+    let channel = dial(&harness, true).await.expect("mTLS dial");
+    let mut client = Client::new(channel);
+    let expected = pb::UnknownAttempt {
+        reclaimed: pb::ReclaimCause::Age as i32,
+    };
+    let logs = client.fetch_logs(request(job, attempt)).await.unwrap();
+    assert_eq!(
+        logs.into_inner().outcome,
+        Some(pb::fetch_logs_response::Outcome::UnknownAttempt(expected))
+    );
+    let metrics = client
+        .fetch_metrics(metrics_request(job, attempt))
+        .await
+        .unwrap();
+    assert_eq!(
+        metrics.into_inner().outcome,
+        Some(pb::fetch_metrics_response::Outcome::UnknownAttempt(
+            expected
+        ))
     );
 }
 

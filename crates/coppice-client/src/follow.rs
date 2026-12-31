@@ -283,6 +283,7 @@ mod tests {
             availability,
             truncated,
             earliest_available_at: None,
+            reclaimed: None,
             reason: None,
         }
     }

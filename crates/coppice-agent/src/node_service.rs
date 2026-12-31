@@ -31,7 +31,8 @@ use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
 use crate::telemetry::{
-    FilesystemSink, LogOrder, LogPageQuery, LogStream, MetricPageQuery, ResumeAt, StoreError,
+    FilesystemSink, LogOrder, LogPageQuery, LogStream, MetricPageQuery, ReclaimCause, ResumeAt,
+    StoreError,
 };
 use coppice_core::time::Timestamp;
 
@@ -57,8 +58,7 @@ const MAX_SAMPLES_CEILING: usize = 10_000;
 const AGENT_NODE_SERVICE_FETCH_REQUESTS_TOTAL: &str = "agent_node_service_fetch_requests_total";
 
 /// `FetchLogs` requests answered with the `UnknownAttempt` arm — the store held
-/// no data for the attempt (fallen out of retention, telemetry disabled, or
-/// never written; indistinguishable on the agent by design).
+/// no data for the attempt (deleted, telemetry disabled, or never written).
 const AGENT_NODE_SERVICE_UNKNOWN_ATTEMPT_TOTAL: &str = "agent_node_service_unknown_attempt_total";
 
 /// Cumulative chunk payload bytes returned across all `FetchLogs` pages.
@@ -70,7 +70,7 @@ const AGENT_NODE_SERVICE_FETCH_METRICS_REQUESTS_TOTAL: &str =
     "agent_node_service_fetch_metrics_requests_total";
 
 /// `FetchMetrics` requests answered with the `UnknownAttempt` arm — the store
-/// held no data for the attempt (indistinguishable on the agent by design).
+/// held no data for the attempt.
 const AGENT_NODE_SERVICE_METRICS_UNKNOWN_ATTEMPT_TOTAL: &str =
     "agent_node_service_metrics_unknown_attempt_total";
 
@@ -283,7 +283,7 @@ impl coppice_net::node_service::NodeService for NodeServiceImpl {
         // No log-consuming store ⇒ data cannot exist on this node: every request
         // is honestly UnknownAttempt.
         let Some(store) = &self.log_store else {
-            return Ok(Response::new(unknown_attempt()));
+            return Ok(Response::new(unknown_attempt(None)));
         };
 
         let query = LogPageQuery {
@@ -313,7 +313,9 @@ impl coppice_net::node_service::NodeService for NodeServiceImpl {
                 metrics::counter!(AGENT_NODE_SERVICE_BYTES_SERVED_TOTAL).increment(bytes_served);
                 Ok(Response::new(chunks_response(page)))
             }
-            Err(StoreError::UnknownAttempt { .. }) => Ok(Response::new(unknown_attempt())),
+            Err(StoreError::UnknownAttempt { reclaimed, .. }) => {
+                Ok(Response::new(unknown_attempt(reclaimed)))
+            }
             // A real storage fault is not a "gone" verdict — surface it as an
             // error so the coordinator records `unreachable`, not `expired`.
             Err(err @ (StoreError::Io(_) | StoreError::Sql(_))) => {
@@ -347,7 +349,7 @@ impl coppice_net::node_service::NodeService for NodeServiceImpl {
         // No metrics-consuming store ⇒ data cannot exist on this node: every
         // request is honestly UnknownAttempt.
         let Some(store) = &self.metric_store else {
-            return Ok(Response::new(metrics_unknown_attempt()));
+            return Ok(Response::new(metrics_unknown_attempt(None)));
         };
 
         let query = MetricPageQuery {
@@ -375,7 +377,9 @@ impl coppice_net::node_service::NodeService for NodeServiceImpl {
                     .increment(page.samples.len() as u64);
                 Ok(Response::new(samples_response(page)))
             }
-            Err(StoreError::UnknownAttempt { .. }) => Ok(Response::new(metrics_unknown_attempt())),
+            Err(StoreError::UnknownAttempt { reclaimed, .. }) => {
+                Ok(Response::new(metrics_unknown_attempt(reclaimed)))
+            }
             // A real storage fault is not a "gone" verdict — surface it as an
             // error so the coordinator records `unreachable`, not `expired`.
             Err(err @ (StoreError::Io(_) | StoreError::Sql(_))) => {
@@ -387,11 +391,11 @@ impl coppice_net::node_service::NodeService for NodeServiceImpl {
 }
 
 /// The `UnknownAttempt` response arm, also bumping its counter.
-fn unknown_attempt() -> pb::FetchLogsResponse {
+fn unknown_attempt(reclaimed: Option<ReclaimCause>) -> pb::FetchLogsResponse {
     metrics::counter!(AGENT_NODE_SERVICE_UNKNOWN_ATTEMPT_TOTAL).increment(1);
     pb::FetchLogsResponse {
         outcome: Some(pb::fetch_logs_response::Outcome::UnknownAttempt(
-            pb::UnknownAttempt {},
+            pb_unknown_attempt(reclaimed),
         )),
     }
 }
@@ -416,16 +420,29 @@ fn chunks_response(page: crate::telemetry::LogPage) -> pb::FetchLogsResponse {
             exhausted: page.exhausted,
             earliest_at_us: page.earliest_at.map(Timestamp::as_micros),
             latest_at_us: page.latest_at.map(Timestamp::as_micros),
+            trimmed: page.trimmed,
         })),
     }
 }
 
+/// The shared "no data here" message, with why when the store remembers.
+fn pb_unknown_attempt(reclaimed: Option<ReclaimCause>) -> pb::UnknownAttempt {
+    let cause = match reclaimed {
+        None => pb::ReclaimCause::Unspecified,
+        Some(ReclaimCause::Age) => pb::ReclaimCause::Age,
+        Some(ReclaimCause::DiskSpace) => pb::ReclaimCause::DiskSpace,
+    };
+    pb::UnknownAttempt {
+        reclaimed: cause as i32,
+    }
+}
+
 /// The metrics `UnknownAttempt` response arm, also bumping its counter.
-fn metrics_unknown_attempt() -> pb::FetchMetricsResponse {
+fn metrics_unknown_attempt(reclaimed: Option<ReclaimCause>) -> pb::FetchMetricsResponse {
     metrics::counter!(AGENT_NODE_SERVICE_METRICS_UNKNOWN_ATTEMPT_TOTAL).increment(1);
     pb::FetchMetricsResponse {
         outcome: Some(pb::fetch_metrics_response::Outcome::UnknownAttempt(
-            pb::UnknownAttempt {},
+            pb_unknown_attempt(reclaimed),
         )),
     }
 }
@@ -441,6 +458,7 @@ fn samples_response(page: crate::telemetry::MetricPage) -> pb::FetchMetricsRespo
             exhausted: page.exhausted,
             earliest_at_us: page.earliest_at.map(Timestamp::as_micros),
             latest_at_us: page.latest_at.map(Timestamp::as_micros),
+            trimmed: page.trimmed,
         })),
     }
 }

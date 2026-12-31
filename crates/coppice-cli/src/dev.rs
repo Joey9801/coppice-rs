@@ -36,12 +36,11 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use coppice_agent::config::{
     CapacityConfig, Config as AgentConfig, EffectiveCapacity, ExecutorConfig, ListenConfig,
-    TelemetryConfig,
 };
 use coppice_agent::executor::{DockerExecutor, Executor, FakeExecutor};
 use coppice_agent::journal::Journal;
 use coppice_agent::session::{self, Session};
-use coppice_agent::telemetry::{FilesystemSink, FilesystemSinkConfig, SinkConfig, SinkKind};
+use coppice_agent::telemetry::FilesystemSink;
 use coppice_api::http::ReadyzPhase;
 use coppice_consensus::fs::RealFs;
 use coppice_coordinator::bootstrap;
@@ -157,16 +156,6 @@ const DEV_ENROLL_TOKEN: &str = "cpk_coppice-dev-local-agent-token";
 /// The label carrying that token's idempotency (ADR 0037 §5): a re-`init`
 /// mints nothing while a live token holds it.
 const DEV_ENROLL_LABEL: &str = "dev-agent";
-
-/// Dev runs `[history] mode = "none"` (ADR 0012), so once a job ends the
-/// agent's filesystem telemetry sink is the *only* place its usage stats and
-/// logs still exist — the replicated job record itself only survives on the
-/// policy default `terminal_retention` (72h, `coppice-state`). Align the
-/// sink's best-effort retention (and the live-attempt cap, for a long-running
-/// attempt's already-closed segments) with that same window, or
-/// `GetJobUsage` answers "fallen out of retention" for a job `ListJobs` still
-/// lists.
-const DEV_TELEMETRY_RETENTION: Duration = Duration::from_secs(72 * 60 * 60);
 
 /// Read a persisted typed id from `path`, or mint one and persist it.
 fn load_or_mint<T>(path: &Path, mint: impl FnOnce() -> T) -> Result<T>
@@ -436,21 +425,7 @@ pub async fn run(args: DevArgs) -> Result<()> {
         },
         pressure: Default::default(),
         image_cache: Default::default(),
-        // The documented default sink (60m, docker-executor.md §8.3) is too
-        // short for `[history] mode = "none"` (the generated coordinator TOML
-        // below): stretch both the
-        // filesystem sink's retention and the live-attempt cap to
-        // `DEV_TELEMETRY_RETENTION`, matching the replicated job record's own
-        // 72h `terminal_retention` default.
-        telemetry: TelemetryConfig {
-            live_retention: DEV_TELEMETRY_RETENTION,
-            sinks: vec![SinkConfig::Filesystem(FilesystemSinkConfig {
-                kinds: vec![SinkKind::Metrics, SinkKind::Logs],
-                retention: DEV_TELEMETRY_RETENTION,
-                dir: None,
-            })],
-            ..Default::default()
-        },
+        telemetry: Default::default(),
         // The agent-hosted NodeService (ADR 0034): bind 127.0.0.1:<port> and
         // advertise 127.0.0.1, so the in-process coordinator can dial it for job
         // logs. The enrolled leaf carries the node id as a SAN — the cluster
@@ -630,22 +605,24 @@ pub async fn run(args: DevArgs) -> Result<()> {
             // The image cache reads the same filesystems the pressure monitor
             // watches for its High-pressure target (§7, §9); clone the paths
             // before they move into `pressure::spawn`.
+            // Telemetry sees pressure only once images have been swept at it (§9).
+            let (images_swept_tx, images_swept_rx) =
+                tokio::sync::watch::channel(coppice_agent::pressure::DiskPressure::Ok);
             let cache_options = coppice_agent::executor::docker::cache::CacheOptions {
                 config: agent_config.image_cache.clone(),
                 state_path: Some(agent_config.data_dir.join("image-cache.json")),
                 pressure_paths: pressure_paths.clone(),
                 high_pct: agent_config.pressure.high_pct,
+                swept: Some(images_swept_tx),
             };
-            let pressure_rx =
-                coppice_agent::pressure::spawn(pressure_paths.clone(), agent_config.pressure);
+            let pressure_rx = coppice_agent::pressure::spawn(pressure_paths, agent_config.pressure);
             // Mirror `run_daemon`'s telemetry wiring (§8): build the sinks + hub
             // and keep the returned handle alive for the agent task's lifetime.
             let telemetry = coppice_agent::telemetry::build(
                 &agent_config.telemetry,
                 &agent_config.data_dir,
-                pressure_paths,
-                agent_config.pressure.high_pct,
-                pressure_rx.clone(),
+                agent_config.pressure,
+                images_swept_rx,
             )
             .await?;
             // `Some` whenever any sink is configured; per-kind suppression (§8.3)

@@ -29,6 +29,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 use coppice_api::{
     LogChunk, LogFetchError, LogFetchOutcome, LogFetchRequest, LogPage, LogStreamSelector,
     MetricSample, MetricsFetchError, MetricsFetchOutcome, MetricsFetchRequest, MetricsPage,
+    ReclaimCause,
 };
 use coppice_core::id::NodeId;
 use coppice_net::node_service::Client;
@@ -475,14 +476,26 @@ fn response_from_pb(resp: apb::FetchLogsResponse) -> Result<LogFetchOutcome, Log
                 exhausted: chunks.exhausted,
                 earliest_at_us: chunks.earliest_at_us,
                 latest_at_us: chunks.latest_at_us,
+                trimmed: chunks.trimmed,
             }))
         }
-        Some(apb::fetch_logs_response::Outcome::UnknownAttempt(_)) => {
-            Ok(LogFetchOutcome::UnknownAttempt)
+        Some(apb::fetch_logs_response::Outcome::UnknownAttempt(unknown)) => {
+            Ok(LogFetchOutcome::UnknownAttempt {
+                reclaimed: reclaim_cause_from_pb(unknown.reclaimed()),
+            })
         }
         None => Err(LogFetchError::Unreachable {
             reason: "agent returned a FetchLogs response with no outcome".to_string(),
         }),
+    }
+}
+
+/// Why the agent deleted the attempt's telemetry, when it said.
+fn reclaim_cause_from_pb(cause: apb::ReclaimCause) -> Option<ReclaimCause> {
+    match cause {
+        apb::ReclaimCause::Unspecified => None,
+        apb::ReclaimCause::Age => Some(ReclaimCause::Age),
+        apb::ReclaimCause::DiskSpace => Some(ReclaimCause::DiskSpace),
     }
 }
 
@@ -524,10 +537,13 @@ fn metrics_response_from_pb(
                 exhausted: samples.exhausted,
                 earliest_at_us: samples.earliest_at_us,
                 latest_at_us: samples.latest_at_us,
+                trimmed: samples.trimmed,
             }))
         }
-        Some(apb::fetch_metrics_response::Outcome::UnknownAttempt(_)) => {
-            Ok(MetricsFetchOutcome::UnknownAttempt)
+        Some(apb::fetch_metrics_response::Outcome::UnknownAttempt(unknown)) => {
+            Ok(MetricsFetchOutcome::UnknownAttempt {
+                reclaimed: reclaim_cause_from_pb(unknown.reclaimed()),
+            })
         }
         None => Err(MetricsFetchError::Unreachable {
             reason: "agent returned a FetchMetrics response with no outcome".to_string(),
@@ -654,6 +670,7 @@ mod tests {
                 exhausted: false,
                 earliest_at_us: Some(1),
                 latest_at_us: Some(2),
+                trimmed: true,
             })),
         };
         let LogFetchOutcome::Chunks(page) = response_from_pb(resp).unwrap() else {
@@ -671,12 +688,16 @@ mod tests {
     fn unknown_attempt_response_decodes() {
         let resp = apb::FetchLogsResponse {
             outcome: Some(apb::fetch_logs_response::Outcome::UnknownAttempt(
-                apb::UnknownAttempt {},
+                apb::UnknownAttempt {
+                    reclaimed: apb::ReclaimCause::DiskSpace as i32,
+                },
             )),
         };
         assert_eq!(
             response_from_pb(resp).unwrap(),
-            LogFetchOutcome::UnknownAttempt
+            LogFetchOutcome::UnknownAttempt {
+                reclaimed: Some(ReclaimCause::DiskSpace)
+            }
         );
     }
 
@@ -846,7 +867,9 @@ mod tests {
     fn empty_metrics_response() -> apb::FetchMetricsResponse {
         apb::FetchMetricsResponse {
             outcome: Some(apb::fetch_metrics_response::Outcome::UnknownAttempt(
-                apb::UnknownAttempt {},
+                apb::UnknownAttempt {
+                    reclaimed: apb::ReclaimCause::Age as i32,
+                },
             )),
         }
     }
@@ -854,7 +877,9 @@ mod tests {
     fn empty_logs_response() -> apb::FetchLogsResponse {
         apb::FetchLogsResponse {
             outcome: Some(apb::fetch_logs_response::Outcome::UnknownAttempt(
-                apb::UnknownAttempt {},
+                apb::UnknownAttempt {
+                    reclaimed: apb::ReclaimCause::DiskSpace as i32,
+                },
             )),
         }
     }
@@ -924,6 +949,7 @@ mod tests {
                 exhausted: true,
                 earliest_at_us: Some(5),
                 latest_at_us: Some(5),
+                trimmed: true,
             })),
         };
         let (addr, seen) = spawn_stub(outcome).await;
@@ -970,7 +996,9 @@ mod tests {
     async fn fetch_logs_maps_unknown_attempt() {
         let outcome = apb::FetchLogsResponse {
             outcome: Some(apb::fetch_logs_response::Outcome::UnknownAttempt(
-                apb::UnknownAttempt {},
+                apb::UnknownAttempt {
+                    reclaimed: apb::ReclaimCause::DiskSpace as i32,
+                },
             )),
         };
         let (addr, _seen) = spawn_stub(outcome).await;
@@ -997,7 +1025,12 @@ mod tests {
             )
             .await
             .expect("fetch");
-        assert_eq!(result, LogFetchOutcome::UnknownAttempt);
+        assert_eq!(
+            result,
+            LogFetchOutcome::UnknownAttempt {
+                reclaimed: Some(ReclaimCause::DiskSpace)
+            }
+        );
     }
 
     // ---- metrics: pure conversion round-trips ---------------------------
@@ -1052,6 +1085,7 @@ mod tests {
                     exhausted: false,
                     earliest_at_us: Some(1),
                     latest_at_us: Some(2),
+                    trimmed: true,
                 },
             )),
         };
@@ -1079,12 +1113,16 @@ mod tests {
     fn metrics_unknown_attempt_response_decodes() {
         let resp = apb::FetchMetricsResponse {
             outcome: Some(apb::fetch_metrics_response::Outcome::UnknownAttempt(
-                apb::UnknownAttempt {},
+                apb::UnknownAttempt {
+                    reclaimed: apb::ReclaimCause::Age as i32,
+                },
             )),
         };
         assert_eq!(
             metrics_response_from_pb(resp).unwrap(),
-            MetricsFetchOutcome::UnknownAttempt
+            MetricsFetchOutcome::UnknownAttempt {
+                reclaimed: Some(ReclaimCause::Age)
+            }
         );
     }
 
@@ -1108,6 +1146,7 @@ mod tests {
                     exhausted: true,
                     earliest_at_us: Some(5),
                     latest_at_us: Some(5),
+                    trimmed: true,
                 },
             )),
         };
@@ -1153,7 +1192,9 @@ mod tests {
     async fn fetch_metrics_maps_unknown_attempt() {
         let outcome = apb::FetchMetricsResponse {
             outcome: Some(apb::fetch_metrics_response::Outcome::UnknownAttempt(
-                apb::UnknownAttempt {},
+                apb::UnknownAttempt {
+                    reclaimed: apb::ReclaimCause::Age as i32,
+                },
             )),
         };
         let (addr, _seen) = spawn_metrics_stub(outcome).await;
@@ -1178,6 +1219,11 @@ mod tests {
             )
             .await
             .expect("fetch");
-        assert_eq!(result, MetricsFetchOutcome::UnknownAttempt);
+        assert_eq!(
+            result,
+            MetricsFetchOutcome::UnknownAttempt {
+                reclaimed: Some(ReclaimCause::Age)
+            }
+        );
     }
 }

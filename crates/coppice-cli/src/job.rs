@@ -1450,7 +1450,7 @@ fn print_source_notes(sources: &[LogSourceRecord]) {
         }
         if source.truncated {
             eprintln!(
-                "note: attempt {} logs truncated (older lines pruned)",
+                "note: attempt {} logs truncated (older lines deleted)",
                 source.attempt
             );
         }
@@ -1534,7 +1534,7 @@ fn print_usage_source_notes(sources: &[UsageSourceRecord]) {
         }
         if source.truncated {
             eprintln!(
-                "note: attempt {} usage truncated (older samples pruned)",
+                "note: attempt {} usage truncated (older samples deleted)",
                 source.attempt
             );
         }
@@ -3654,6 +3654,7 @@ EMPTY = ""
             availability: dto::LogAvailability::Available,
             truncated: false,
             earliest_available_at: None,
+            reclaimed: None,
             reason: None,
         }
     }
@@ -4392,6 +4393,7 @@ EMPTY = ""
             availability: dto::UsageAvailability::Available,
             truncated: false,
             earliest_available_at: None,
+            reclaimed: None,
             reason: None,
         }
     }
