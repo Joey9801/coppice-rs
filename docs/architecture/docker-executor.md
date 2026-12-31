@@ -853,7 +853,7 @@ trait LogSink: Send + Sync {
   [[telemetry.sinks]]
   type      = "filesystem"          # the only v1 variant
   kinds     = ["metrics", "logs"]   # what this sink instance consumes
-  retention = "60m"
+  retention = "72h"                 # a ceiling; the disk budget may be sooner
   # dir defaults to <data_dir>/telemetry
   ```
 
@@ -914,35 +914,61 @@ schema fails the build rather than the agent.
 
 ```
 <data_dir>/telemetry/<job-id>/<attempt-id>/
-  seg-<start-timestamp>.db      # tables: meta, metrics, log_chunks (time-indexed)
-  seg-<start-timestamp>.db.tmp  # a segment still being built (schema + meta not yet committed)
+  seg-<start-timestamp>.db      # logs
+  metrics-<start-timestamp>.db  # metrics
+  *.db.tmp                      # a segment still being built (schema + meta not yet committed)
 ```
+
+Logs and metrics roll separately, so trimming a long log leaves the
+attempt's usage history alone. Both kinds of file have the same schema.
 
 A segment is built under the `.tmp` name and renamed into place only
 once its schema and `meta` rows are committed, so a writer aborted
 mid-build (hub teardown, agent crash) can never leave a listed segment
 without its tables — one such file would fail every reader of the
-attempt. Readers list `seg-*.db` only; the retention sweep reclaims
+attempt. Readers list `*.db` only; the retention sweep reclaims
 stale `.tmp` files.
 
-A segment rolls at a size bound (default 256 MiB) or age bound (default
+A segment rolls at a size bound (default 32 MiB) or age bound (default
 6h), whichever first. Segments are non-overlapping and time-ordered, so
 a range read opens only the intersecting segments and concatenates.
 Rolling is what keeps long-running jobs sane: no single ever-growing
-file, old segments of a *live* attempt reclaimable under pressure (live
-cap: at most `telemetry.live_retention`, default 24h, of closed segments
-per running attempt), and any corruption contained to one segment. The
+file, old segments of a *live* attempt reclaimable, and any corruption contained to one segment. The
 log follower's resume point (§8.2) is derived from `log_chunks` rows
 across the live segments — nothing separate is stored, and segment
 rolls need no alignment to log time. Recovery reads the latest stored
 timestamp across the segment set but appends all replayed rows only to
 the current open segment.
 
-**Retention mirrors the image cache:** a sweep deletes segments once the
-attempt has been ended for `retention` (default 60m) — except under §9
-`High`/`Critical` pressure, where oldest-ended segments go early,
-oldest-first, until below the mark. A live attempt's open segment is
-never swept.
+**Retention** ([ADR 0050](../decisions/0050-scored-telemetry-reclamation.md)):
+every 60s, and when disk pressure changes, a sweep deletes
+
+1. what is past its age limit: `retention` after an attempt ends,
+   `live_retention` after a running attempt's segment was closed (both 72h);
+2. then the lowest-scoring segments, until the sink fits its budget.
+
+The budget is `budget.max_pct` of the sink's own filesystem, shrinking to
+`budget.min_pct` between the §9 `high_pct` and `critical_pct` marks. It
+starts to shrink only once the image cache has finished a sweep under
+pressure, since images can be fetched again. Segments that may not be
+deleted count as other usage, not against the budget. The score is
+
+```
+weight × ½^(age ÷ half_life) ÷ max(bytes from the segment's start to the log's end, tail)
+```
+
+so failed and running attempts outlast succeeded ones, recent outlasts
+old, and a long log is trimmed from its start before short ones lose
+anything. The weight comes from the outcome in the `ended` marker. A
+segment the writer holds open is never swept, nor the newest of a running
+attempt. A sweep that deletes anything before its age limit logs a
+warning.
+
+A stream that has lost its start gets an empty `trimmed-logs` or
+`trimmed-metrics` file beside its segments. One that is gone altogether
+leaves `reclaimed/<day>/<attempt-id>.<logs|metrics>-<age|space>` under the
+sink's root for at least 72h. Reads use these to say what is missing and
+why (ADR 0034).
 
 **Durability:** WAL mode with `synchronous=NORMAL`, chosen
 deliberately. Against an *agent-process* crash this loses at most the
@@ -976,9 +1002,10 @@ enum DiskPressure { Ok, High, Critical }   // default thresholds: 85% / 95% used
 
 Consumers, in escalation order: log followers cut their post-exit EOF
 grace from `log_eof_grace` to 250 ms under `High`, so exited containers'
-disk is freed sooner (§8.2) → telemetry retention sweeps early under
-`High` (§8.4) → image cache evicts ahead of TTL under `High` (§7) →
-under `Critical`, both sweep to floor and the agent refuses new `StartJob`s
+disk is freed sooner (§8.2) → image cache evicts ahead of TTL under
+`High` (§7) → the telemetry budget starts to shrink (§8.4) → under
+`Critical`, the image cache sweeps to its floor, the telemetry budget is
+at its smallest, and the agent refuses new `StartJob`s
 with platform `StartError` ("disk critical") rather than wedging the node.
 The future soft-limit killer (§6.1) consumes the same signal. Job kills are
 **never** triggered by host pressure in v1 — only by each job's own limit.
@@ -1051,13 +1078,22 @@ The complete list of changes outside the new modules:
    metrics_interval     = "10s"
    drain_force_after    = "10m"       # §8.2; forced tail loss is metered
    log_eof_grace        = "30s"       # §8.2/§9; 250 ms under High/Critical
-   segment_max          = "256MiB"    # §8.4
+   segment_max          = "32MiB"     # §8.4; the step a long log is trimmed in
    segment_max_age      = "6h"
-   live_retention       = "24h"
+   live_retention       = "72h"
+   [telemetry.budget]                 # §8.4; percent of the sink's filesystem
+   max_pct = 10                       # below pressure.high_pct
+   min_pct = 1                        # from pressure.critical_pct
+   [telemetry.score]                  # §8.4; lowest goes first
+   running_weight   = 10
+   failed_weight    = 10
+   succeeded_weight = 1
+   half_life        = "24h"
+   tail             = "1MiB"
    [[telemetry.sinks]]
    type = "filesystem"
    kinds = ["metrics", "logs"]
-   retention = "60m"
+   retention = "72h"
 
    [pressure]
    high_pct = 85

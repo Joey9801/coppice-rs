@@ -232,6 +232,7 @@ mod harness {
             state_path: None,
             pressure_paths: Vec::new(),
             high_pct: 85,
+            swept: None,
         }
     }
 
@@ -3211,9 +3212,10 @@ async fn production_build_wires_collection_end_to_end() {
     let r: anyhow::Result<()> = async {
         // Build the subsystem the production way and wire it like `run_daemon`.
         let (ptx_a, prx_a) = watch::channel(DiskPressure::Ok);
-        let telemetry_a = coppice_agent::telemetry::build(&config, &data_dir, vec![], 85, prx_a)
-            .await
-            .map_err(|e| anyhow!("telemetry build A: {e}"))?;
+        let telemetry_a =
+            coppice_agent::telemetry::build(&config, &data_dir, Default::default(), prx_a)
+                .await
+                .map_err(|e| anyhow!("telemetry build A: {e}"))?;
         ensure!(telemetry_a.stores.len() == 2, "two sinks configured");
         let store_a = telemetry_a.stores[0].clone(); // metrics-only
         let store_b = telemetry_a.stores[1].clone(); // logs + metrics (the log_store)
@@ -3256,9 +3258,10 @@ async fn production_build_wires_collection_end_to_end() {
         // Rebuild over the SAME config/dirs and adopt. The boundary is read after A
         // has stopped writing and before B observes — the point B itself derives it.
         let (ptx_b, prx_b) = watch::channel(DiskPressure::Ok);
-        let telemetry_b = coppice_agent::telemetry::build(&config, &data_dir, vec![], 85, prx_b)
-            .await
-            .map_err(|e| anyhow!("telemetry build B: {e}"))?;
+        let telemetry_b =
+            coppice_agent::telemetry::build(&config, &data_dir, Default::default(), prx_b)
+                .await
+                .map_err(|e| anyhow!("telemetry build B: {e}"))?;
         let (exec_b, _txb) = harness::executor_from_wiring(
             docker.clone(),
             harness::wiring_of(&telemetry_b, &config),
@@ -3337,7 +3340,7 @@ async fn empty_sinks_config_spawns_no_collectors() {
         ..Default::default()
     };
     let (ptx, prx) = watch::channel(DiskPressure::Ok);
-    let telemetry = coppice_agent::telemetry::build(&config, root.path(), vec![], 85, prx)
+    let telemetry = coppice_agent::telemetry::build(&config, root.path(), Default::default(), prx)
         .await
         .expect("empty telemetry config builds");
     assert!(telemetry.stores.is_empty(), "no sinks ⇒ no stores");
@@ -3549,6 +3552,49 @@ async fn marker_write_failure_keeps_reap_retryable() {
     // Ensure writable for teardown regardless of where we bailed.
     let _ = std::fs::set_permissions(&attempt_dir, std::fs::Permissions::from_mode(0o755));
     harness::cleanup(&exec, &[alloc]).await;
+    r.unwrap();
+}
+
+// ---- 28b. the ended marker records how the attempt went (§8.4) ---------------
+
+/// Retention keeps a failed attempt's log tail longest under disk pressure, so
+/// reap must record a clean exit and a failing one differently.
+#[tokio::test]
+async fn reap_records_the_attempt_outcome_in_the_ended_marker() {
+    let Some(docker) = harness::docker().await else {
+        return;
+    };
+    let root = tempfile::TempDir::new().expect("telemetry tempdir");
+    let (exec, _tx, _hub, _sink) =
+        harness::executor_with_telemetry(docker.clone(), root.path()).await;
+    let mut allocs = Vec::new();
+
+    let r: anyhow::Result<()> = async {
+        for (script, outcome) in [
+            ("echo hi; exit 0", "succeeded"),
+            ("echo hi; exit 3", "failed"),
+        ] {
+            let sp = harness::spec(harness::BUSYBOX, &["sh", "-c", script], Resources::ZERO);
+            let alloc = sp.allocation;
+            let marker = root
+                .path()
+                .join(sp.job.to_string())
+                .join(sp.attempt.to_string())
+                .join("ended");
+            allocs.push(alloc);
+            exec.start(sp).await?;
+            harness::wait_exit(&exec, alloc, 60).await?;
+            exec.reap(alloc).await?;
+            let recorded = std::fs::read_to_string(&marker)?;
+            ensure!(
+                recorded.ends_with(&format!(" {outcome}")),
+                "`{script}` should be recorded as {outcome}, got {recorded:?}"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    harness::cleanup(&exec, &allocs).await;
     r.unwrap();
 }
 

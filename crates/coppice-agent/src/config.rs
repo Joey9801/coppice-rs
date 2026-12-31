@@ -36,7 +36,7 @@ use coppice_core::bytes::ByteSize;
 use coppice_core::resource::Resources;
 use serde::Deserialize;
 
-use crate::telemetry::{FilesystemSinkConfig, SinkConfig, SinkKind};
+use crate::telemetry::{BudgetConfig, FilesystemSinkConfig, ScoreConfig, SinkConfig, SinkKind};
 
 /// The agent's fully-parsed configuration file.
 #[derive(Debug, Clone, Deserialize)]
@@ -352,8 +352,9 @@ impl Default for ExecutorConfig {
 
 /// Host disk-pressure thresholds (docker-executor.md §9). Percent of a watched
 /// filesystem's space used at which the shared pressure signal escalates to
-/// `High` (telemetry retention and the image cache sweep early) and `Critical`
-/// (both sweep to floor and the agent refuses new `StartJob`s). Node-local: a
+/// `High` (the image cache sweeps early, then the telemetry budget starts to
+/// shrink) and `Critical` (images sweep to floor, the telemetry budget is at its
+/// smallest, and the agent refuses new `StartJob`s). Node-local: a
 /// smaller node may want to react sooner than a larger one.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -442,7 +443,7 @@ pub struct TelemetryConfig {
 
     /// Segment size at which the filesystem sink rolls to a fresh segment
     /// (docker-executor.md §8.4) — retention deletes whole segments, never rows,
-    /// so this bounds the delete granularity. Must be nonzero. Default 256 MiB.
+    /// so this is the step a long log is trimmed in. Must be nonzero. Default 32 MiB.
     #[serde(default = "default_segment_max")]
     pub segment_max: ByteSize,
 
@@ -455,9 +456,19 @@ pub struct TelemetryConfig {
     /// The live-attempt cap (docker-executor.md §8.4): the maximum age of a
     /// *running* attempt's closed segments, measured from the successor
     /// segment's start — the open segment is never swept. Must be nonzero.
-    /// Default 24h.
+    /// Default 72h, like a finished attempt's `retention`.
     #[serde(default = "default_live_retention", with = "humantime_serde")]
     pub live_retention: Duration,
+
+    /// How much of its filesystem each filesystem sink may fill, shrinking as
+    /// the disk fills (docker-executor.md §8.4, ADR 0050).
+    #[serde(default)]
+    pub budget: BudgetConfig,
+
+    /// Which segments go first when a sink is over its budget
+    /// (docker-executor.md §8.4, ADR 0050).
+    #[serde(default)]
+    pub score: ScoreConfig,
 
     /// Depth of each sink instance's bounded queue, in batches
     /// (docker-executor.md §8.3). The hub gives every sink its own queue and
@@ -470,7 +481,7 @@ pub struct TelemetryConfig {
     /// The configured sink instances (docker-executor.md §8.3). Each
     /// `[[telemetry.sinks]]` entry names its `type` and carries that variant's
     /// own fields. Defaults to a single filesystem sink consuming both streams
-    /// with 60m retention under `<data_dir>/telemetry` — the documented default.
+    /// with 72h retention under `<data_dir>/telemetry` — the documented default.
     /// An empty array is valid: an operator may deliberately disable job
     /// telemetry.
     #[serde(default = "default_sinks")]
@@ -486,6 +497,8 @@ impl Default for TelemetryConfig {
             segment_max: default_segment_max(),
             segment_max_age: default_segment_max_age(),
             live_retention: default_live_retention(),
+            budget: BudgetConfig::default(),
+            score: ScoreConfig::default(),
             queue_depth: default_queue_depth(),
             sinks: default_sinks(),
         }
@@ -522,6 +535,8 @@ impl TelemetryConfig {
         if self.live_retention.is_zero() {
             anyhow::bail!("telemetry.live_retention must be greater than zero (§8.4)");
         }
+        self.budget.validate()?;
+        self.score.validate()?;
         if self.queue_depth == 0 {
             anyhow::bail!("telemetry.queue_depth must be at least 1 (§8.3)");
         }
@@ -905,7 +920,7 @@ fn default_log_eof_grace() -> Duration {
 }
 
 fn default_segment_max() -> ByteSize {
-    ByteSize::from_mib(256)
+    ByteSize::from_mib(32)
 }
 
 fn default_segment_max_age() -> Duration {
@@ -913,7 +928,7 @@ fn default_segment_max_age() -> Duration {
 }
 
 fn default_live_retention() -> Duration {
-    Duration::from_secs(24 * 60 * 60)
+    Duration::from_secs(72 * 60 * 60)
 }
 
 fn default_queue_depth() -> usize {
@@ -921,13 +936,12 @@ fn default_queue_depth() -> usize {
 }
 
 /// The documented default sink (docker-executor.md §8.3, §10): a single
-/// filesystem sink consuming both streams with 60m retention under
-/// `<data_dir>/telemetry` (`dir = None`). `FilesystemSinkConfig::default_retention`
-/// is private to its module, so the 60m default is spelled explicitly here.
+/// filesystem sink consuming both streams under `<data_dir>/telemetry`
+/// (`dir = None`).
 fn default_sinks() -> Vec<SinkConfig> {
     vec![SinkConfig::Filesystem(FilesystemSinkConfig {
         kinds: vec![SinkKind::Metrics, SinkKind::Logs],
-        retention: Duration::from_secs(60 * 60),
+        retention: crate::telemetry::default_retention(),
         dir: None,
     })]
 }
@@ -1053,6 +1067,17 @@ segment_max = "512MiB"
 segment_max_age = "3h"
 live_retention = "12h"
 queue_depth = 2048
+
+[telemetry.budget]
+max_pct = 20
+min_pct = 2.5
+
+[telemetry.score]
+running_weight = 5
+failed_weight = 20
+succeeded_weight = 0.5
+half_life = "12h"
+tail = "4MiB"
 
 [[telemetry.sinks]]
 type = "filesystem"
@@ -1223,6 +1248,23 @@ token_path = "/etc/coppice/enroll-token"
         assert_eq!(config.telemetry.log_eof_grace, Duration::from_secs(45));
         assert_eq!(config.telemetry.segment_max, ByteSize::from_mib(512));
         assert_eq!(
+            config.telemetry.budget,
+            BudgetConfig {
+                max_pct: 20.0,
+                min_pct: 2.5
+            }
+        );
+        assert_eq!(
+            config.telemetry.score,
+            ScoreConfig {
+                running_weight: 5.0,
+                failed_weight: 20.0,
+                succeeded_weight: 0.5,
+                half_life: Duration::from_secs(12 * 60 * 60),
+                tail: ByteSize::from_mib(4),
+            }
+        );
+        assert_eq!(
             config.telemetry.segment_max_age,
             Duration::from_secs(3 * 60 * 60)
         );
@@ -1386,7 +1428,7 @@ token_path = "/etc/coppice/enroll-token"
         );
         assert_eq!(config.telemetry.log_eof_grace, Duration::from_secs(30));
         assert_eq!(config.telemetry.segment_max, default_segment_max());
-        assert_eq!(config.telemetry.segment_max, ByteSize::from_mib(256));
+        assert_eq!(config.telemetry.segment_max, ByteSize::from_mib(32));
         assert_eq!(config.telemetry.segment_max_age, default_segment_max_age());
         assert_eq!(
             config.telemetry.segment_max_age,
@@ -1395,7 +1437,7 @@ token_path = "/etc/coppice/enroll-token"
         assert_eq!(config.telemetry.live_retention, default_live_retention());
         assert_eq!(
             config.telemetry.live_retention,
-            Duration::from_secs(24 * 60 * 60)
+            Duration::from_secs(72 * 60 * 60)
         );
         assert_eq!(config.telemetry.queue_depth, default_queue_depth());
         assert_eq!(config.telemetry.queue_depth, 1024);
@@ -1404,7 +1446,7 @@ token_path = "/etc/coppice/enroll-token"
             config.telemetry.sinks,
             vec![SinkConfig::Filesystem(FilesystemSinkConfig {
                 kinds: vec![SinkKind::Metrics, SinkKind::Logs],
-                retention: Duration::from_secs(60 * 60),
+                retention: Duration::from_secs(72 * 60 * 60),
                 dir: None,
             })]
         );

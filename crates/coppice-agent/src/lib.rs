@@ -375,13 +375,19 @@ pub async fn run_daemon_with_shutdown(
     // The image cache reads the same filesystems the pressure monitor watches
     // for its High-pressure eviction target (§7, §9); clone the vec before it
     // moves into `pressure::spawn`.
+    //
+    // The telemetry janitors see pressure only as the image cache reports having
+    // swept at it, so images always go first (§9).
+    let (images_swept_tx, images_swept_rx) =
+        tokio::sync::watch::channel(pressure::DiskPressure::Ok);
     let cache_options = executor::docker::cache::CacheOptions {
         config: config.image_cache.clone(),
         state_path: Some(config.data_dir.join("image-cache.json")),
         pressure_paths: pressure_paths.clone(),
         high_pct: config.pressure.high_pct,
+        swept: Some(images_swept_tx),
     };
-    let pressure_rx = pressure::spawn(pressure_paths.clone(), config.pressure);
+    let pressure_rx = pressure::spawn(pressure_paths, config.pressure);
 
     // Build the telemetry subsystem (§8): open the configured filesystem sinks,
     // spawn their retention janitors, and get the hub the collectors feed. The
@@ -390,9 +396,8 @@ pub async fn run_daemon_with_shutdown(
     let telemetry = telemetry::build(
         &config.telemetry,
         &config.data_dir,
-        pressure_paths,
-        config.pressure.high_pct,
-        pressure_rx.clone(),
+        config.pressure,
+        images_swept_rx,
     )
     .await
     .context("building the telemetry subsystem")?;

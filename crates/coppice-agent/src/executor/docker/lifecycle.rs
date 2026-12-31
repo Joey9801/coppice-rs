@@ -34,7 +34,7 @@ use crate::executor::{
     StartSpec, StopOutcome,
 };
 use crate::pressure::DiskPressure;
-use crate::telemetry::FilesystemSink;
+use crate::telemetry::{AttemptOutcome, FilesystemSink};
 
 // ---- start (docker-executor.md §3 phase machine, §4 error mapping) ------
 
@@ -1215,9 +1215,10 @@ async fn drain_telemetry(
     // 5. Persist the ended marker on every store in wiring order. Idempotent, so
     //    a retry after a partial failure is safe.
     let ended_at = Timestamp::now();
+    let outcome = attempt_outcome(inner, name).await;
     for store in &telemetry.stores {
         store
-            .attempt_ended(&ids.job, &ids.attempt, ended_at)
+            .attempt_ended(&ids.job, &ids.attempt, ended_at, outcome)
             .await
             .map_err(|err| {
                 ExecutorError::Other(format!(
@@ -1227,6 +1228,33 @@ async fn drain_telemetry(
             })?;
     }
     Ok(())
+}
+
+/// How the attempt went, for the ended marker: a failed attempt's logs score
+/// higher (docker-executor.md §8.4). Only a container that has exited with a
+/// clean code counts as success: one that never ran also reports code 0. One
+/// that cannot be inspected counts as failed, which errs towards keeping its
+/// logs, and never holds up the reap.
+async fn attempt_outcome(inner: &Inner, name: &str) -> AttemptOutcome {
+    use bollard::models::ContainerStateStatusEnum as S;
+
+    let state = match inspect_container(inner, name).await {
+        Ok(inspect) => inspect.and_then(|inspect| inspect.state),
+        Err(err) => {
+            tracing::debug!(container = %name, error = %err, "exit code unknown at reap");
+            None
+        }
+    };
+    match state {
+        Some(state)
+            if matches!(state.status, Some(S::EXITED | S::STOPPED | S::DEAD))
+                && state.exit_code == Some(0)
+                && state.oom_killed != Some(true) =>
+        {
+            AttemptOutcome::Succeeded
+        }
+        _ => AttemptOutcome::Failed,
+    }
 }
 
 /// Reap step 3 (docker-executor.md §8.2): a one-shot at-least-once catch-up drain

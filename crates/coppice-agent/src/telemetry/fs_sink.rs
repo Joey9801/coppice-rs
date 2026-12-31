@@ -2,7 +2,9 @@
 //! (docker-executor.md §8.4).
 //!
 //! Each running attempt's telemetry is written to one or more SQLite *segment*
-//! files under `<root>/<job-id>/<attempt-id>/seg-<start-µs>.db`. A segment rolls
+//! files under `<root>/<job-id>/<attempt-id>/`: `seg-<start-µs>.db` for logs and
+//! `metrics-<start-µs>.db` for metrics, so that trimming a log never costs the
+//! attempt its usage history. A segment rolls
 //! at a size or age bound so no single file grows without limit, segments are
 //! created in strictly increasing start order (a range read probes each one
 //! through its `at` index and merges), and retention is pure whole-file
@@ -36,8 +38,11 @@ use sqlx::{ConnectOptions, SqliteConnection, SqlitePool};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
+use super::reclaim::{self, Deletion, SegmentView, StreamView};
+use super::{AttemptOutcome, BudgetConfig, ReclaimCause, ScoreConfig, SinkKind};
 use super::{LogChunk, LogStream, MetricSample, AGENT_TELEMETRY_FS_WRITE_ERRORS_TOTAL};
-use crate::pressure::DiskPressure;
+use crate::config::PressureConfig;
+use crate::pressure::{DiskPressure, DiskReading};
 
 /// The segment schema (docker-executor.md §8.4). Embedded at compile time from
 /// `migrations/telemetry`, run on each freshly-created segment.
@@ -48,6 +53,16 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/telemetr
 /// gates coarse, self-correcting deletion. A pressure transition wakes it at
 /// once (see [`spawn_retention_janitor`]).
 const JANITOR_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Where notes of why telemetry was deleted live, under the sink's root:
+/// `reclaimed/<day>/<attempt-id>.<stream>-<cause>`, each an empty file. By day,
+/// so that expiring them is a few directory removals however many there are.
+const NOTES_DIR: &str = "reclaimed";
+
+/// How many whole days a note is kept (§8.4). Covers the default
+/// `terminal_retention` of 72h, after which the job's own record is gone and
+/// nobody can ask.
+const NOTE_DAYS: i64 = 3;
 
 /// How long a new segment's SQLite connection waits on a locked database before
 /// giving up (§8.4). Generous: the store's writes are batched and infrequent.
@@ -70,36 +85,35 @@ const MAX_PAYLOAD_PROJECTION: u64 = 1_000_000_000;
 pub struct FilesystemSinkOptions {
     /// Segment root; `<data_dir>/telemetry` in production.
     pub root: PathBuf,
-    /// Size bound a segment rolls at (default 256 MiB).
+    /// Size bound a segment rolls at (default 32 MiB).
     pub segment_max: ByteSize,
     /// Age bound a segment rolls at (default 6h).
     pub segment_max_age: CoreDuration,
-    /// How long after an attempt ends its segments are kept (default 60m).
+    /// The most an ended attempt's segments are kept (default 72h).
     pub retention: CoreDuration,
     /// Live cap: the maximum age of a *running* attempt's closed segments
-    /// (default 24h), measured from the successor's start.
+    /// (default 72h), measured from the successor's start.
     pub live_retention: CoreDuration,
-    /// `statvfs` paths feeding the `High`/`Critical` pressure sweep target, the
-    /// same paths the pressure monitor watches (§9). Empty = no local reading,
-    /// which makes a pressure sweep drop every ended segment (disk safety wins).
-    pub pressure_paths: Vec<PathBuf>,
-    /// The high-water mark a pressure sweep deletes below (§9).
-    pub high_pct: u8,
+    /// How much of the filesystem holding `root` this sink may fill.
+    pub budget: BudgetConfig,
+    /// Which segments go first when it is over that.
+    pub score: ScoreConfig,
+    /// The marks between which the budget shrinks (§9).
+    pub pressure: PressureConfig,
 }
 
 impl FilesystemSinkOptions {
-    /// The documented defaults over `root` (docker-executor.md §8.4): 256 MiB /
-    /// 6h segment roll, 60m post-end retention, 24h live cap, no pressure paths,
-    /// an 85% high-water mark.
+    /// The documented defaults over `root` (docker-executor.md §8.4).
     pub fn new(root: PathBuf) -> FilesystemSinkOptions {
         FilesystemSinkOptions {
             root,
-            segment_max: ByteSize::from_mib(256),
+            segment_max: ByteSize::from_mib(32),
             segment_max_age: CoreDuration::from_hours(6),
-            retention: CoreDuration::from_mins(60),
-            live_retention: CoreDuration::from_hours(24),
-            pressure_paths: Vec::new(),
-            high_pct: 85,
+            retention: CoreDuration::from_hours(72),
+            live_retention: CoreDuration::from_hours(72),
+            budget: BudgetConfig::default(),
+            score: ScoreConfig::default(),
+            pressure: PressureConfig::default(),
         }
     }
 }
@@ -115,6 +129,9 @@ struct OpenSegment {
     size: u64,
 }
 
+/// What an open segment is found by.
+type SegmentKey = (JobId, AttemptId, SinkKind);
+
 /// The shared guts behind every [`FilesystemSink`] clone.
 struct Inner {
     root: PathBuf,
@@ -122,13 +139,14 @@ struct Inner {
     segment_max_age: CoreDuration,
     retention: CoreDuration,
     live_retention: CoreDuration,
-    pressure_paths: Vec<PathBuf>,
-    high_pct: u8,
-    /// The open segment per attempt. A `tokio::sync::Mutex` because the write
+    budget: BudgetConfig,
+    score: ScoreConfig,
+    pressure: PressureConfig,
+    /// The open segment per attempt and stream. A `tokio::sync::Mutex` because the write
     /// path holds it across the flush transaction (create/roll + insert); a
     /// single drain task per sink instance (§8.3) means no write contention, and
     /// the sweep only borrows it briefly to learn which files not to unlink.
-    open: AsyncMutex<HashMap<(JobId, AttemptId), OpenSegment>>,
+    open: AsyncMutex<HashMap<SegmentKey, OpenSegment>>,
     /// Per-attempt, per-segment **data-time bounds** for `log_chunks`, keyed by
     /// segment start (ADR 0034 review — per-request work must not scale with
     /// the number of retained segments). Closed segments are immutable, so
@@ -144,10 +162,8 @@ struct Inner {
     log_bounds: StdMutex<HashMap<(JobId, AttemptId), BTreeMap<Timestamp, StreamBounds>>>,
     /// The metrics twin of [`log_bounds`](Inner::log_bounds): per-attempt,
     /// per-segment **data-time bounds** for the `metrics` table, keyed by
-    /// segment start. Logs and metrics share segments, so a log-heavy attempt
-    /// can accumulate thousands of segments that hold no metric rows; without
-    /// this cache [`metric_page`] would open and `MIN`/`MAX`-probe every one of
-    /// them on each request (ADR 0034 review). Closed segments are probed once
+    /// segment start. Without this cache [`metric_page`] would open and
+    /// `MIN`/`MAX`-probe every retained segment on each request (ADR 0034 review). Closed segments are probed once
     /// per lifetime, the open segment's entry is extended by the writer after
     /// every committed flush, and [`metric_page`] plans against these bounds so
     /// per-request IO touches only the segments that can contribute. Derived
@@ -214,8 +230,9 @@ impl FilesystemSink {
                 segment_max_age: opts.segment_max_age,
                 retention: opts.retention,
                 live_retention: opts.live_retention,
-                pressure_paths: opts.pressure_paths,
-                high_pct: opts.high_pct,
+                budget: opts.budget,
+                score: opts.score,
+                pressure: opts.pressure,
                 open: AsyncMutex::new(HashMap::new()),
                 log_bounds: StdMutex::new(HashMap::new()),
                 metric_bounds: StdMutex::new(HashMap::new()),
@@ -293,15 +310,19 @@ impl FilesystemSink {
     /// size/age check says so.
     async fn flush_metrics(
         &self,
-        map: &mut HashMap<(JobId, AttemptId), OpenSegment>,
+        map: &mut HashMap<SegmentKey, OpenSegment>,
         job: JobId,
         attempt: AttemptId,
         now: Timestamp,
         samples: &[&MetricSample],
     ) -> Result<(), WriteError> {
-        self.ensure_segment(map, job, attempt, now).await?;
-        let key = (job, attempt);
-        let pool = map.get(&key).expect("segment just ensured").pool.clone();
+        let open_key = (job, attempt, SinkKind::Metrics);
+        self.ensure_segment(map, open_key, now).await?;
+        let pool = map
+            .get(&open_key)
+            .expect("segment just ensured")
+            .pool
+            .clone();
         let mut tx = pool.begin().await?;
         for sample in samples {
             let at = sample.at.as_micros();
@@ -347,18 +368,22 @@ impl FilesystemSink {
         // the [`flush_logs`](Self::flush_logs) note. A reader interleaving
         // between commit and this note merely sees bounds a moment stale.
         {
-            let start = map.get(&key).expect("segment just ensured").start;
+            let start = map.get(&open_key).expect("segment just ensured").start;
             let mut cache = self
                 .inner
                 .metric_bounds
                 .lock()
                 .expect("metric_bounds poisoned");
-            let bounds = cache.entry(key).or_default().entry(start).or_default();
+            let bounds = cache
+                .entry((job, attempt))
+                .or_default()
+                .entry(start)
+                .or_default();
             for sample in samples {
                 bounds.note(sample.at.as_micros());
             }
         }
-        if let Some(segment) = map.get_mut(&key) {
+        if let Some(segment) = map.get_mut(&open_key) {
             segment.size = segment_size_on_disk(&segment.path);
         }
         Ok(())
@@ -367,15 +392,19 @@ impl FilesystemSink {
     /// Flush one attempt's log chunks in a single transaction (§8.4).
     async fn flush_logs(
         &self,
-        map: &mut HashMap<(JobId, AttemptId), OpenSegment>,
+        map: &mut HashMap<SegmentKey, OpenSegment>,
         job: JobId,
         attempt: AttemptId,
         now: Timestamp,
         chunks: &[&LogChunk],
     ) -> Result<(), WriteError> {
-        self.ensure_segment(map, job, attempt, now).await?;
-        let key = (job, attempt);
-        let pool = map.get(&key).expect("segment just ensured").pool.clone();
+        let open_key = (job, attempt, SinkKind::Logs);
+        self.ensure_segment(map, open_key, now).await?;
+        let pool = map
+            .get(&open_key)
+            .expect("segment just ensured")
+            .pool
+            .clone();
         let mut tx = pool.begin().await?;
         for chunk in chunks {
             let at = chunk.at.as_micros();
@@ -398,31 +427,33 @@ impl FilesystemSink {
         // interleaving between commit and this note merely sees bounds a
         // moment stale — the same read skew as querying an instant earlier.
         {
-            let start = map.get(&key).expect("segment just ensured").start;
+            let start = map.get(&open_key).expect("segment just ensured").start;
             let mut cache = self.inner.log_bounds.lock().expect("log_bounds poisoned");
-            let bounds = cache.entry(key).or_default().entry(start).or_default();
+            let bounds = cache
+                .entry((job, attempt))
+                .or_default()
+                .entry(start)
+                .or_default();
             for chunk in chunks {
                 bounds.note(chunk.stream, chunk.at.as_micros());
             }
         }
-        if let Some(segment) = map.get_mut(&key) {
+        if let Some(segment) = map.get_mut(&open_key) {
             segment.size = segment_size_on_disk(&segment.path);
         }
         Ok(())
     }
 
-    /// Ensure `(job, attempt)` has an open segment fit to receive `now`'s batch,
+    /// Ensure `key`'s stream has an open segment fit to receive `now`'s batch,
     /// rolling first if the pre-batch check trips (§8.4 — never mid-batch). A
     /// roll cleanly closes the old pool (checkpointing WAL, removing `-wal`) then
-    /// opens a fresh `seg-<start>.db`.
+    /// opens a fresh one.
     async fn ensure_segment(
         &self,
-        map: &mut HashMap<(JobId, AttemptId), OpenSegment>,
-        job: JobId,
-        attempt: AttemptId,
+        map: &mut HashMap<SegmentKey, OpenSegment>,
+        key: SegmentKey,
         now: Timestamp,
     ) -> Result<(), WriteError> {
-        let key = (job, attempt);
         let roll = match map.get(&key) {
             Some(segment) => should_roll(
                 segment.start,
@@ -437,30 +468,29 @@ impl FilesystemSink {
             if let Some(old) = map.remove(&key) {
                 old.pool.close().await;
             }
-            let segment = self.create_segment(job, attempt, now).await?;
+            let segment = self.create_segment(key, now).await?;
             map.insert(key, segment);
         }
         Ok(())
     }
 
-    /// Create a fresh segment for `(job, attempt)` (§8.4): make the attempt
+    /// Create a fresh segment for `key`'s stream (§8.4): make the attempt
     /// directory, pick a start strictly after any existing segment's (so starts
     /// stay strictly increasing across rolls *and* restarts), build the file,
     /// and open its WAL pool.
     ///
     /// The build is atomic from every reader's point of view (issue #112): the
     /// schema migration and `meta` rows are committed into a **temporary**
-    /// `seg-<start>.db.tmp` in rollback-journal mode (one self-contained file,
+    /// `<name>.db.tmp` in rollback-journal mode (one self-contained file,
     /// nothing in a WAL), which is closed and only then renamed to its
-    /// `seg-<start>.db` name. Readers list segments by the final name, so a
+    /// `<name>.db` name. Readers list segments by the final name, so a
     /// drain aborted mid-build — `HubInner::drop` aborts the drain tasks, and
     /// an agent crash can land anywhere — leaves at most a temp file that
     /// nothing opens and the sweep reclaims, never a listed segment with no
     /// tables that fails every reader of the attempt with `no such table`.
     async fn create_segment(
         &self,
-        job: JobId,
-        attempt: AttemptId,
+        (job, attempt, kind): SegmentKey,
         now: Timestamp,
     ) -> Result<OpenSegment, WriteError> {
         let dir = self
@@ -469,8 +499,8 @@ impl FilesystemSink {
             .join(job.to_string())
             .join(attempt.to_string());
         std::fs::create_dir_all(&dir)?;
-        let start = next_segment_start(&dir, now);
-        let path = dir.join(segment_filename(start));
+        let start = next_segment_start(&dir, kind, now);
+        let path = dir.join(segment_filename(kind, start));
         let tmp = temp_segment_path(&path);
         // A stale temp at this exact name (an earlier process aborted mid-build
         // with the same start) must not be adopted half-built.
@@ -542,9 +572,9 @@ impl super::LogSink for FilesystemSink {
 // ---- attempt end + retention (docker-executor.md §8.4, §9) ---------------
 
 impl FilesystemSink {
-    /// Mark an attempt ended (docker-executor.md §8.4): close its open segment
-    /// (if any) so no writer holds the file, then durably write the `ended`
-    /// marker (decimal µs). Idempotent — the first marker wins.
+    /// Mark an attempt ended (docker-executor.md §8.4): close its open segments
+    /// (if any) so no writer holds a file, then durably write the `ended`
+    /// marker (decimal µs, then the outcome). Idempotent — the first marker wins.
     ///
     /// An `Err` means the marker did **not** persist (e.g. `ENOSPC`) and the
     /// attempt still reads as live — which retention then protects rather than
@@ -556,11 +586,14 @@ impl FilesystemSink {
         job: &JobId,
         attempt: &AttemptId,
         at: Timestamp,
+        outcome: AttemptOutcome,
     ) -> std::io::Result<()> {
         {
             let mut map = self.inner.open.lock().await;
-            if let Some(segment) = map.remove(&(*job, *attempt)) {
-                segment.pool.close().await;
+            for kind in [SinkKind::Logs, SinkKind::Metrics] {
+                if let Some(segment) = map.remove(&(*job, *attempt, kind)) {
+                    segment.pool.close().await;
+                }
             }
         }
         let dir = self
@@ -572,70 +605,67 @@ impl FilesystemSink {
         if marker.exists() {
             return Ok(()); // first marker wins (idempotent)
         }
-        write_marker(&dir, &marker, at)
+        write_marker(&dir, &marker, at, outcome)
     }
 
-    /// Run one retention sweep (docker-executor.md §8.4). Under `Ok` pressure
-    /// only the normal-retention and live-cap deletions run; under `High`/
-    /// `Critical` ended attempts' segments additionally go early, oldest-ended-
-    /// first, until the watched filesystems read back below the high-water mark.
-    /// Returns the number of segments deleted. The janitor calls this with
-    /// `Timestamp::now()` and the current pressure.
+    /// Run one retention sweep (docker-executor.md §8.4): delete what is past its
+    /// age limit, then the lowest-scoring segments until the rest fit the budget.
+    /// Returns the number of segments deleted.
+    ///
+    /// `pressure` is the level the image cache has finished sweeping at (§9).
+    /// Below `High` the budget stays at its largest even if the disk reads
+    /// fuller: images have yet to have their turn.
     pub async fn sweep(&self, now: Timestamp, pressure: DiskPressure) -> usize {
-        self.sweep_with(now, pressure, || self.bytes_to_free())
-            .await
+        self.sweep_with(now, pressure, || {
+            crate::pressure::read_disk(&self.inner.root)
+        })
+        .await
     }
 
-    /// The sweep driver behind [`sweep`](Self::sweep), with the pressure
-    /// stop-condition injected as a closure so tests drive the pressure tier
-    /// with a synthetic bytes-to-free (the way `cache.rs` tests eviction purely).
-    /// The pure [`sweep_plan`] selects and orders; this executes the file
-    /// unlinks, re-sampling before each conditional deletion.
+    /// The sweep driver behind [`sweep`](Self::sweep), with the disk reading
+    /// injected so tests can choose how full it is. [`reclaim::plan`] decides;
+    /// this unlinks.
     async fn sweep_with(
         &self,
         now: Timestamp,
         pressure: DiskPressure,
-        mut bytes_to_free: impl FnMut() -> Option<ByteSize>,
+        read_disk: impl FnOnce() -> Option<DiskReading>,
     ) -> usize {
-        // Snapshot which files the writer currently holds open so the sweep
-        // never unlinks one from under it (close-check via the map, not just
-        // filenames — §8.4).
-        let open_paths: HashSet<PathBuf> = {
+        let root = self.inner.root.clone();
+        let mut streams = blocking(move || scan_streams(&root)).await;
+        // Then ask which files the writer holds open, so the sweep never unlinks
+        // one from under it (§8.4). In this order: a file listed above is either
+        // open still or closed for good, whereas one opened between the two the
+        // other way round would be listed and look closed.
+        {
             let map = self.inner.open.lock().await;
-            map.values().map(|segment| segment.path.clone()).collect()
-        };
-        let views = scan_attempts(&self.inner.root, &open_paths);
-        let plan = sweep_plan(
-            &views,
+            let open: HashSet<&Path> = map.values().map(|open| open.path.as_path()).collect();
+            for segment in streams.iter_mut().flat_map(|stream| &mut stream.segments) {
+                segment.open = open.contains(segment.path.as_path());
+            }
+        }
+        let plan = reclaim::plan(
+            &streams,
             now,
             self.inner.retention,
             self.inner.live_retention,
-            pressure,
+            &self.inner.score,
         );
 
         let mut deleted = 0;
-        for path in &plan.mandatory {
-            if delete_segment_files(path) {
+        let mut stuck = HashSet::new();
+        for deletion in &plan.expired {
+            if self.delete(deletion, ReclaimCause::Age, now, &mut stuck) {
                 deleted += 1;
             }
         }
-        if pressure >= DiskPressure::High {
-            for path in &plan.conditional {
-                // Resample before each conditional deletion and stop once
-                // genuinely below the mark. `None` (no local reading) keeps
-                // going — disk safety wins, every ended segment goes.
-                if let Some(over) = bytes_to_free() {
-                    if over.is_zero() {
-                        break;
-                    }
-                }
-                if delete_segment_files(path) {
-                    deleted += 1;
-                }
-            }
+        // Read after those deletions. No reading, no evidence of a shortage.
+        if let Some(disk) = read_disk() {
+            deleted += self.fit_budget(&plan, disk, pressure, now, &mut stuck);
         }
         self.reclaim_stale_temp_segments().await;
-        cleanup_empty_dirs(&self.inner.root);
+        let root = self.inner.root.clone();
+        blocking(move || cleanup_empty_dirs(&root, now)).await;
         if deleted > 0 {
             // Coarse invalidation on any deletion: both bounds caches are
             // derived state, and the next read of an affected attempt rebuilds
@@ -657,6 +687,119 @@ impl FilesystemSink {
         deleted
     }
 
+    /// Delete the lowest-scoring segments until the rest fit the budget,
+    /// returning how many went.
+    ///
+    /// One reading serves the whole pass, with the usage left worked out from
+    /// what has been deleted. Reading again after each unlink would overshoot on
+    /// a filesystem that frees space late, or while a reader holds the file.
+    ///
+    /// Segments that may not be deleted count as usage by something else. Charged
+    /// to the budget, enough running jobs would use it all up and cost every
+    /// finished one its logs, without that ever bringing telemetry under it.
+    fn fit_budget<'a>(
+        &self,
+        plan: &'a reclaim::SweepPlan,
+        disk: DiskReading,
+        pressure: DiskPressure,
+        now: Timestamp,
+        stuck: &mut HashSet<(&'a Path, SinkKind)>,
+    ) -> usize {
+        let inner = &self.inner;
+        let mut budget = inner.budget;
+        if pressure < DiskPressure::High {
+            budget.min_pct = budget.max_pct;
+        }
+        let total = disk.total.as_u64();
+        // What of the plan from `index` on can still go.
+        let charged = |index: usize, stuck: &HashSet<(&Path, SinkKind)>| -> u64 {
+            plan.scored[index..]
+                .iter()
+                .filter(|deletion| !stuck.contains(&deletion.stream()))
+                .map(|deletion| deletion.bytes)
+                .sum()
+        };
+        let mut held = charged(0, stuck);
+        let mut other = disk.used.as_u64().saturating_sub(held);
+        let mut freed = 0;
+        let mut deleted = 0;
+        for (index, deletion) in plan.scored.iter().enumerate() {
+            if stuck.contains(&deletion.stream()) {
+                continue;
+            }
+            if !reclaim::over_budget(held, other, total, &budget, inner.pressure) {
+                break;
+            }
+            if self.delete(deletion, ReclaimCause::DiskSpace, now, stuck) {
+                held -= deletion.bytes;
+                freed += deletion.bytes;
+                deleted += 1;
+            } else {
+                // Now stuck, so other streams must not go to make up for it.
+                let left = charged(index, stuck);
+                other += held - left;
+                held = left;
+            }
+        }
+        if deleted > 0 {
+            tracing::warn!(
+                root = %inner.root.display(),
+                segments = deleted,
+                freed = %ByteSize::from_bytes(freed),
+                kept = %ByteSize::from_bytes(held),
+                disk_used = %disk.used,
+                disk_total = %disk.total,
+                "telemetry was over its disk budget; deleted the least valuable logs and metrics \
+                 before the end of their retention (§8.4)"
+            );
+        }
+        deleted
+    }
+
+    /// Delete one segment, first leaving word for readers: why, if it is the
+    /// last of its stream, or that the start is missing. Returns whether it went.
+    ///
+    /// A stream whose oldest segment cannot be deleted is `stuck` for the rest of
+    /// the sweep: carrying on with the next one would leave a gap in the middle.
+    fn delete<'a>(
+        &self,
+        deletion: &'a Deletion,
+        cause: ReclaimCause,
+        now: Timestamp,
+        stuck: &mut HashSet<(&'a Path, SinkKind)>,
+    ) -> bool {
+        let stream = deletion.stream();
+        if stuck.contains(&stream) {
+            return false;
+        }
+        let trimmed = deletion.dir.join(trimmed_marker(deletion.kind));
+        let was_trimmed = trimmed.exists();
+        let leave_word = || {
+            if deletion.last {
+                write_reclaim_note(&self.inner.root, &deletion.dir, deletion.kind, cause, now)
+            } else {
+                std::fs::File::create(&trimmed).map(drop)
+            }
+        };
+        let word = leave_word();
+        if !delete_segment_files(&deletion.path) {
+            if !was_trimmed {
+                let _ = std::fs::remove_file(&trimmed);
+            }
+            stuck.insert(stream);
+            return false;
+        }
+        // A full disk may have had no room for even an empty file until now.
+        if let Err(err) = word.or_else(|_| leave_word()) {
+            tracing::warn!(
+                path = %deletion.path.display(),
+                error = %err,
+                "deleted a telemetry segment without recording it; readers will not be told (§8.4)"
+            );
+        }
+        true
+    }
+
     /// Unlink temp segment files left by a build that never reached its
     /// rename ([`create_segment`](Self::create_segment)): a drain aborted at
     /// hub drop, or an earlier agent process that crashed mid-roll. Candidates
@@ -666,7 +809,8 @@ impl FilesystemSink {
     /// stale — no clock heuristic, no risk of pulling a live build out from
     /// under the writer. A temp created after the walk waits for the next sweep.
     async fn reclaim_stale_temp_segments(&self) {
-        let candidates = list_temp_segments(&self.inner.root);
+        let root = self.inner.root.clone();
+        let candidates = blocking(move || list_temp_segments(&root)).await;
         if candidates.is_empty() {
             return;
         }
@@ -675,22 +819,6 @@ impl FilesystemSink {
             tracing::debug!(path = %tmp.display(), "reclaiming a stale temp telemetry segment (§8.4)");
             delete_temp_segment_files(tmp);
         }
-    }
-
-    /// The pressure sweep's byte target: the max over [`pressure_paths`] of the
-    /// bytes each filesystem must free to fall below `high_pct`
-    /// ([`crate::pressure::bytes_over_pct`]). `None` = no local reading (empty
-    /// paths or all-failed `statvfs`), read as "drop every ended segment".
-    ///
-    /// [`pressure_paths`]: FilesystemSinkOptions::pressure_paths
-    fn bytes_to_free(&self) -> Option<ByteSize> {
-        let mut target: Option<ByteSize> = None;
-        for path in &self.inner.pressure_paths {
-            if let Some(over) = crate::pressure::bytes_over_pct(path, self.inner.high_pct) {
-                target = Some(target.map_or(over, |current| current.max(over)));
-            }
-        }
-        target
     }
 }
 
@@ -701,7 +829,17 @@ impl FilesystemSink {
 /// otherwise it sweeps every [`JANITOR_INTERVAL`].
 pub fn spawn_retention_janitor(
     sink: FilesystemSink,
+    pressure: watch::Receiver<DiskPressure>,
+) -> JoinHandle<()> {
+    let root = sink.inner.root.clone();
+    spawn_janitor_with(sink, pressure, move || crate::pressure::read_disk(&root))
+}
+
+/// [`spawn_retention_janitor`] with the disk reading injected (tests).
+fn spawn_janitor_with(
+    sink: FilesystemSink,
     mut pressure: watch::Receiver<DiskPressure>,
+    read_disk: impl Fn() -> Option<DiskReading> + Send + Sync + 'static,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(JANITOR_INTERVAL);
@@ -718,7 +856,7 @@ pub fn spawn_retention_janitor(
                 }
             }
             let level = *pressure.borrow();
-            sink.sweep(Timestamp::now(), level).await;
+            sink.sweep_with(Timestamp::now(), level, &read_disk).await;
         }
     })
 }
@@ -842,6 +980,8 @@ pub struct LogPage {
     /// means older chunks existed and were pruned (the API's `truncated`
     /// verdict). `None` when the attempt has no matching chunks.
     pub earliest_at: Option<Timestamp>,
+    /// True when older data was deleted from the front of this stream.
+    pub trimmed: bool,
     /// The newest retained `at`, the mirror of [`earliest_at`](LogPage::earliest_at).
     pub latest_at: Option<Timestamp>,
 }
@@ -882,6 +1022,8 @@ pub struct MetricPage {
     /// existed and were pruned (the API's `truncated` verdict). `None` when the
     /// attempt has no samples.
     pub earliest_at: Option<Timestamp>,
+    /// True when older data was deleted from the front of this stream.
+    pub trimmed: bool,
     /// The newest retained sample `at`, the mirror of
     /// [`earliest_at`](MetricPage::earliest_at).
     pub latest_at: Option<Timestamp>,
@@ -899,6 +1041,9 @@ pub enum StoreError {
         job: JobId,
         /// The requested attempt.
         attempt: AttemptId,
+        /// Why its telemetry was deleted, when this store recently deleted it.
+        /// `None` when it never held any, or the note itself has aged out.
+        reclaimed: Option<ReclaimCause>,
     },
     /// A filesystem error walking the segment set.
     #[error("telemetry store I/O error: {0}")]
@@ -926,8 +1071,8 @@ impl FilesystemSink {
                 out.push(AttemptTelemetry {
                     job,
                     attempt,
-                    ended_at: read_ended_marker(&attempt_dir),
-                    segments: list_segments(&attempt_dir).len(),
+                    ended_at: read_ended_marker(&attempt_dir).map(|(at, _)| at),
+                    segments: list_all_segments(&attempt_dir).len(),
                 });
             }
         }
@@ -952,8 +1097,7 @@ impl FilesystemSink {
         stream: Option<LogStream>,
         query: LogQuery,
     ) -> Result<Vec<StoredLogChunk>, StoreError> {
-        let dir = self.attempt_dir_existing(job, attempt)?;
-        let segments = list_segments(&dir);
+        let segments = self.stream_segments(job, attempt, SinkKind::Logs)?;
         let stream_filter = stream.map(LogStream::to_i64);
         match query {
             LogQuery::Range { from, to } => {
@@ -1031,7 +1175,7 @@ impl FilesystemSink {
     /// `earliest_at`/`latest_at` span the whole stream-filtered attempt,
     /// **independent** of the window/resume, so the caller can detect head
     /// truncation. [`StoreError::UnknownAttempt`] when no directory exists for
-    /// the attempt (its telemetry has fallen out of retention, or none was
+    /// the attempt (its telemetry has been deleted, or none was
     /// written) — the RPC maps that to its `UnknownAttempt` arm.
     pub async fn log_page(
         &self,
@@ -1039,8 +1183,7 @@ impl FilesystemSink {
         attempt: &AttemptId,
         query: &LogPageQuery,
     ) -> Result<LogPage, StoreError> {
-        let dir = self.attempt_dir_existing(job, attempt)?;
-        let segments = list_segments(&dir);
+        let segments = self.stream_segments(job, attempt, SinkKind::Logs)?;
         let stream_filter = query.stream.map(LogStream::to_i64);
 
         // The per-segment data-time bounds cache (ADR 0034 review): closed
@@ -1368,6 +1511,7 @@ impl FilesystemSink {
             chunks,
             exhausted,
             earliest_at,
+            trimmed: self.is_trimmed(job, attempt, SinkKind::Logs),
             latest_at,
         })
     }
@@ -1385,8 +1529,7 @@ impl FilesystemSink {
         from: Timestamp,
         to: Timestamp,
     ) -> Result<Vec<MetricSample>, StoreError> {
-        let dir = self.attempt_dir_existing(job, attempt)?;
-        let segments = list_segments(&dir);
+        let segments = self.stream_segments(job, attempt, SinkKind::Metrics)?;
         let mut out = Vec::new();
         for (_, path) in &segments {
             let Some(mut conn) = self.open_read(path).await? else {
@@ -1430,7 +1573,7 @@ impl FilesystemSink {
     /// `earliest_at`/`latest_at` span the whole attempt, **independent** of the
     /// window/resume, so the caller can detect head truncation.
     /// [`StoreError::UnknownAttempt`] when no directory exists for the attempt
-    /// (its telemetry has fallen out of retention, or none was written) — the
+    /// (its telemetry has been deleted, or none was written) — the
     /// RPC maps that to its `UnknownAttempt` arm.
     pub async fn metric_page(
         &self,
@@ -1438,16 +1581,13 @@ impl FilesystemSink {
         attempt: &AttemptId,
         query: &MetricPageQuery,
     ) -> Result<MetricPage, StoreError> {
-        let dir = self.attempt_dir_existing(job, attempt)?;
-        let segments = list_segments(&dir);
+        let segments = self.stream_segments(job, attempt, SinkKind::Metrics)?;
 
         // The per-segment metric data-time bounds cache (ADR 0034 review):
         // closed segments are probed once per lifetime, the open segment's entry
         // is writer-maintained, and everything below plans against these bounds
         // so per-request IO touches only the segments that can contribute —
-        // never all retained segments. Logs and metrics share segments, so a
-        // log-heavy attempt can hold thousands of metric-free segments; the
-        // cache lets a page skip them without an open. §8.2 replay means a later
+        // never all retained segments. §8.2 replay means a later
         // segment can hold older rows; the bounds are true data-time extents, so
         // that overlap is captured exactly.
         let bounds = self.ensure_metric_bounds(job, attempt, &segments).await?;
@@ -1634,6 +1774,7 @@ impl FilesystemSink {
             samples,
             exhausted,
             earliest_at,
+            trimmed: self.is_trimmed(job, attempt, SinkKind::Metrics),
             latest_at,
         })
     }
@@ -1650,8 +1791,7 @@ impl FilesystemSink {
         job: &JobId,
         attempt: &AttemptId,
     ) -> Result<Option<Timestamp>, StoreError> {
-        let dir = self.attempt_dir_existing(job, attempt)?;
-        let segments = list_segments(&dir);
+        let segments = self.stream_segments(job, attempt, SinkKind::Logs)?;
         let mut max: Option<Timestamp> = None;
         for (_, path) in &segments {
             let Some(mut conn) = self.open_read(path).await? else {
@@ -1671,26 +1811,46 @@ impl FilesystemSink {
         Ok(max)
     }
 
-    /// The attempt's directory, or [`StoreError::UnknownAttempt`] if it does not
-    /// exist. A directory that vanishes mid-read is tolerated per segment (§8.4).
-    fn attempt_dir_existing(
+    /// One stream's segments, ascending by start, or
+    /// [`StoreError::UnknownAttempt`] when the attempt left nothing here or the
+    /// stream has been deleted. Empty when the attempt is here but this stream
+    /// never recorded anything. A segment that vanishes mid-read is tolerated
+    /// (§8.4).
+    fn stream_segments(
         &self,
         job: &JobId,
         attempt: &AttemptId,
-    ) -> Result<PathBuf, StoreError> {
-        let dir = self
-            .inner
+        kind: SinkKind,
+    ) -> Result<Vec<(Timestamp, PathBuf)>, StoreError> {
+        let dir = self.attempt_dir(job, attempt);
+        let segments = list_segments(&dir, kind);
+        if !segments.is_empty() {
+            return Ok(segments);
+        }
+        let reclaimed = read_reclaim_note(&self.inner.root, attempt, kind);
+        if reclaimed.is_none() && dir.is_dir() {
+            return Ok(segments);
+        }
+        Err(StoreError::UnknownAttempt {
+            job: *job,
+            attempt: *attempt,
+            reclaimed,
+        })
+    }
+
+    /// Whether older data was deleted from the front of a stream.
+    fn is_trimmed(&self, job: &JobId, attempt: &AttemptId, kind: SinkKind) -> bool {
+        self.attempt_dir(job, attempt)
+            .join(trimmed_marker(kind))
+            .exists()
+    }
+
+    /// Where an attempt's segments live.
+    fn attempt_dir(&self, job: &JobId, attempt: &AttemptId) -> PathBuf {
+        self.inner
             .root
             .join(job.to_string())
-            .join(attempt.to_string());
-        if dir.is_dir() {
-            Ok(dir)
-        } else {
-            Err(StoreError::UnknownAttempt {
-                job: *job,
-                attempt: *attempt,
-            })
-        }
+            .join(attempt.to_string())
     }
 
     /// Open a segment read-write in WAL mode for a read (docker-executor.md
@@ -2621,131 +2781,64 @@ fn should_roll(
     size >= segment_max.as_u64() || now.duration_since(start) >= segment_max_age
 }
 
-/// A read-only view of one attempt's on-disk segments, the pure input to
-/// [`sweep_plan`].
-struct AttemptSweepView {
-    ended_at: Option<Timestamp>,
-    segments: Vec<SegmentView>,
-}
-
-/// One segment in an [`AttemptSweepView`], ordered ascending by `start`.
-struct SegmentView {
-    start: Timestamp,
-    path: PathBuf,
-    open: bool,
-}
-
-/// The ordered deletions one sweep will make (docker-executor.md §8.4).
-/// `mandatory` runs unconditionally (normal retention + the live cap);
-/// `conditional` runs only under pressure, in order, gated by the driver's
-/// per-deletion resample.
-struct SweepPlan {
-    mandatory: Vec<PathBuf>,
-    conditional: Vec<PathBuf>,
-}
-
-/// The pure sweep policy (docker-executor.md §8.4), so selection and ordering
-/// are unit-testable without a filesystem or `statvfs`. Never selects a segment
-/// the writer holds open, and never a live attempt's newest segment.
-fn sweep_plan(
-    views: &[AttemptSweepView],
-    now: Timestamp,
-    retention: CoreDuration,
-    live_retention: CoreDuration,
-    pressure: DiskPressure,
-) -> SweepPlan {
-    let mut mandatory = Vec::new();
-    // Ended-but-not-yet-expired attempts, for the pressure tier, tagged with
-    // their end time so the tier deletes oldest-ended-first.
-    let mut pressure_attempts: Vec<(Timestamp, Vec<PathBuf>)> = Vec::new();
-
-    for view in views {
-        match view.ended_at {
-            Some(ended) => {
-                // Rule 1: past retention → delete every segment (an ended
-                // attempt is closed, so its newest is deletable too).
-                if now.duration_since(ended) > retention {
-                    for segment in &view.segments {
-                        if !segment.open {
-                            mandatory.push(segment.path.clone());
-                        }
-                    }
-                } else {
-                    let paths: Vec<PathBuf> = view
-                        .segments
-                        .iter()
-                        .filter(|segment| !segment.open)
-                        .map(|segment| segment.path.clone())
-                        .collect();
-                    if !paths.is_empty() {
-                        pressure_attempts.push((ended, paths));
-                    }
-                }
-            }
-            None => {
-                // Rule 3 + 4: a live attempt's closed segment k (has a successor
-                // k+1, so never the newest) goes once the successor has existed
-                // longer than the live cap. Derived purely from filenames.
-                let count = view.segments.len();
-                for k in 0..count.saturating_sub(1) {
-                    let successor_start = view.segments[k + 1].start;
-                    let segment = &view.segments[k];
-                    if !segment.open && now.duration_since(successor_start) > live_retention {
-                        mandatory.push(segment.path.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    // Rule 2: under pressure, the remaining ended attempts go oldest-ended-first
-    // (and oldest segment first within each — the vecs are already ascending).
-    let mut conditional = Vec::new();
-    if pressure >= DiskPressure::High {
-        pressure_attempts.sort_by_key(|(ended, _)| *ended);
-        for (_, paths) in pressure_attempts {
-            conditional.extend(paths);
-        }
-    }
-
-    SweepPlan {
-        mandatory,
-        conditional,
+/// Run a walk of the whole telemetry tree off the async workers.
+async fn blocking<T: Send + 'static>(walk: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(walk).await {
+        Ok(result) => result,
+        Err(err) => match err.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // Cancelled: the runtime is shutting down, and this task with it.
+            Err(_) => std::future::pending().await,
+        },
     }
 }
 
-/// Scan `root` for every attempt's segments, tagging each segment with whether
-/// the writer holds it open (docker-executor.md §8.4). Unparseable id
-/// directories are skipped and warned about.
-fn scan_attempts(root: &Path, open_paths: &HashSet<PathBuf>) -> Vec<AttemptSweepView> {
-    let mut views = Vec::new();
+/// Scan `root` for every attempt's streams (docker-executor.md §8.4), with no
+/// segment marked open yet. Unparseable id directories are skipped and warned
+/// about.
+fn scan_streams(root: &Path) -> Vec<StreamView> {
+    let mut streams = Vec::new();
     for (_, job_dir) in list_id_dirs::<JobId>(root) {
         for (_, attempt_dir) in list_id_dirs::<AttemptId>(&job_dir) {
-            let segments = list_segments(&attempt_dir)
-                .into_iter()
-                .map(|(start, path)| SegmentView {
-                    start,
-                    open: open_paths.contains(&path),
-                    path,
-                })
-                .collect();
-            views.push(AttemptSweepView {
-                ended_at: read_ended_marker(&attempt_dir),
-                segments,
-            });
+            let ended = read_ended_marker(&attempt_dir);
+            for kind in [SinkKind::Logs, SinkKind::Metrics] {
+                let segments = list_segments(&attempt_dir, kind)
+                    .into_iter()
+                    .map(|(start, path)| SegmentView {
+                        start,
+                        bytes: segment_size_on_disk(&path),
+                        open: false,
+                        path,
+                    })
+                    .collect();
+                streams.push(StreamView {
+                    dir: attempt_dir.clone(),
+                    kind,
+                    ended,
+                    segments,
+                });
+            }
         }
     }
-    views
+    streams
 }
 
-/// The `seg-<start-µs>.db` filename for a segment start, zero-padded to 20
+/// What a stream's segment filenames start with.
+fn segment_prefix(kind: SinkKind) -> &'static str {
+    match kind {
+        SinkKind::Logs => "seg-",
+        SinkKind::Metrics => "metrics-",
+    }
+}
+
+/// The `<prefix><start-µs>.db` filename for a segment start, zero-padded to 20
 /// digits so lexicographic order matches time order (docker-executor.md §8.4).
-fn segment_filename(start: Timestamp) -> String {
-    format!("seg-{:020}.db", start.as_micros())
+fn segment_filename(kind: SinkKind, start: Timestamp) -> String {
+    format!("{}{:020}.db", segment_prefix(kind), start.as_micros())
 }
 
-/// The suffix a segment carries while it is being built: `seg-<start>.db.tmp`
-/// (docker-executor.md §8.4). Not a `.db` name, so [`parse_segment_start`]
+/// The suffix a segment carries while it is being built: `<name>.db.tmp`
+/// (docker-executor.md §8.4). Not a `.db` name, so [`parse_segment_name`]
 /// and every reader ignore it until the rename.
 const TEMP_SEGMENT_SUFFIX: &str = ".tmp";
 
@@ -2782,6 +2875,9 @@ fn list_temp_segments(root: &Path) -> Vec<PathBuf> {
         return temps;
     };
     for job_entry in jobs.flatten() {
+        if job_entry.file_name() == NOTES_DIR {
+            continue;
+        }
         let Ok(attempts) = std::fs::read_dir(job_entry.path()) else {
             continue;
         };
@@ -2796,7 +2892,7 @@ fn list_temp_segments(root: &Path) -> Vec<PathBuf> {
                 };
                 if name
                     .strip_suffix(TEMP_SEGMENT_SUFFIX)
-                    .is_some_and(|db| parse_segment_start(db).is_some())
+                    .is_some_and(|db| parse_segment_name(db).is_some())
                 {
                     temps.push(path);
                 }
@@ -2806,28 +2902,44 @@ fn list_temp_segments(root: &Path) -> Vec<PathBuf> {
     temps
 }
 
-/// Parse a segment start out of a `seg-<µs>.db` filename, or `None` for anything
+/// Parse a segment filename into its stream and start, or `None` for anything
 /// else (a `-wal`/`-shm` sibling, a `.tmp` under construction, the `ended`
 /// marker, junk).
-fn parse_segment_start(name: &str) -> Option<Timestamp> {
-    let digits = name.strip_prefix("seg-")?.strip_suffix(".db")?;
-    Timestamp::from_micros(digits.parse::<i64>().ok()?)
+fn parse_segment_name(name: &str) -> Option<(SinkKind, Timestamp)> {
+    let name = name.strip_suffix(".db")?;
+    [SinkKind::Logs, SinkKind::Metrics]
+        .into_iter()
+        .find_map(|kind| {
+            let digits = name.strip_prefix(segment_prefix(kind))?;
+            let start = Timestamp::from_micros(digits.parse::<i64>().ok()?)?;
+            Some((kind, start))
+        })
 }
 
-/// The next segment start for `dir`: `now`, bumped strictly past any existing
+/// The next start for a segment of `kind` in `dir`: `now`, bumped strictly past any existing
 /// segment's start so starts stay strictly increasing across rolls and restarts
 /// even if the clock stalls or regresses (docker-executor.md §8.4).
-fn next_segment_start(dir: &Path, now: Timestamp) -> Timestamp {
+fn next_segment_start(dir: &Path, kind: SinkKind, now: Timestamp) -> Timestamp {
     let mut floor = now.as_micros();
-    for (start, _) in list_segments(dir) {
+    for (start, _) in list_segments(dir, kind) {
         floor = floor.max(start.as_micros().saturating_add(1));
     }
     Timestamp::from_micros(floor).unwrap_or_else(Timestamp::max_value)
 }
 
-/// List a directory's segment files as `(start, path)`, ascending by start.
-/// A missing directory is an empty list.
-fn list_segments(dir: &Path) -> Vec<(Timestamp, PathBuf)> {
+/// List one stream's segment files in a directory as `(start, path)`, ascending
+/// by start. A missing directory is an empty list.
+fn list_segments(dir: &Path, kind: SinkKind) -> Vec<(Timestamp, PathBuf)> {
+    let mut segments = list_all_segments(dir);
+    segments.retain(|(of, ..)| *of == kind);
+    segments
+        .into_iter()
+        .map(|(_, start, path)| (start, path))
+        .collect()
+}
+
+/// [`list_segments`] over both streams.
+fn list_all_segments(dir: &Path) -> Vec<(SinkKind, Timestamp, PathBuf)> {
     let mut segments = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return segments;
@@ -2837,11 +2949,11 @@ fn list_segments(dir: &Path) -> Vec<(Timestamp, PathBuf)> {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if let Some(start) = parse_segment_start(name) {
-            segments.push((start, path));
+        if let Some((kind, start)) = parse_segment_name(name) {
+            segments.push((kind, start, path));
         }
     }
-    segments.sort_by_key(|(start, _)| *start);
+    segments.sort_by_key(|(_, start, _)| *start);
     segments
 }
 
@@ -2865,6 +2977,7 @@ where
         };
         match name.parse::<T>() {
             Ok(id) => out.push((id, path)),
+            Err(_) if name == NOTES_DIR => {}
             Err(_) => tracing::warn!(
                 dir = %dir.display(),
                 entry = name,
@@ -2889,6 +3002,9 @@ fn segment_size_on_disk(path: &Path) -> u64 {
 /// (docker-executor.md §8.4). Returns whether the main file was removed.
 fn delete_segment_files(path: &Path) -> bool {
     let removed = std::fs::remove_file(path).is_ok();
+    if !removed && path.exists() {
+        return false; // still a segment, and its `-wal` may hold committed rows
+    }
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(sibling(path, suffix));
     }
@@ -2907,31 +3023,40 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 /// the `ended` marker and any orphaned `-wal`/`-shm` journal files, then the
 /// now-empty attempt and job directories (docker-executor.md §8.4). Stale temp
 /// segments were reclaimed just before by [`reclaim_stale_temp_segments`].
+/// Reclaim notes past [`NOTE_DAYS`] go too.
 ///
 /// [`reclaim_stale_temp_segments`]: FilesystemSink::reclaim_stale_temp_segments
 /// Whole-file/dir unlinks only; every error is tolerated (a non-empty dir
 /// simply stays).
-fn cleanup_empty_dirs(root: &Path) {
+fn cleanup_empty_dirs(root: &Path, now: Timestamp) {
     let Ok(jobs) = std::fs::read_dir(root) else {
         return;
     };
     for job_entry in jobs.flatten() {
         let job_dir = job_entry.path();
-        if !job_dir.is_dir() {
+        if !job_dir.is_dir() || job_entry.file_name() == NOTES_DIR {
             continue;
         }
         if let Ok(attempts) = std::fs::read_dir(&job_dir) {
             for attempt_entry in attempts.flatten() {
                 let attempt_dir = attempt_entry.path();
-                if attempt_dir.is_dir() && list_segments(&attempt_dir).is_empty() {
+                if !attempt_dir.is_dir() {
+                    continue;
+                }
+                // Trimming leaves survivors behind, so not only in empty ones.
+                remove_orphan_journal_files(&attempt_dir);
+                if list_all_segments(&attempt_dir).is_empty() {
                     let _ = std::fs::remove_file(attempt_dir.join("ended"));
-                    remove_orphan_journal_files(&attempt_dir);
+                    for kind in [SinkKind::Logs, SinkKind::Metrics] {
+                        let _ = std::fs::remove_file(attempt_dir.join(trimmed_marker(kind)));
+                    }
                     let _ = std::fs::remove_dir(&attempt_dir);
                 }
             }
         }
         let _ = std::fs::remove_dir(&job_dir);
     }
+    expire_reclaim_notes(root, now);
 }
 
 /// Unlink `seg-*.db-wal`/`-shm` files whose `seg-*.db` no longer exists. A
@@ -2959,26 +3084,119 @@ fn remove_orphan_journal_files(dir: &Path) {
         else {
             continue;
         };
-        if parse_segment_start(db_name).is_some() && !dir.join(db_name).exists() {
+        if parse_segment_name(db_name).is_some() && !dir.join(db_name).exists() {
             let _ = std::fs::remove_file(&path);
         }
     }
 }
 
-/// Read an attempt's `ended` marker (decimal µs), or `None` if absent or
-/// unparseable (treated as still-live).
-fn read_ended_marker(dir: &Path) -> Option<Timestamp> {
+/// Read an attempt's `ended` marker, or `None` if absent or unparseable
+/// (treated as still-live). Only an explicit success reads as one.
+fn read_ended_marker(dir: &Path) -> Option<(Timestamp, AttemptOutcome)> {
     let raw = std::fs::read_to_string(dir.join("ended")).ok()?;
-    Timestamp::from_micros(raw.trim().parse::<i64>().ok()?)
+    let mut words = raw.split_whitespace();
+    let at = Timestamp::from_micros(words.next()?.parse::<i64>().ok()?)?;
+    let outcome = match words.next() {
+        Some("succeeded") => AttemptOutcome::Succeeded,
+        _ => AttemptOutcome::Failed,
+    };
+    Some((at, outcome))
 }
 
-/// Durably write the `ended` marker (decimal µs) via a temp file + rename, so a
-/// crash never leaves a half-written marker (docker-executor.md §8.4).
-fn write_marker(dir: &Path, marker: &Path, at: Timestamp) -> std::io::Result<()> {
+/// Durably write the `ended` marker (`<µs> succeeded|failed`) via a temp file +
+/// rename, so a crash never leaves a half-written marker (docker-executor.md
+/// §8.4).
+fn write_marker(
+    dir: &Path,
+    marker: &Path,
+    at: Timestamp,
+    outcome: AttemptOutcome,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let tmp = sibling(marker, ".tmp");
-    std::fs::write(&tmp, at.as_micros().to_string())?;
+    let outcome = match outcome {
+        AttemptOutcome::Succeeded => "succeeded",
+        AttemptOutcome::Failed => "failed",
+    };
+    std::fs::write(&tmp, format!("{} {outcome}", at.as_micros()))?;
     std::fs::rename(&tmp, marker)
+}
+
+/// The empty file in an attempt's directory saying that a stream has lost its
+/// start.
+fn trimmed_marker(kind: SinkKind) -> &'static str {
+    match kind {
+        SinkKind::Logs => "trimmed-logs",
+        SinkKind::Metrics => "trimmed-metrics",
+    }
+}
+
+/// The filename of the note that `attempt`'s stream was deleted for `cause`.
+fn note_name(attempt: &str, kind: SinkKind, cause: ReclaimCause) -> String {
+    let kind = match kind {
+        SinkKind::Logs => "logs",
+        SinkKind::Metrics => "metrics",
+    };
+    let cause = match cause {
+        ReclaimCause::Age => "age",
+        ReclaimCause::DiskSpace => "space",
+    };
+    format!("{attempt}.{kind}-{cause}")
+}
+
+/// The day notes written at `at` are filed under.
+fn note_day(at: Timestamp) -> i64 {
+    at.as_micros().div_euclid(24 * 60 * 60 * 1_000_000)
+}
+
+/// Note why a stream of the attempt in `attempt_dir` is about to go
+/// ([`NOTES_DIR`]). Written before the last segment is unlinked, and only
+/// consulted once there are none.
+fn write_reclaim_note(
+    root: &Path,
+    attempt_dir: &Path,
+    kind: SinkKind,
+    cause: ReclaimCause,
+    now: Timestamp,
+) -> std::io::Result<()> {
+    let Some(attempt) = attempt_dir.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let dir = root.join(NOTES_DIR).join(note_day(now).to_string());
+    std::fs::create_dir_all(&dir)?;
+    std::fs::File::create(dir.join(note_name(attempt, kind, cause))).map(drop)
+}
+
+/// The note directories under `root`, with the day each is for.
+fn note_days(root: &Path) -> Vec<(i64, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(root.join(NOTES_DIR)) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| Some((entry.file_name().to_str()?.parse().ok()?, entry.path())))
+        .collect()
+}
+
+/// Why `attempt`'s stream was deleted, if a note says so.
+fn read_reclaim_note(root: &Path, attempt: &AttemptId, kind: SinkKind) -> Option<ReclaimCause> {
+    let attempt = attempt.to_string();
+    let days = note_days(root);
+    [ReclaimCause::DiskSpace, ReclaimCause::Age]
+        .into_iter()
+        .find(|cause| {
+            let name = note_name(&attempt, kind, *cause);
+            days.iter().any(|(_, dir)| dir.join(&name).exists())
+        })
+}
+
+/// Drop the notes from more than [`NOTE_DAYS`] whole days ago.
+fn expire_reclaim_notes(root: &Path, now: Timestamp) {
+    for (day, dir) in note_days(root) {
+        if day < note_day(now) - NOTE_DAYS {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 /// Group a batch by `(job, attempt)`, preserving each group's slice order (the
@@ -3093,9 +3311,9 @@ mod tests {
     }
 
     fn segment_files(dir: &Path) -> Vec<PathBuf> {
-        list_segments(dir)
+        list_all_segments(dir)
             .into_iter()
-            .map(|(_, path)| path)
+            .map(|(.., path)| path)
             .collect()
     }
 
@@ -3119,7 +3337,7 @@ mod tests {
             sink.append_metrics_at(&batch, now).await;
         }
         let dir = attempt_dir(&sink, job, attempt);
-        let segments = list_segments(&dir);
+        let segments = list_segments(&dir, SinkKind::Metrics);
         assert_eq!(segments.len(), 3, "one segment per rolled append");
         // Strictly increasing, non-overlapping starts.
         for pair in segments.windows(2) {
@@ -3534,7 +3752,9 @@ mod tests {
         let (job, attempt, alloc) = (JobId::new(), AttemptId::new(), AllocationId::new());
         sink.append_metrics_at(&[metric(job, attempt, alloc, at(0))], at(0))
             .await;
-        sink.attempt_ended(&job, &attempt, at(100)).await.unwrap();
+        sink.attempt_ended(&job, &attempt, at(100), AttemptOutcome::Succeeded)
+            .await
+            .unwrap();
         // Before retention elapses: nothing deleted.
         let deleted = sink.sweep(at(150), DiskPressure::Ok).await;
         assert_eq!(deleted, 0);
@@ -3545,47 +3765,226 @@ mod tests {
         assert!(!attempt_dir(&sink, job, attempt).exists());
     }
 
+    /// A tiny filesystem that is completely full: the budget is one byte.
+    fn full_disk() -> Option<DiskReading> {
+        Some(DiskReading {
+            total: ByteSize::from_bytes(100),
+            used: ByteSize::from_bytes(100),
+        })
+    }
+
+    /// One attempt with `segments` one-row metric segments, ended at 10.
+    async fn ended_attempt(sink: &FilesystemSink, job: JobId, segments: i64) -> AttemptId {
+        let (attempt, alloc) = (AttemptId::new(), AllocationId::new());
+        for t in 0..segments {
+            sink.append_metrics_at(&[metric(job, attempt, alloc, at(t))], at(t))
+                .await;
+        }
+        sink.attempt_ended(&job, &attempt, at(10), AttemptOutcome::Succeeded)
+            .await
+            .unwrap();
+        attempt
+    }
+
+    fn reclaimed(
+        sink: &FilesystemSink,
+        job: JobId,
+        attempt: AttemptId,
+        kind: SinkKind,
+    ) -> Option<ReclaimCause> {
+        match sink.stream_segments(&job, &attempt, kind) {
+            Err(StoreError::UnknownAttempt { reclaimed, .. }) => reclaimed,
+            other => panic!("expected the stream to be gone, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
-    async fn pressure_sweep_deletes_oldest_ended_first() {
+    async fn over_budget_an_attempt_loses_only_its_oldest_segments() {
         let root = TempDir::new().unwrap();
-        // A long retention keeps both attempts out of the normal (mandatory) tier
-        // so only the pressure tier can touch them.
         let sink = sink_with(root.path().join("tel"), |opts| {
-            opts.retention = CoreDuration::from_hours(24);
+            opts.segment_max = ByteSize::from_bytes(1); // roll each append
         })
         .await;
-        let (job, alloc) = (JobId::new(), AllocationId::new());
-        let older = AttemptId::new();
-        let newer = AttemptId::new();
-        sink.append_metrics_at(&[metric(job, older, alloc, at(0))], at(0))
-            .await;
-        sink.attempt_ended(&job, &older, at(10)).await.unwrap();
-        sink.append_metrics_at(&[metric(job, newer, alloc, at(0))], at(0))
-            .await;
-        sink.attempt_ended(&job, &newer, at(20)).await.unwrap();
+        let job = JobId::new();
+        let attempt = ended_attempt(&sink, job, 4).await;
+        let segments = segment_files(&attempt_dir(&sink, job, attempt));
+        let bytes: u64 = segments.iter().map(|path| segment_size_on_disk(path)).sum();
+        let page = |sink: FilesystemSink| async move {
+            sink.metric_page(&job, &attempt, &metric_page_query(LogOrder::Ascending))
+                .await
+                .unwrap()
+        };
+        assert!(!page(sink.clone()).await.trimmed);
 
-        // Synthetic bytes-to-free: over the mark for the first deletion, below it
-        // after — so exactly one (the oldest-ended) segment goes.
-        let mut calls = 0;
+        // A disk at 90%, where the default budget is 5.5% and grows by 0.9
+        // points per point freed, sized so that telemetry is 6% of it.
+        let total = bytes * 100 / 6;
+        let disk = Some(DiskReading {
+            total: ByteSize::from_bytes(total),
+            used: ByteSize::from_bytes(total * 90 / 100),
+        });
+        // Until images have been swept the budget stays at 10%.
+        assert_eq!(sink.sweep_with(at(100), DiskPressure::Ok, || disk).await, 0);
+        // Without a reading there is no evidence of a shortage.
+        assert_eq!(
+            sink.sweep_with(at(100), DiskPressure::High, || None).await,
+            0
+        );
+        assert_eq!(
+            sink.sweep_with(at(100), DiskPressure::High, || disk).await,
+            1
+        );
+        assert_eq!(
+            segment_files(&attempt_dir(&sink, job, attempt)),
+            segments[1..]
+        );
+        let page = page(sink.clone()).await;
+        assert_eq!(page.samples.len(), 3);
+        assert!(page.trimmed, "the reader is told the start is missing");
+    }
+
+    // A running job's open segment cannot be deleted, so it must not use up the
+    // budget at the expense of finished jobs'.
+    #[tokio::test]
+    async fn an_open_segment_does_not_cost_finished_attempts_theirs() {
+        let root = TempDir::new().unwrap();
+        let sink = sink_with(root.path().join("tel"), |_| {}).await;
+        let job = JobId::new();
+        let finished = ended_attempt(&sink, job, 1).await;
+        let (running, alloc) = (AttemptId::new(), AllocationId::new());
+        let line = vec![b'x'; 4 << 20];
+        sink.append_logs_at(
+            &[log(job, running, alloc, at(1), LogStream::Stdout, &line)],
+            at(1),
+        )
+        .await;
+        // 1% of this is room for the finished attempt, not for the running one.
+        let disk = ByteSize::from_mib(100);
         let deleted = sink
-            .sweep_with(at(100), DiskPressure::High, || {
-                calls += 1;
-                if calls == 1 {
-                    Some(ByteSize::from_mib(1))
-                } else {
-                    Some(ByteSize::ZERO)
-                }
+            .sweep_with(at(100), DiskPressure::Critical, || {
+                Some(DiskReading {
+                    total: disk,
+                    used: disk,
+                })
+            })
+            .await;
+        assert_eq!(deleted, 0);
+        for attempt in [finished, running] {
+            assert_eq!(segment_files(&attempt_dir(&sink, job, attempt)).len(), 1);
+        }
+    }
+
+    // What cannot be recorded or deleted must not end in a silent gap.
+    #[tokio::test]
+    async fn a_segment_that_will_not_go_holds_back_the_rest_of_its_stream() {
+        let root = TempDir::new().unwrap();
+        let sink = sink_with(root.path().join("tel"), |opts| {
+            opts.segment_max = ByteSize::from_bytes(1); // roll each append
+        })
+        .await;
+        let job = JobId::new();
+        let attempt = ended_attempt(&sink, job, 3).await;
+        let dir = attempt_dir(&sink, job, attempt);
+        // A directory in the oldest segment's place cannot be unlinked. Its
+        // `-wal` makes it far larger than the budget below.
+        let oldest = segment_files(&dir)[0].clone();
+        std::fs::remove_file(&oldest).unwrap();
+        std::fs::create_dir(&oldest).unwrap();
+        std::fs::write(sibling(&oldest, "-wal"), vec![0; 4 << 20]).unwrap();
+        let bystander = ended_attempt(&sink, job, 1).await;
+        let disk = ByteSize::from_mib(100);
+        let deleted = sink
+            .sweep_with(at(100), DiskPressure::Critical, || {
+                Some(DiskReading {
+                    total: disk,
+                    used: disk,
+                })
+            })
+            .await;
+        assert_eq!(deleted, 0, "nor does anyone else pay for it");
+        assert_eq!(segment_files(&dir).len(), 3);
+        assert_eq!(segment_files(&attempt_dir(&sink, job, bystander)).len(), 1);
+        assert!(!sink.is_trimmed(&job, &attempt, SinkKind::Metrics));
+    }
+
+    // A long log must not take the attempt's usage history with it.
+    #[tokio::test]
+    async fn logs_and_metrics_are_reclaimed_separately() {
+        let root = TempDir::new().unwrap();
+        let sink = sink_with(root.path().join("tel"), |_| {}).await;
+        let (job, attempt, alloc) = (JobId::new(), AttemptId::new(), AllocationId::new());
+        let line = vec![b'x'; 4 << 20];
+        sink.append_logs_at(
+            &[log(job, attempt, alloc, at(1), LogStream::Stdout, &line)],
+            at(1),
+        )
+        .await;
+        sink.append_metrics_at(&[metric(job, attempt, alloc, at(1))], at(1))
+            .await;
+        sink.attempt_ended(&job, &attempt, at(10), AttemptOutcome::Failed)
+            .await
+            .unwrap();
+        // 1% of this is room for the metrics and not for the logs.
+        let disk = ByteSize::from_mib(100);
+        let deleted = sink
+            .sweep_with(at(100), DiskPressure::Critical, || {
+                Some(DiskReading {
+                    total: disk,
+                    used: disk,
+                })
             })
             .await;
         assert_eq!(deleted, 1);
-        assert!(
-            !attempt_dir(&sink, job, older).exists(),
-            "oldest-ended attempt is deleted first"
-        );
         assert_eq!(
-            segment_files(&attempt_dir(&sink, job, newer)).len(),
-            1,
-            "the newer-ended attempt is retained once below the mark"
+            reclaimed(&sink, job, attempt, SinkKind::Logs),
+            Some(ReclaimCause::DiskSpace)
+        );
+        let samples = sink.metric_samples(&job, &attempt, at(0), at(9)).await;
+        assert_eq!(samples.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reclaimed_attempt_says_why_until_the_note_expires() {
+        let root = TempDir::new().unwrap();
+        let sink = sink_with(root.path().join("tel"), |opts| {
+            opts.retention = CoreDuration::from_secs(1_000);
+        })
+        .await;
+        let job = JobId::new();
+        let squeezed = ended_attempt(&sink, job, 1).await;
+        sink.sweep_with(at(100), DiskPressure::High, full_disk)
+            .await;
+        let aged = ended_attempt(&sink, job, 1).await;
+        sink.sweep(at(2_000), DiskPressure::Ok).await;
+        assert!(
+            !sink.inner.root.join(job.to_string()).exists(),
+            "a note does not keep the job's directory"
+        );
+
+        let day = CoreDuration::from_hours(24);
+        for now in [at(2_000), at(2_000) + day + day + day] {
+            sink.sweep(now, DiskPressure::Ok).await;
+            for (attempt, cause) in [
+                (squeezed, Some(ReclaimCause::DiskSpace)),
+                (aged, Some(ReclaimCause::Age)),
+                (AttemptId::new(), None),
+            ] {
+                assert_eq!(reclaimed(&sink, job, attempt, SinkKind::Metrics), cause);
+            }
+        }
+        sink.sweep(at(2_000) + day + day + day + day, DiskPressure::Ok)
+            .await;
+        assert_eq!(reclaimed(&sink, job, aged, SinkKind::Metrics), None);
+        assert!(sink.list_attempts(None).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_marker_without_an_outcome_counts_as_failed() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("ended"), "5000000").unwrap();
+        assert_eq!(
+            read_ended_marker(dir.path()),
+            Some((at(5), AttemptOutcome::Failed))
         );
     }
 
@@ -3627,9 +4026,7 @@ mod tests {
         // Critical with a synthetic "always over the mark": a live attempt's open
         // segment must still survive (rule 4).
         let deleted = sink
-            .sweep_with(at(1_000_000), DiskPressure::Critical, || {
-                Some(ByteSize::from_mib(1))
-            })
+            .sweep_with(at(1_000_000), DiskPressure::Critical, full_disk)
             .await;
         assert_eq!(deleted, 0);
         assert_eq!(segment_files(&attempt_dir(&sink, job, attempt)).len(), 1);
@@ -3740,20 +4137,21 @@ mod tests {
         let (job, attempt, alloc) = (JobId::new(), AttemptId::new(), AllocationId::new());
         sink.append_metrics_at(&[metric(job, attempt, alloc, at(0))], at(0))
             .await;
-        sink.attempt_ended(&job, &attempt, at(500)).await.unwrap();
+        sink.attempt_ended(&job, &attempt, at(500), AttemptOutcome::Succeeded)
+            .await
+            .unwrap();
 
         let marker = attempt_dir(&sink, job, attempt).join("ended");
         let content = std::fs::read_to_string(&marker).unwrap();
-        assert_eq!(content, at(500).as_micros().to_string());
+        let expected = format!("{} succeeded", at(500).as_micros());
+        assert_eq!(content, expected);
 
         // A second end never overwrites the first marker.
-        sink.attempt_ended(&job, &attempt, at(999)).await.unwrap();
+        sink.attempt_ended(&job, &attempt, at(999), AttemptOutcome::Succeeded)
+            .await
+            .unwrap();
         let content = std::fs::read_to_string(&marker).unwrap();
-        assert_eq!(
-            content,
-            at(500).as_micros().to_string(),
-            "first marker wins"
-        );
+        assert_eq!(content, expected, "first marker wins");
 
         // The end closed the open segment, and list_attempts reflects the marker.
         let attempts = sink.list_attempts(Some(&job)).await.unwrap();
@@ -3795,7 +4193,7 @@ mod tests {
         let obstruction = job_dir.join(attempt.to_string());
         std::fs::write(&obstruction, b"in the way").unwrap();
 
-        sink.attempt_ended(&job, &attempt, at(500))
+        sink.attempt_ended(&job, &attempt, at(500), AttemptOutcome::Succeeded)
             .await
             .expect_err("an unpersisted marker must surface");
         // Still live: no marker was recorded.
@@ -3805,7 +4203,7 @@ mod tests {
         std::fs::remove_file(&obstruction).unwrap();
         sink.append_metrics_at(&[metric(job, attempt, alloc, at(400))], at(400))
             .await;
-        sink.attempt_ended(&job, &attempt, at(500))
+        sink.attempt_ended(&job, &attempt, at(500), AttemptOutcome::Succeeded)
             .await
             .expect("retry succeeds once the obstruction clears");
         let attempts = sink.list_attempts(Some(&job)).await.unwrap();
@@ -3867,7 +4265,7 @@ mod tests {
             )
             .await;
 
-        let segments = list_segments(&dir);
+        let segments = list_segments(&dir, SinkKind::Logs);
         assert_eq!(segments.len(), 2, "restart opens a fresh segment");
         assert_eq!(segments[0].1, seg_a, "the previous segment file remains");
         assert!(
@@ -3974,7 +4372,9 @@ mod tests {
         let (job, attempt, alloc) = (JobId::new(), AttemptId::new(), AllocationId::new());
         sink.append_metrics_at(&[metric(job, attempt, alloc, at(0))], at(0))
             .await;
-        sink.attempt_ended(&job, &attempt, at(100)).await.unwrap();
+        sink.attempt_ended(&job, &attempt, at(100), AttemptOutcome::Succeeded)
+            .await
+            .unwrap();
 
         // Exactly ended_at + retention: still kept.
         let deleted = sink.sweep(at(160), DiskPressure::Ok).await;
@@ -3995,9 +4395,7 @@ mod tests {
     #[tokio::test]
     async fn janitor_wakes_on_pressure_and_exits_when_the_sender_closes() {
         let root = TempDir::new().unwrap();
-        // Retention far in the future: only the pressure tier can reclaim. No
-        // pressure_paths means no local reading, so under High every ended
-        // segment goes (disk safety wins).
+        // Retention far in the future: only the budget can reclaim.
         let sink = sink_with(root.path().join("tel"), |opts| {
             opts.retention = CoreDuration::from_hours(24);
         })
@@ -4009,10 +4407,24 @@ mod tests {
         let now = Timestamp::now();
         sink.append_metrics_at(&[metric(job, attempt, alloc, now)], now)
             .await;
-        sink.attempt_ended(&job, &attempt, now).await.unwrap();
+        sink.attempt_ended(&job, &attempt, now, AttemptOutcome::Succeeded)
+            .await
+            .unwrap();
 
         let (tx, rx) = watch::channel(DiskPressure::Ok);
-        let handle = spawn_retention_janitor(sink.clone(), rx);
+        // A full disk that this attempt is 5% of: inside the largest budget and
+        // outside the smallest.
+        let bytes: u64 = segment_files(&attempt_dir(&sink, job, attempt))
+            .iter()
+            .map(|path| segment_size_on_disk(path))
+            .sum();
+        let size = ByteSize::from_bytes(bytes * 20);
+        let handle = spawn_janitor_with(sink.clone(), rx, move || {
+            Some(DiskReading {
+                total: size,
+                used: size,
+            })
+        });
         // Let the interval's immediate first tick sweep under Ok: no deletion.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(
@@ -4059,7 +4471,9 @@ mod tests {
             )
             .await;
         }
-        sink.attempt_ended(&job, &attempt, at(10)).await.unwrap();
+        sink.attempt_ended(&job, &attempt, at(10), AttemptOutcome::Succeeded)
+            .await
+            .unwrap();
 
         let reader = {
             let sink = sink.clone();
@@ -4124,7 +4538,9 @@ mod tests {
             at(1),
         )
         .await;
-        sink.attempt_ended(&job, &attempt, at(2)).await.unwrap();
+        sink.attempt_ended(&job, &attempt, at(2), AttemptOutcome::Succeeded)
+            .await
+            .unwrap();
         let dir = attempt_dir(&sink, job, attempt);
         std::fs::write(dir.join("seg-00000000000000000000.db-wal"), b"stale").unwrap();
         std::fs::write(dir.join("seg-00000000000000000000.db-shm"), b"stale").unwrap();
@@ -4180,7 +4596,7 @@ mod tests {
         let dir = abort_first_segment_creation(&sink, job, attempt, alloc).await;
 
         assert!(
-            list_segments(&dir).is_empty(),
+            list_all_segments(&dir).is_empty(),
             "a half-built segment must never be listed: {:?}",
             std::fs::read_dir(&dir)
                 .unwrap()
@@ -4200,7 +4616,7 @@ mod tests {
             at(2),
         )
         .await;
-        assert_eq!(list_segments(&dir).len(), 1);
+        assert_eq!(list_all_segments(&dir).len(), 1);
         assert_eq!(
             sink.max_log_timestamp(&job, &attempt).await.unwrap(),
             Some(at(2))
@@ -5514,20 +5930,16 @@ mod tests {
         assert_eq!(opened, 1, "only the covering segment is opened");
     }
 
-    /// The core of the PR-review scenario: logs and metrics share segments, so a
-    /// log-heavy attempt accumulates many metric-free segments. Once the bounds
-    /// cache is warm, a metric page must skip every one of them — opening only
-    /// the segment that actually holds metrics — rather than `MIN`/`MAX`-probing
-    /// thousands of segments per request.
+    /// However many log segments an attempt has, reading its metrics opens none.
     #[tokio::test]
-    async fn metric_page_skips_metric_free_segments_when_warm() {
+    async fn metric_page_never_opens_a_log_segment() {
         let root = TempDir::new().unwrap();
         let sink = sink_with(root.path().join("tel"), |o| {
             o.segment_max = ByteSize::from_bytes(1);
         })
         .await;
         let (job, attempt, alloc) = (JobId::new(), AttemptId::new(), AllocationId::new());
-        // Six log-only segments (t=1..=6), then one metric-bearing segment (t=7).
+        // Six log segments (t=1..=6), then one metric segment (t=7).
         const LOG_SEGMENTS: i64 = 6;
         for t in 1..=LOG_SEGMENTS {
             sink.append_logs_at(
@@ -5539,26 +5951,12 @@ mod tests {
         sink.append_metrics_at(&[metric(job, attempt, alloc, at(7))], at(7))
             .await;
 
+        // A fresh handle, so that nothing is cached: one bounds probe and one read.
+        let sink = sink_with(root.path().join("tel"), |_| {}).await;
         let query = metric_page_query(LogOrder::Descending);
-
-        // First (cold for the log-only segments) page: their bounds are lazily
-        // probed once and cached as empty; the result is exact.
         let page = sink.metric_page(&job, &attempt, &query).await.unwrap();
         assert_eq!(m_ats(&page), vec![7]);
-        assert_eq!(page.earliest_at, Some(at(7)));
-        assert_eq!(page.latest_at, Some(at(7)));
-
-        // Warm: the metric-free segments are cached-empty, so the page opens only
-        // the single metric-bearing segment — no matter how many log segments
-        // pile up.
-        let before = sink.inner.segments_opened.load(Ordering::Relaxed);
-        let page = sink.metric_page(&job, &attempt, &query).await.unwrap();
-        assert_eq!(m_ats(&page), vec![7]);
-        let opened = sink.inner.segments_opened.load(Ordering::Relaxed) - before;
-        assert_eq!(
-            opened, 1,
-            "only the metric-bearing segment opens; {LOG_SEGMENTS} log-only segments are pruned"
-        );
+        assert_eq!(sink.inner.segments_opened.load(Ordering::Relaxed), 2);
     }
 
     /// The metrics twin of `log_page_cold_cache_probes_once_then_stays_bounded`:
@@ -5652,7 +6050,9 @@ mod tests {
 
         // End + expire `doomed`, then sweep: its segments are deleted and, per
         // the coarse rule, the whole metric_bounds map is cleared.
-        sink.attempt_ended(&job, &doomed, at(100)).await.unwrap();
+        sink.attempt_ended(&job, &doomed, at(100), AttemptOutcome::Succeeded)
+            .await
+            .unwrap();
         let deleted = sink.sweep(at(200), DiskPressure::Ok).await;
         assert!(deleted > 0, "the expired attempt's segments were deleted");
 

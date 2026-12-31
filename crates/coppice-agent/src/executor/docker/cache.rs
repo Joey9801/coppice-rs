@@ -146,6 +146,11 @@ pub struct CacheOptions {
     pub pressure_paths: Vec<PathBuf>,
     /// `pressure.high_pct` — the high-water mark a `High` sweep evicts below.
     pub high_pct: u8,
+    /// Told the pressure level each janitor sweep ran at, once that sweep is
+    /// done. The telemetry janitors take their pressure from here, so logs are
+    /// only considered after images have had their turn (§9). `None` when
+    /// nothing waits on the cache (tests).
+    pub swept: Option<watch::Sender<DiskPressure>>,
 }
 
 /// The result of resolving a job's image reference (§7). `inspect` is the fully
@@ -281,6 +286,8 @@ struct CacheInner {
     /// The shared host disk-pressure signal (§9): `prepare` drops hints under
     /// `High`, and a sweep's plan escalates with it.
     pressure: watch::Receiver<DiskPressure>,
+    /// Where finished sweeps are announced ([`CacheOptions::swept`]).
+    swept: Option<watch::Sender<DiskPressure>>,
     /// The tracked-image state (§7); never held across an await.
     state: Mutex<CacheState>,
     /// Per-reference singleflight map (§7). A `std::sync::Mutex` guards the map
@@ -351,6 +358,7 @@ impl ImageCache {
             pressure_paths: options.pressure_paths,
             high_pct: options.high_pct,
             pressure,
+            swept: options.swept,
             state: Mutex::new(CacheState {
                 entries,
                 pins: HashMap::new(),
@@ -1119,7 +1127,13 @@ pub(crate) fn spawn_janitor(
                     }
                 }
             }
+            // Read before the sweep: a rise during it wakes the loop again, and
+            // must not be announced as handled by a sweep that began below it.
+            let level = *pressure.borrow_and_update();
             cache.sweep(Timestamp::now()).await;
+            if let Some(swept) = &cache.inner.swept {
+                swept.send_if_modified(|announced| std::mem::replace(announced, level) != level);
+            }
         }
     })
 }
@@ -1724,8 +1738,16 @@ mod tests {
     /// pure-orchestration tests. The `docker` client is never dialed by
     /// `fetch_with` (the closure stands in for the daemon-touching pull).
     fn test_cache(max_pulls: usize) -> ImageCache {
-        let docker = api::connect("tcp://127.0.0.1:2375").expect("lazy http client");
         let (_tx, rx) = watch::channel(DiskPressure::Ok);
+        test_cache_with(max_pulls, rx, None)
+    }
+
+    fn test_cache_with(
+        max_pulls: usize,
+        rx: watch::Receiver<DiskPressure>,
+        swept: Option<watch::Sender<DiskPressure>>,
+    ) -> ImageCache {
+        let docker = api::connect("tcp://127.0.0.1:2375").expect("lazy http client");
         ImageCache::new(
             docker,
             NodeId::new(),
@@ -1738,6 +1760,7 @@ mod tests {
                 state_path: None,
                 pressure_paths: Vec::new(),
                 high_pct: 85,
+                swept,
             },
         )
     }
@@ -1751,6 +1774,28 @@ mod tests {
             digest: digest.to_string(),
             pulled: false,
         }
+    }
+
+    // The telemetry janitors wait on this, so it must follow the pressure even
+    // when the daemon cannot be reached: a dead daemon must not also stop logs
+    // from being reclaimed.
+    #[tokio::test]
+    async fn the_janitor_announces_the_pressure_it_swept_at() {
+        let (pressure, rx) = watch::channel(DiskPressure::Ok);
+        let (swept_tx, mut swept) = watch::channel(DiskPressure::Ok);
+        let cache = test_cache_with(1, rx.clone(), Some(swept_tx));
+        let janitor = spawn_janitor(cache, rx);
+        for level in [DiskPressure::High, DiskPressure::Critical, DiskPressure::Ok] {
+            pressure.send(level).unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                swept.wait_for(|announced| *announced == level),
+            )
+            .await
+            .expect("announced well before the 60s tick")
+            .unwrap();
+        }
+        janitor.abort();
     }
 
     #[tokio::test]
