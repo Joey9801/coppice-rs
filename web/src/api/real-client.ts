@@ -52,6 +52,7 @@ import {
   type QuotaEntityNode,
   type QuotaEntityStats,
   type QuotaEntityView,
+  type ReclaimCause,
   type Resources,
   type Session,
   type TimelineEvent,
@@ -1102,6 +1103,7 @@ interface WireUsageSourceRecord {
   availability: WireUsageAvailability
   truncated: boolean
   earliest_available_at: string | null
+  reclaimed: ReclaimCause | null
   reason: string | null
 }
 
@@ -1138,6 +1140,7 @@ function getJobUsage(id: JobId, attempt: AttemptId | null): Promise<GetJobUsageR
         availability: s.availability,
         truncated: s.truncated,
         earliestAvailableAt: toDateOrNull(s.earliest_available_at),
+        reclaimed: s.reclaimed,
         reason: s.reason,
       })),
       nextCursor: body.next_cursor,
@@ -1167,6 +1170,7 @@ interface WireLogSourceRecord {
   availability: WireLogAvailability
   truncated: boolean
   earliest_available_at: string | null
+  reclaimed: ReclaimCause | null
   reason: string | null
 }
 
@@ -1210,6 +1214,7 @@ function getJobLogs(id: JobId, cursor: string | null, request: LogRequest): Prom
         node: source.node,
         availability: source.availability,
         truncated: source.truncated,
+        reclaimed: source.reclaimed,
         reason: source.reason,
         earliestAvailableAt: toDateOrNull(source.earliest_available_at),
       })),

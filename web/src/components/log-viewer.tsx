@@ -348,7 +348,7 @@ export function LogViewer({
               {gaps.map((source) => (
                 <p key={source.attempt} title={source.attempt}>
                   {shortId(source.attempt)} · {source.availability.replaceAll('_', ' ')}
-                  {source.truncated ? ' · older output expired' : ''}
+                  {source.truncated ? ' · older output deleted' : ''}
                   {source.reason ? ` · ${source.reason}` : ''}
                 </p>
               ))}

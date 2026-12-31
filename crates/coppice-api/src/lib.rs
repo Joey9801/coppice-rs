@@ -644,19 +644,31 @@ pub struct LogPage {
     /// page; false when a cap cut it short and a further page exists.
     pub exhausted: bool,
     /// The store's oldest/newest retained `at_us` for this attempt, when
-    /// known. A requested `from_us` earlier than `earliest_at_us` means older
-    /// chunks existed and were pruned (the API's `truncated` verdict).
+    /// known.
     pub earliest_at_us: Option<i64>,
     pub latest_at_us: Option<i64>,
+    /// True when the store has deleted older data from the front of this stream.
+    pub trimmed: bool,
+}
+
+/// Why a node deleted an attempt's telemetry. An `UnknownAttempt` answer
+/// carries `None` when the node has no record of deleting any: it was never
+/// written, or was deleted too long ago to remember.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReclaimCause {
+    /// It reached the end of its retention.
+    Age,
+    /// It was deleted before then, to free disk space.
+    DiskSpace,
 }
 
 /// The result of one `FetchLogs`: a page, or the store holding no data for the
-/// attempt at all (segments pruned, or telemetry never written — the "gone"
+/// attempt at all (deleted, or telemetry never written — the "gone"
 /// signal behind the `expired` availability verdict).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogFetchOutcome {
     Chunks(LogPage),
-    UnknownAttempt,
+    UnknownAttempt { reclaimed: Option<ReclaimCause> },
 }
 
 /// Why a `fetch_logs` RPC could not be completed against the target node.
@@ -738,10 +750,11 @@ pub struct MetricsPage {
     /// page; false when `max_samples` cut it short and a further page exists.
     pub exhausted: bool,
     /// The store's oldest/newest retained sample `at_us` for this attempt, when
-    /// known. A requested `from_us` earlier than `earliest_at_us` means older
-    /// samples existed and were pruned (the API's `truncated` verdict).
+    /// known.
     pub earliest_at_us: Option<i64>,
     pub latest_at_us: Option<i64>,
+    /// True when the store has deleted older data from the front of this stream.
+    pub trimmed: bool,
 }
 
 /// The result of one `FetchMetrics`: a page, or the store holding no data for
@@ -750,7 +763,7 @@ pub struct MetricsPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetricsFetchOutcome {
     Samples(MetricsPage),
-    UnknownAttempt,
+    UnknownAttempt { reclaimed: Option<ReclaimCause> },
 }
 
 /// Why a `fetch_metrics` RPC could not be completed against the target node.

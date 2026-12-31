@@ -30,7 +30,7 @@ use coppice_core::time::Timestamp;
 
 use crate::{
     Consistency, ControlPlane, LogResumePosition, MetricsFetchError, MetricsFetchOutcome,
-    MetricsFetchRequest, MetricsPage,
+    MetricsFetchRequest, MetricsPage, ReclaimCause,
 };
 
 use super::dto::{
@@ -391,33 +391,56 @@ async fn walk<P: ControlPlane>(
                 ));
                 i += 1;
             }
-            Ok(MetricsFetchOutcome::UnknownAttempt) => {
-                sources.push(source(
-                    attempt_id,
-                    Some(node_id),
-                    UsageAvailability::Expired,
-                    false,
-                    None,
-                    Some(format!(
-                        "node {node_id} no longer retains metrics for this attempt \
-                         (it ran there; telemetry has fallen out of retention)"
-                    )),
-                ));
+            Ok(MetricsFetchOutcome::UnknownAttempt { reclaimed }) => {
+                let reason = match reclaimed {
+                    Some(ReclaimCause::Age) => format!(
+                        "node {node_id} deleted this attempt's metrics at the end of their retention"
+                    ),
+                    Some(ReclaimCause::DiskSpace) => format!(
+                        "node {node_id} deleted this attempt's metrics early, to free disk space"
+                    ),
+                    None => format!(
+                        "node {node_id} holds no metrics for this attempt \
+                         (it ran there; they were deleted, or never recorded)"
+                    ),
+                };
+                sources.push(UsageSourceRecord {
+                    reclaimed: reclaimed.map(Into::into),
+                    ..source(
+                        attempt_id,
+                        Some(node_id),
+                        UsageAvailability::Expired,
+                        false,
+                        None,
+                        Some(reason),
+                    )
+                });
                 i += 1;
             }
             Ok(MetricsFetchOutcome::Samples(page)) => {
                 // The store honored `max_samples`, so every returned sample fits
                 // the remaining page budget.
-                let truncated = matches!(
-                    (request.from_us, page.earliest_at_us),
-                    (Some(from), Some(earliest)) if from < earliest
-                );
+                // Something older was deleted, the request reaches back to it, and
+                // this is the page that would have shown it: the first of an
+                // ascending walk or the last of a descending one.
+                let at_start = if order.ascending() {
+                    resume.is_none()
+                } else {
+                    page.exhausted
+                };
+                let truncated = page.trimmed
+                    && at_start
+                    && match (request.from_us, page.earliest_at_us) {
+                        (Some(from), Some(earliest)) => from < earliest,
+                        _ => true,
+                    };
                 sources.push(UsageSourceRecord {
                     attempt: attempt_id,
                     node: Some(node_id),
                     availability: UsageAvailability::Available,
                     truncated,
                     earliest_available_at: page.earliest_at_us.and_then(Timestamp::from_micros),
+                    reclaimed: None,
                     reason: None,
                 });
 
@@ -565,6 +588,7 @@ fn source(
         availability,
         truncated,
         earliest_available_at,
+        reclaimed: None,
         reason,
     }
 }
@@ -884,6 +908,7 @@ mod tests {
             exhausted: true,
             earliest_at_us: earliest,
             latest_at_us: latest,
+            trimmed: false,
         }))
     }
 
@@ -981,56 +1006,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn truncated_when_earliest_is_after_the_from_bound() {
-        let job = JobId::new();
-        let (node, node_rec) = good_node();
-        let attempt = AttemptId::new();
-        let mut state = StateMachine::default();
-        state.jobs.insert(job, job_rec(job, vec![attempt]));
-        state
-            .attempts
-            .insert(attempt, attempt_rec(attempt, job, node, true));
-        state.nodes.insert(node, node_rec);
-        let plane = Arc::new(FakePlane::new(state));
-        // Store's earliest (5_000_000) is later than the requested `from`
-        // (1970-01-01T00:00:01Z = 1_000_000µs): older samples were pruned.
-        plane.seed(attempt, page(vec![sample(5_000_000)]));
+    async fn truncated_when_the_request_reaches_past_a_deleted_start() {
+        // The store holds data from 5s on.
+        for (trimmed, query, truncated) in [
+            (true, "", true),
+            (true, "?from=1970-01-01T00:00:01Z", true),
+            (true, "?from=1970-01-01T00:00:05Z", false),
+            (true, "?order=asc", true),
+            // Only the newest was wanted, and there is more before it.
+            (true, "?order=desc&limit=1", false),
+            (true, "?order=asc&limit=1", true),
+            // Nothing was deleted: the attempt just had nothing to say sooner.
+            (false, "?from=1970-01-01T00:00:01Z", false),
+        ] {
+            let job = JobId::new();
+            let (node, node_rec) = good_node();
+            let attempt = AttemptId::new();
+            let mut state = StateMachine::default();
+            state.jobs.insert(job, job_rec(job, vec![attempt]));
+            state
+                .attempts
+                .insert(attempt, attempt_rec(attempt, job, node, true));
+            state.nodes.insert(node, node_rec);
+            let plane = Arc::new(FakePlane::new(state));
+            let mut outcome = page(vec![sample(5_000_000)]);
+            if let Ok(MetricsFetchOutcome::Samples(page)) = &mut outcome {
+                page.trimmed = trimmed;
+                page.exhausted = !query.contains("limit=1");
+            }
+            plane.seed(attempt, outcome);
 
-        let (status, body) = get(
-            plane,
-            &format!("/api/v1/jobs/{job}/usage?from=1970-01-01T00:00:01Z"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["sources"][0]["availability"], "available");
-        assert_eq!(body["sources"][0]["truncated"], true);
-        assert_eq!(
-            body["sources"][0]["earliest_available_at"],
-            "1970-01-01T00:00:05.000000Z"
-        );
+            let (status, body) = get(plane, &format!("/api/v1/jobs/{job}/usage{query}")).await;
+            assert_eq!(status, StatusCode::OK);
+            let source = &body["sources"][0];
+            assert_eq!(source["availability"], "available");
+            assert_eq!(source["truncated"], truncated, "{trimmed} {query}");
+            assert_eq!(
+                source["earliest_available_at"],
+                "1970-01-01T00:00:05.000000Z"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn unknown_attempt_answer_is_expired() {
-        let job = JobId::new();
-        let (node, node_rec) = good_node();
-        let attempt = AttemptId::new();
-        let mut state = StateMachine::default();
-        state.jobs.insert(job, job_rec(job, vec![attempt]));
-        state
-            .attempts
-            .insert(attempt, attempt_rec(attempt, job, node, true));
-        state.nodes.insert(node, node_rec);
-        let plane = Arc::new(FakePlane::new(state));
-        plane.seed(attempt, Ok(MetricsFetchOutcome::UnknownAttempt));
+    async fn unknown_attempt_answer_is_expired_with_its_cause() {
+        for (reclaimed, wire, reason) in [
+            (Some(ReclaimCause::Age), "age", "end of their retention"),
+            (
+                Some(ReclaimCause::DiskSpace),
+                "disk_space",
+                "free disk space",
+            ),
+            (None, "", "never recorded"),
+        ] {
+            let job = JobId::new();
+            let (node, node_rec) = good_node();
+            let attempt = AttemptId::new();
+            let mut state = StateMachine::default();
+            state.jobs.insert(job, job_rec(job, vec![attempt]));
+            state
+                .attempts
+                .insert(attempt, attempt_rec(attempt, job, node, true));
+            state.nodes.insert(node, node_rec);
+            let plane = Arc::new(FakePlane::new(state));
+            plane.seed(
+                attempt,
+                Ok(MetricsFetchOutcome::UnknownAttempt { reclaimed }),
+            );
 
-        let (status, body) = get(plane, &format!("/api/v1/jobs/{job}/usage")).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["sources"][0]["availability"], "expired");
-        assert!(body["sources"][0]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("retention"));
+            let (status, body) = get(plane, &format!("/api/v1/jobs/{job}/usage")).await;
+            assert_eq!(status, StatusCode::OK);
+            let source = &body["sources"][0];
+            assert_eq!(source["availability"], "expired");
+            assert_eq!(source["reclaimed"].as_str().unwrap_or(""), wire);
+            assert!(source["reason"].as_str().unwrap().contains(reason));
+        }
     }
 
     #[tokio::test]
@@ -1256,6 +1306,7 @@ mod tests {
                 exhausted: false,
                 earliest_at_us: Some(7_000_000),
                 latest_at_us: Some(7_000_000),
+                trimmed: false,
             })),
         );
 

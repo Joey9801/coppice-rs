@@ -3229,20 +3229,27 @@ export class MockWorld {
         availability,
         truncated: false,
         earliestAvailableAt: null,
+        reclaimed: null,
         reason: availability === 'not_started' ? 'attempt never reached Running' : null,
       }
       return { samples: [], sources: [source], nextCursor: null }
     }
 
-    // A few finished attempts have outlived their node's telemetry retention.
-    if (attempt.endedAtUs !== null && hashSeed(attempt.id + 'retention') % 8 === 0) {
+    // A few finished attempts have had their telemetry deleted, some of them
+    // early because the node ran short of disk.
+    const fate = hashSeed(attempt.id + 'retention') % 16
+    if (attempt.endedAtUs !== null && fate % 8 === 0) {
+      const aged = fate === 0
       const source: UsageSourceRecord = {
         attempt: attempt.id,
         node: attempt.node,
         availability: 'expired',
         truncated: false,
         earliestAvailableAt: null,
-        reason: `node ${attempt.node} no longer retains metrics for this attempt`,
+        reclaimed: aged ? 'age' : 'disk_space',
+        reason: aged
+          ? `node ${attempt.node} deleted this attempt's metrics at the end of their retention`
+          : `node ${attempt.node} deleted this attempt's metrics early, to free disk space`,
       }
       return { samples: [], sources: [source], nextCursor: null }
     }
@@ -3254,6 +3261,7 @@ export class MockWorld {
       availability: 'available',
       truncated: false,
       earliestAvailableAt: attempt.usage[0]!.t,
+      reclaimed: null,
       reason: null,
     }
     return { samples, sources: [source], nextCursor: null }

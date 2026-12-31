@@ -205,9 +205,10 @@ describe('getJobUsage', () => {
           {
             attempt: 'attempt-00000000-0000-0000-0000-000000000001',
             node: 'node-00000000-0000-0000-0000-000000000001',
-            availability: 'available',
+            availability: 'expired',
             truncated: false,
             earliest_available_at: null,
+            reclaimed: 'age',
             reason: null,
           },
         ],
@@ -225,7 +226,7 @@ describe('getJobUsage', () => {
     expect(url).toContain('attempt=attempt-00000000-0000-0000-0000-000000000001')
     expect(usage.samples[0]!.cpuUsageTotalUs).toBe(500_000)
     expect(usage.samples[0]!.at).toBeInstanceOf(Date)
-    expect(usage.sources[0]!.availability).toBe('available')
+    expect(usage.sources[0]).toMatchObject({ availability: 'expired', reclaimed: 'age' })
   })
 })
 
@@ -1315,6 +1316,7 @@ describe('log contracts', () => {
             reason: 'offline',
             truncated: true,
             earliest_available_at: '2026-01-01T00:00:00Z',
+            reclaimed: null,
           },
         ],
         next_cursor: 'older',

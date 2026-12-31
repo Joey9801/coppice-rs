@@ -176,6 +176,7 @@ Response body:
                                      // | not_started
       "truncated": false,            // older lines already pruned
       "earliest_available_at": "…",  // advisory, when known
+      "reclaimed": null,             // age | disk_space, when expired
       "reason": null }               // human-readable detail
   ],
   "next_cursor": "v1:desc:attempt-…:1753003872123456:0"  // or null
@@ -208,9 +209,8 @@ join of the two is the availability verdict, per attempt:
   and have been pruned (live-retention cap or disk pressure).
 - **`expired`** — the node answered `UnknownAttempt`: replicated state
   proves the attempt ran there, so its telemetry has fallen out of
-  retention (or telemetry was disabled/never written — on-node, these
-  are indistinguishable by design, and the practical answer is the
-  same: gone).
+  retention, or telemetry was disabled/never written. `reclaimed` tells
+  these apart while the node remembers (see the amendment below).
 - **`unreachable`** — no advertised endpoint, dial/deadline
   failure, or the node record is gone. Covers decommissioned and
   autoscaled-away nodes; `reason` carries the detail.
@@ -323,3 +323,22 @@ as a second API or a client-visible seam.
   dependency on node liveness — but it is exactly the persistent
   storage this project must not require, and it belongs to a future
   opt-in shipping design, not the baseline read path.
+
+## Amendment (2026-12-31, issue #215): `expired` says why
+
+`expired` covered three cases a reader could not tell apart: telemetry that
+aged out, telemetry deleted early to free disk space, and telemetry that was
+never written. Someone looking for a failed job's logs needs to know which.
+
+- **Decision.** This reverses "not from new tombstones on the agent". When a
+  store deletes the last of an attempt's logs, or of its metrics, it leaves a
+  note of the cause, an empty file kept for at least 72h (the default
+  `terminal_retention`).
+  `UnknownAttempt` carries it as `reclaimed`, and `sources[].reclaimed` is
+  `"age"`, `"disk_space"` or `null`, for logs and usage (ADR 0036) alike.
+- **`null` means the node has no record of deleting anything**: telemetry was
+  never written, or went longer ago than the note lasts. The verdict is still
+  `expired`.
+- **Best effort, like the data.** The note is written on the disk that is
+  short of space. If that fails, the deletion goes ahead and the cause is
+  lost.
